@@ -226,6 +226,56 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     return new_task;
 }
 
+// Release all file descriptors of a dying task. Must only be called while
+// the task being cleaned up is still current_task (fs_close relies on it).
+static void close_task_fds(struct task* t) {
+    extern int fs_close(int fd);
+    for (int i = 0; i < 16; i++) {
+        if (t->fd_table[i]) {
+            fs_close(i);
+        }
+    }
+}
+
+// Wake every task sleeping in wait_for_task(pid).
+static void wake_waiters_for_pid(unsigned int pid) {
+    struct task* iter = ready_queue;
+    if (!iter) return;
+    do {
+        if (iter->state == TASK_SLEEPING && iter->waiting_for_pid == pid) {
+            iter->state = TASK_READY;
+            iter->waiting_for_pid = 0;
+        }
+        iter = iter->next;
+    } while (iter != ready_queue);
+}
+
+// Remove a task from the circular ready queue, keeping the ring consistent.
+static void unlink_task_from_queue(struct task* t) {
+    struct task* prev = t;
+    while (prev->next != t) {
+        prev = prev->next;
+    }
+    prev->next = t->next;
+    if (ready_queue == t) {
+        ready_queue = t->next;
+    }
+}
+
+void task_mark_current_dead(void) {
+    struct task* dying = current_task;
+    if (!dying) return;
+
+    dying->state = TASK_DEAD;
+    task_to_free = dying; // Struct itself is freed later by the timer handler.
+    close_task_fds(dying);
+    wake_waiters_for_pid(dying->id);
+    unlink_task_from_queue(dying);
+
+    // Drop the dying address space before anyone else gets scheduled.
+    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
+}
+
 unsigned int timer_handler(unsigned int esp) {
     timer_ticks++;
     
@@ -260,17 +310,14 @@ unsigned int timer_handler(unsigned int esp) {
     }
     
     if (current_task->pending_signals & 2) { // SIGINT
+        // Fully detach the dying task here: close its descriptors, wake up
+        // waiters and remove it from the ready queue. Freeing the struct
+        // while it is still linked would leave dangling next pointers.
         current_task->state = TASK_DEAD;
         task_to_free = current_task;
-        
-        struct task* iter2 = current_task->next;
-        do {
-            if (iter2->waiting_for_pid == current_task->id) {
-                iter2->waiting_for_pid = 0;
-                iter2->state = TASK_READY;
-            }
-            iter2 = iter2->next;
-        } while (iter2 != current_task);
+        close_task_fds(current_task);
+        wake_waiters_for_pid(current_task->id);
+        unlink_task_from_queue(current_task);
     } else {
         current_task->esp = esp;
     }
@@ -321,10 +368,10 @@ void sleep(unsigned int ms) {
     unsigned int ticks = ms / 10;
     if (ticks == 0) ticks = 1;
     
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     current_task->sleep_ticks = ticks;
     current_task->state = TASK_SLEEPING;
-    asm volatile("sti");
+    irq_restore(flags);
     
     yield();
 }
@@ -335,44 +382,13 @@ void yield(void) {
 
 void destroy_current_process(void) {
     asm volatile("cli");
-    current_task->state = TASK_DEAD;
-    task_to_free = current_task;
-    
-    extern int fs_close(int fd);
-    for (int i = 0; i < 16; i++) {
-        if (current_task->fd_table[i]) {
-            fs_close(i);
-        }
-    }
-    
-    // Unblock any tasks currently waiting for this process to terminate.
-    struct task* iter = ready_queue;
-    if (iter) {
-        do {
-            if (iter->state == TASK_SLEEPING && iter->waiting_for_pid == current_task->id) {
-                iter->state = TASK_READY;
-                iter->waiting_for_pid = 0;
-            }
-            iter = iter->next;
-        } while (iter != ready_queue);
-    }
-    
-    struct task* prev = current_task;
-    while (prev->next != current_task) {
-        prev = prev->next;
-    }
-    prev->next = current_task->next;
-    if (ready_queue == current_task) {
-        ready_queue = current_task->next;
-    }
-    
-    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
+    task_mark_current_dead();
     asm volatile("int $32");
     while(1);
 }
 
 int wait_for_task(unsigned int pid) {
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     int exists = 0;
     struct task* iter = ready_queue;
     if (iter) {
@@ -382,28 +398,28 @@ int wait_for_task(unsigned int pid) {
         } while (iter != ready_queue);
     }
     if (!exists) {
-        asm volatile("sti");
+        irq_restore(flags);
         return -1;
     }
     
     current_task->state = TASK_SLEEPING;
     current_task->waiting_for_pid = pid;
-    asm volatile("sti");
+    irq_restore(flags);
     yield();
     return 0;
 }
 
 void sleep_on_io(void* io_obj) {
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     current_task->waiting_for_io = io_obj;
     current_task->state = TASK_SLEEPING;
-    asm volatile("sti");
+    irq_restore(flags);
     yield();
 }
 
 void wakeup_tasks_waiting_for_io(void* io_obj) {
     if (!ready_queue) return;
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     struct task* iter = ready_queue;
     do {
         if (iter->state == TASK_SLEEPING && iter->waiting_for_io == io_obj) {
@@ -412,7 +428,7 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
         }
         iter = iter->next;
     } while (iter != ready_queue);
-    asm volatile("sti");
+    irq_restore(flags);
 }
 
 int task_fork(unsigned int esp) {
@@ -502,10 +518,18 @@ int task_fork(unsigned int esp) {
 
 int task_kill(unsigned int pid, int signal) {
     if (pid == 0) return -1;
+    if (signal < 0 || signal > 31) return -1;
     struct task* iter = ready_queue;
     if (!iter) return -1;
     do {
         if (iter->id == pid) {
+            // Permission check: only root may signal arbitrary processes,
+            // everyone else is restricted to their own processes.
+            if (current_task && current_task->euid != 0 &&
+                iter->uid != current_task->euid &&
+                iter->uid != current_task->uid) {
+                return -1;
+            }
             iter->pending_signals |= (1 << signal);
             return 0;
         }

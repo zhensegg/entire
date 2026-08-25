@@ -35,6 +35,8 @@ struct task {
     unsigned int umask;
 };
 
+extern struct task* current_task;
+
 void tasking_init(void);
 void create_task(void (*entry_point)(void));
 void create_user_task(void (*entry_point)(void));
@@ -47,6 +49,7 @@ void wakeup_tasks_waiting_for_io(void* io_obj);
 void yield(void);
 int task_kill(unsigned int pid, int signal);
 int task_get_processes(void* buf, int max_count);
+void task_mark_current_dead(void);
 
 unsigned int timer_handler(unsigned int esp);
 

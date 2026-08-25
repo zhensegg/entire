@@ -260,7 +260,9 @@ void syscall_handler(unsigned int esp) {
             regs->eax = task_kill(arg1, arg2);
             break;
         case 24: // sys_get_processes
-            if (!validate_user_ptr((void*)arg1, arg2 * 40)) { // 40 bytes per process_info struct (4+4+32)
+            // Bound max_count first: an unchecked arg2 * 40 could overflow
+            // and bypass the buffer validation below.
+            if (arg2 == 0 || arg2 > 0x0FFFFFFF || !validate_user_ptr((void*)arg1, arg2 * 40)) { // 40 bytes per process_info struct (4+4+32)
                 regs->eax = -1;
                 break;
             }
@@ -270,6 +272,12 @@ void syscall_handler(unsigned int esp) {
             regs->eax = current_task->uid;
             break;
         case 26: // sys_setuid
+            // Only root may assume an arbitrary identity; unprivileged
+            // callers may only re-assert their own real uid.
+            if (current_task->euid != 0 && arg1 != current_task->uid) {
+                regs->eax = -1;
+                break;
+            }
             current_task->uid = arg1;
             current_task->euid = arg1;
             regs->eax = 0;
@@ -278,6 +286,10 @@ void syscall_handler(unsigned int esp) {
             regs->eax = current_task->gid;
             break;
         case 28: // sys_setgid
+            if (current_task->euid != 0 && arg1 != current_task->gid) {
+                regs->eax = -1;
+                break;
+            }
             current_task->gid = arg1;
             regs->eax = 0;
             break;
