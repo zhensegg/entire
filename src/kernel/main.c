@@ -12,11 +12,14 @@
 #include "gdt.h"
 #include "syscall.h"
 #include "../drivers/ata/ata.h"
+#include "../drivers/serial/serial.h"
 #include "elf.h"
 
 
 void OSmain(unsigned int magic, unsigned int addr) {
     vga_init();
+    serial_init();
+    serial_write("aurux: serial console online\n");
     
     struct multiboot_info* mbi = (struct multiboot_info*)addr;
     if (magic != MULTIBOOT_BOOTLOADER_MAGIC) {
@@ -27,15 +30,19 @@ void OSmain(unsigned int magic, unsigned int addr) {
     gdt_init();
     memory_init(mbi);
     paging_init();
+    serial_write("aurux: paging enabled\n");
     
     ata_init();
     fs_init();
+    serial_write("aurux: filesystem ready\n");
     
     keyboard_init();
     rtc_init();
     
     tasking_init();
     pit_init(100); // Frequency set to 100 Hz.
+    irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
+    serial_write("aurux: tasking and timer ready\n");
     
     vga_print("\033[96m  __ _ _   _ _ __ _   ___  __\033[0m\n");
     vga_print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
@@ -46,6 +53,9 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     if (mbi && (mbi->flags & (1 << 2))) {
         char* cmdline = (char*)mbi->cmdline;
+        serial_write("aurux: cmdline=\"");
+        serial_write(cmdline);
+        serial_write("\"\n");
         int found = 0;
         for (int i = 0; cmdline[i]; i++) {
             int match = 1;
@@ -63,6 +73,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
             outw(0x604, 0x2000);
             while (1) asm volatile("hlt");
         }
+    } else {
+        serial_write("aurux: no multiboot cmdline\n");
     }
     
     int fd = fs_open("message.txt");

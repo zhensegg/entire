@@ -88,6 +88,14 @@ QEMU_FLAGS ?=
 run: $(IMAGE)
 	qemu-system-i386 $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
 
+# Headless boot self-test: the kernel detects "test_all" on the multiboot
+# command line, prints ALL_TESTS_PASSED to COM1 and powers off via isa-debug-exit.
+smoketest: $(IMAGE)
+	qemu-system-i386 -display none -no-reboot \
+		-device isa-debug-exit,iobase=0x604,iosize=0x2 \
+		-kernel $(KERNEL) -hda $(IMAGE) \
+		-append "test_all" -serial stdio
+
 debug: $(IMAGE)
 	qemu-system-i386 -s -S $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
 

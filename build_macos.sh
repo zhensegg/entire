@@ -16,6 +16,9 @@ case "$1" in
     check)
         make check
         ;;
+    test)
+        make smoketest
+        ;;
     clean)
         make clean
         ;;
