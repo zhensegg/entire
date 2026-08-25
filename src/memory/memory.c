@@ -85,6 +85,34 @@ void* pmm_alloc_page(void) {
     return NULL;
 }
 
+void* pmm_alloc_pages(unsigned int count) {
+    if (count == 0) return NULL;
+    // Contiguous run allocation (used for multi-page kernel stacks).
+    unsigned int flags = irq_save();
+    unsigned int start = 0;
+    unsigned int run = 0;
+    for (size_t i = 0; i < bitmap_size; i++) {
+        if ((bitmap[i / 32] & (1 << (i % 32))) == 0) {
+            if (run == 0) start = i;
+            run++;
+            if (run == count) {
+                for (unsigned int p = start; p < start + count; p++) {
+                    bitmap[p / 32] |= (1 << (p % 32));
+                    used_memory += PAGE_SIZE;
+                    unsigned int* ptr = (unsigned int*)(p * PAGE_SIZE);
+                    for (int j = 0; j < 1024; j++) ptr[j] = 0;
+                }
+                irq_restore(flags);
+                return (void*)(start * PAGE_SIZE);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    irq_restore(flags);
+    return NULL;
+}
+
 void pmm_free_page(void* ptr) {
     unsigned int addr = (unsigned int)ptr;
     if (addr % PAGE_SIZE != 0) return;

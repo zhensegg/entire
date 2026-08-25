@@ -89,9 +89,9 @@ struct task* create_task(void (*entry_point)(void)) {
     for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
     new_task->name[0] = '\0';
     
-    unsigned int* stack = (unsigned int*)pmm_alloc_page();
+    unsigned int* stack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
     
-    unsigned int* stack_top = (unsigned int*)((unsigned int)stack + 4096);
+    unsigned int* stack_top = (unsigned int*)((unsigned int)stack + KERNEL_STACK_SIZE);
     
     // Simulate an interrupt context by pushing processor state and registers onto the stack.
     
@@ -109,7 +109,7 @@ struct task* create_task(void (*entry_point)(void)) {
     *(--stack_top) = 0;
     
     new_task->esp = (unsigned int)stack_top;
-    new_task->kernel_stack = (unsigned int)stack + 4096;
+    new_task->kernel_stack = (unsigned int)stack + KERNEL_STACK_SIZE;
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -151,10 +151,10 @@ void create_user_task(void (*entry_point)(void)) {
     for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
     new_task->name[0] = '\0';
     
-    unsigned int* kstack = (unsigned int*)pmm_alloc_page();
+    unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
     unsigned int* ustack = (unsigned int*)pmm_alloc_page();
     
-    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + 4096);
+    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + KERNEL_STACK_SIZE);
     
     // User-mode data segment configuration.
     *(--stack_top) = 0x23;         
@@ -173,7 +173,7 @@ void create_user_task(void (*entry_point)(void)) {
     *(--stack_top) = 0;
     
     new_task->esp = (unsigned int)stack_top;
-    new_task->kernel_stack = (unsigned int)kstack + 4096;
+    new_task->kernel_stack = (unsigned int)kstack + KERNEL_STACK_SIZE;
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -224,8 +224,8 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     }
     new_task->name[0] = '\0';
     
-    unsigned int* kstack = (unsigned int*)pmm_alloc_page();
-    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + 4096);
+    unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
+    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + KERNEL_STACK_SIZE);
     
     *(--stack_top) = 0x23;         
     *(--stack_top) = ustack_top;   
@@ -243,7 +243,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     *(--stack_top) = 0;
     
     new_task->esp = (unsigned int)stack_top;
-    new_task->kernel_stack = (unsigned int)kstack + 4096;
+    new_task->kernel_stack = (unsigned int)kstack + KERNEL_STACK_SIZE;
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -359,7 +359,9 @@ static int reap_task(struct task* t) {
         t->page_dir = NULL;
     }
     if (t->kernel_stack) {
-        pmm_free_page((void*)(t->kernel_stack - 4096));
+        for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
+            pmm_free_page((void*)(t->kernel_stack - (pg + 1) * 4096));
+        }
         t->kernel_stack = 0;
     }
 
@@ -442,7 +444,9 @@ unsigned int timer_handler(unsigned int esp) {
             pmm_free_page((void*)pd);
         }
         if (task_to_free->kernel_stack) {
-            pmm_free_page((void*)(task_to_free->kernel_stack - 4096));
+            for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
+                pmm_free_page((void*)(task_to_free->kernel_stack - (pg + 1) * 4096));
+            }
         }
         kfree(task_to_free);
         task_to_free = NULL;
@@ -620,18 +624,23 @@ int task_fork(unsigned int esp) {
         }
     }
     
-    unsigned int new_kstack_phys = (unsigned int)pmm_alloc_page();
+    unsigned int new_kstack_phys = (unsigned int)pmm_alloc_pages(KERNEL_STACK_PAGES);
     unsigned int scratch_vaddr = 0xE0000000;
-    vmm_map_page_ex(parent->page_dir, scratch_vaddr, new_kstack_phys, PAGE_PRESENT | PAGE_WRITE);
-    asm volatile("invlpg (%0)" :: "r"(scratch_vaddr) : "memory");
+    for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
+        vmm_map_page_ex(parent->page_dir, scratch_vaddr + pg * 4096,
+                        new_kstack_phys + pg * 4096, PAGE_PRESENT | PAGE_WRITE);
+        asm volatile("invlpg (%0)" :: "r"(scratch_vaddr + pg * 4096) : "memory");
+    }
     
-    unsigned int parent_kstack_start = (parent->kernel_stack - 4096);
+    unsigned int parent_kstack_start = (parent->kernel_stack - KERNEL_STACK_SIZE);
     
     if (parent_kstack_start >= (128 * 1024 * 1024)) {
         extern void vga_print(const char*);
         vga_print("task_fork: parent_kstack_start is invalid or corrupted!\n");
         kfree(child);
-        pmm_free_page((void*)new_kstack_phys);
+        for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
+            pmm_free_page((void*)(new_kstack_phys + pg * 4096));
+        }
         for (int i = 32; i < 1024; i++) {
             if (new_pd[i] & PAGE_PRESENT) {
                 unsigned int* pt = (unsigned int*)(new_pd[i] & ~0xFFF);
@@ -647,17 +656,19 @@ int task_fork(unsigned int esp) {
     }
     
     extern void* memcpy(void* dest, const void* src, size_t n);
-    memcpy((void*)scratch_vaddr, (void*)parent_kstack_start, 4096);
+    memcpy((void*)scratch_vaddr, (void*)parent_kstack_start, KERNEL_STACK_SIZE);
     
     unsigned int esp_offset = esp - parent_kstack_start;
-    child->kernel_stack = new_kstack_phys + 4096;
+    child->kernel_stack = new_kstack_phys + KERNEL_STACK_SIZE;
     child->esp = new_kstack_phys + esp_offset;
     
     unsigned int* child_regs_eax = (unsigned int*)(scratch_vaddr + esp_offset + 28);
     *child_regs_eax = 0;
     
-    vmm_map_page_ex(parent->page_dir, scratch_vaddr, 0, 0);
-    asm volatile("invlpg (%0)" :: "r"(scratch_vaddr) : "memory");
+    for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
+        vmm_map_page_ex(parent->page_dir, scratch_vaddr + pg * 4096, 0, 0);
+        asm volatile("invlpg (%0)" :: "r"(scratch_vaddr + pg * 4096) : "memory");
+    }
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {

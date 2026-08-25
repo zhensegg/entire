@@ -14,6 +14,11 @@ typedef enum {
     TASK_ZOMBIE
 } task_state_t;
 
+// Two pages: one page was easily overflowed by kernel code with local
+// buffers (deep syscall paths, formatting, fs scratch).
+#define KERNEL_STACK_PAGES 2
+#define KERNEL_STACK_SIZE (KERNEL_STACK_PAGES * 4096)
+
 struct task {
     unsigned int id;
     unsigned int ppid;      // Parent pid; zombies are reaped by this parent.
