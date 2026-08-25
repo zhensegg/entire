@@ -1,6 +1,7 @@
 #include "task.h"
 #include "../drivers/pit/pit.h"
 #include "../fs/fs.h"
+#include "../lib/lib.h"
 
 extern volatile unsigned int timer_ticks;
 
@@ -8,6 +9,14 @@ struct task* current_task = NULL;
 static struct task* ready_queue = NULL;
 static unsigned int next_task_id = 1;
 static struct task* task_to_free = NULL;
+
+// Kernel idle thread: keeps the scheduler's "find a runnable task" loop
+// finite and parks the CPU with hlt when nothing else is ready.
+static void idle_task_entry(void) {
+    for (;;) {
+        asm volatile("hlt");
+    }
+}
 
 void tasking_init(void) {
     // Initialize the currently executing main thread.
@@ -27,6 +36,7 @@ void tasking_init(void) {
     main_task->egid = 0;
     main_task->umask = 022;
     for (int i = 0; i < 16; i++) main_task->fd_table[i] = NULL;
+    strcpy(main_task->name, "kernel");
     main_task->next = main_task; // Circular queue implementation for round-robin scheduling.
     
     current_task = main_task;
@@ -37,9 +47,14 @@ void tasking_init(void) {
     fs_open("/dev/tty0"); // 0: stdin
     fs_open("/dev/tty0"); // 1: stdout
     fs_open("/dev/tty0"); // 2: stderr
+    
+    struct task* idle = create_task(idle_task_entry);
+    if (idle) {
+        strcpy(idle->name, "idle");
+    }
 }
 
-void create_task(void (*entry_point)(void)) {
+struct task* create_task(void (*entry_point)(void)) {
     // Prevent race conditions by disabling interrupts during task creation.
     asm volatile("cli");
     
@@ -65,6 +80,7 @@ void create_task(void (*entry_point)(void)) {
         new_task->umask = 022;
     }
     for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
+    new_task->name[0] = '\0';
     
     unsigned int* stack = (unsigned int*)pmm_alloc_page();
     
@@ -96,6 +112,7 @@ void create_task(void (*entry_point)(void)) {
     new_task->next = ready_queue;
     
     asm volatile("sti");
+    return new_task;
 }
 
 void create_user_task(void (*entry_point)(void)) {
@@ -123,6 +140,7 @@ void create_user_task(void (*entry_point)(void)) {
         new_task->umask = 022;
     }
     for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
+    new_task->name[0] = '\0';
     
     unsigned int* kstack = (unsigned int*)pmm_alloc_page();
     unsigned int* ustack = (unsigned int*)pmm_alloc_page();
@@ -193,6 +211,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     } else {
         for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
     }
+    new_task->name[0] = '\0';
     
     unsigned int* kstack = (unsigned int*)pmm_alloc_page();
     unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + 4096);
@@ -260,6 +279,18 @@ static void unlink_task_from_queue(struct task* t) {
     if (ready_queue == t) {
         ready_queue = t->next;
     }
+}
+
+// True while the task is still linked into the ready queue. Used to make
+// cached task pointers (e.g. the foreground TTY reader) safe to touch.
+int task_is_alive(struct task* t) {
+    if (!t || !ready_queue) return 0;
+    struct task* iter = ready_queue;
+    do {
+        if (iter == t) return 1;
+        iter = iter->next;
+    } while (iter != ready_queue);
+    return 0;
 }
 
 void task_mark_current_dead(void) {

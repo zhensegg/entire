@@ -38,7 +38,7 @@ struct task {
 extern struct task* current_task;
 
 void tasking_init(void);
-void create_task(void (*entry_point)(void));
+struct task* create_task(void (*entry_point)(void));
 void create_user_task(void (*entry_point)(void));
 struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int stack_top);
 int wait_for_task(unsigned int pid);
@@ -50,6 +50,7 @@ void yield(void);
 int task_kill(unsigned int pid, int signal);
 int task_get_processes(void* buf, int max_count);
 void task_mark_current_dead(void);
+int task_is_alive(struct task* t);
 
 unsigned int timer_handler(unsigned int esp);
 

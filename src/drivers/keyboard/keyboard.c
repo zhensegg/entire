@@ -27,6 +27,9 @@ static int key_write_pos = 0;
 static int shift_pressed = 0;
 static int caps_lock = 0;
 int ctrl_pressed = 0;
+// Task currently blocked reading the console, so Ctrl+C reaches the
+// foreground process instead of whichever task happens to be scheduled.
+static struct task* fg_reader = NULL;
 
 
 void keyboard_init(void) {
@@ -44,6 +47,7 @@ void keyboard_handler_main(void) {
         return;
     }
     unsigned char scancode = inb(0x60);
+    int pushed = 0; // Buffer received new bytes: blocked readers must wake up.
     
     // Handle key release (bit 7 set)
     if (scancode & 0x80) {
@@ -69,6 +73,7 @@ void keyboard_handler_main(void) {
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
             key_buffer[key_write_pos] = 'A';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            pushed = 1;
         } else if (scancode == 0x50) { // Down
             key_buffer[key_write_pos] = '\033';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
@@ -76,6 +81,7 @@ void keyboard_handler_main(void) {
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
             key_buffer[key_write_pos] = 'B';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            pushed = 1;
         } else if (scancode == 0x4D) { // Right
             key_buffer[key_write_pos] = '\033';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
@@ -83,6 +89,7 @@ void keyboard_handler_main(void) {
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
             key_buffer[key_write_pos] = 'C';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            pushed = 1;
         } else if (scancode == 0x4B) { // Left
             key_buffer[key_write_pos] = '\033';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
@@ -90,6 +97,7 @@ void keyboard_handler_main(void) {
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
             key_buffer[key_write_pos] = 'D';
             key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            pushed = 1;
         } else {
             char character = 0;
             if (scancode < sizeof(keymap_lower)) {
@@ -109,14 +117,23 @@ void keyboard_handler_main(void) {
             
             if (character == 3) { // Ctrl+C
                 extern struct task* current_task;
-                if (current_task && current_task->page_dir != 0) { // user task
-                    current_task->pending_signals |= 2; // SIGINT
+                struct task* target = fg_reader;
+                if (target && !task_is_alive(target)) target = NULL;
+                if (!target && current_task && current_task->page_dir != 0) target = current_task;
+                if (target && target->page_dir != 0) { // user task
+                    target->pending_signals |= 2; // SIGINT
                 }
             } else if (character != 0) {
                 key_buffer[key_write_pos] = character;
                 key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+                pushed = 1;
             }
         }
+    }
+    
+    // Wake tasks sleeping on the keyboard buffer.
+    if (pushed) {
+        wakeup_tasks_waiting_for_io(&key_buffer);
     }
     
     // Send End of Interrupt to PIC
@@ -125,9 +142,13 @@ void keyboard_handler_main(void) {
 
 
 char keyboard_getchar(void) {
-    extern void yield(void);
-    while (key_read_pos == key_write_pos) {
-        yield();
+    while (!keyboard_has_char()) {
+        // Block instead of busy-polling: the IRQ handler wakes us up.
+        fg_reader = current_task;
+        sleep_on_io(&key_buffer);
+        if (fg_reader == current_task) {
+            fg_reader = NULL;
+        }
     }
     
     char c = key_buffer[key_read_pos];
