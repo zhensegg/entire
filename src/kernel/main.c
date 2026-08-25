@@ -96,6 +96,10 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     vga_print("Starting User Space...\n");
     int pid = elf_load("/bin/login.elf");
+#ifdef CRASH_TEST
+    // Temporary verification path: also start the crash diagnostic.
+    elf_load("/bin/crash.elf");
+#endif
     if (pid < 0) {
         vga_print("login.elf not found, falling back to shell.elf\n");
         elf_load("/shell.elf");

@@ -89,6 +89,38 @@ page_fault_interrupt:
     addl $4, %esp
     iret
 
+# Generic CPU exception stubs: call exception_handler_c(vector, frame_ptr).
+# frame_ptr points at the error-code slot (dummy zero pushed for exceptions
+# without one); the C side reads err/eip/cs/eflags relative to it, which is
+# independent of whether the fault came from ring 0 or ring 3.
+.macro EXCSTUB num has_err
+exc_\num:
+    pusha
+.if \has_err
+.else
+    pushl $0
+.endif
+    pushl %esp
+    pushl $\num
+    call exception_handler_c
+    addl $8, %esp
+.if \has_err
+.else
+    addl $4, %esp
+.endif
+    popa
+    iret
+.endm
+
+EXCSTUB 0  0   # 0  #DE divide error
+EXCSTUB 6  0   # 6  #UD invalid opcode
+EXCSTUB 8  1   # 8  #DF double fault
+EXCSTUB 10 1   # 10 #T invalid TSS
+EXCSTUB 11 1   # 11 #NP segment not present
+EXCSTUB 12 1   # 12 #SS stack fault
+EXCSTUB 13 1   # 13 #GP general protection
+EXCSTUB 16 0   # 16 #MF x87 FPU error
+
 default_interrupt:
     iret
 
@@ -155,6 +187,30 @@ start:
     
     shrl $16, %eax
     movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
+
+    # CPU exception gates (ring 0): #DE #UD #DF #T #NP #SS #GP #MF
+    .macro SETEXC vec
+    movl $exc_\vec, %eax
+    movl $idt, %edi
+    addl $\vec * 8, %edi
+    
+    movw %ax, IDT_ENTRY_OFFSET_LOW(%edi)
+    movw $0x08, IDT_ENTRY_SELECTOR(%edi)
+    movb $0, IDT_ENTRY_ZERO(%edi)
+    movb $0x8E, IDT_ENTRY_FLAGS(%edi)
+    
+    shrl $16, %eax
+    movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
+    .endm
+
+    SETEXC 0
+    SETEXC 6
+    SETEXC 8
+    SETEXC 10
+    SETEXC 11
+    SETEXC 12
+    SETEXC 13
+    SETEXC 16
     
     pushl $idt_descriptor
     call load_idt

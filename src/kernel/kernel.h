@@ -70,6 +70,7 @@ static inline void irq_restore(unsigned int flags) {
 
 void irq_enable(int irq);
 void irq_disable(int irq);
+void exception_handler_c(unsigned int vector, unsigned int frame_ptr);
 
 
 #define MULTIBOOT_BOOTLOADER_MAGIC 0x2BADB002
