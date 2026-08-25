@@ -2,6 +2,8 @@
 #include "memory.h"
 #include "../drivers/vga/vga.h"
 #include "../lib/lib.h"
+#include "../kernel/task.h"
+#include "../drivers/serial/serial.h"
 
 unsigned int* kernel_page_dir = NULL;
 
@@ -36,11 +38,18 @@ void paging_init(void) {
 }
 
 void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
+    // Page-table allocation plus entry write must be atomic: two concurrent
+    // first-touch mappings could otherwise create duplicate tables.
+    unsigned int irq_flags = irq_save();
     unsigned int pd_index = virt_addr >> 22;
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
     
     if ((page_dir[pd_index] & PAGE_PRESENT) == 0) {
         unsigned int* new_pt = (unsigned int*)pmm_alloc_page();
+        if (!new_pt) {
+            irq_restore(irq_flags);
+            return;
+        }
         for (int i = 0; i < 1024; i++) {
             new_pt[i] = 0;
         }
@@ -49,6 +58,7 @@ void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned in
     
     unsigned int* pt = (unsigned int*)(page_dir[pd_index] & ~0xFFF);
     pt[pt_index] = (phys_addr & ~0xFFF) | flags;
+    irq_restore(irq_flags);
 }
 
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
@@ -111,6 +121,7 @@ unsigned int* clone_address_space(unsigned int* current_pd) {
 }
 
 void vmm_unmap_page(unsigned int virt_addr) {
+    unsigned int flags = irq_save();
     unsigned int pd_index = virt_addr >> 22;
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
     
@@ -120,18 +131,58 @@ void vmm_unmap_page(unsigned int virt_addr) {
         // Invalidate Translation Lookaside Buffer
         asm volatile("invlpg (%0)" :: "r"(virt_addr) : "memory");
     }
+    irq_restore(flags);
 }
 
-static void serial_print(const char* str) {
-    while (*str) {
-        while ((inb(0x3F8 + 5) & 0x20) == 0);
-        outb(0x3F8, *str++);
-    }
+static void serial_print_dec(unsigned int value) {
+    char buf[11];
+    buf[10] = '\0';
+    int i = 9;
+    do {
+        buf[i--] = '0' + (value % 10);
+        value /= 10;
+    } while (value > 0 && i >= 0);
+    serial_write(&buf[i + 1]);
 }
 
 void page_fault_handler(unsigned int error_code, unsigned int faulting_address, unsigned int eip) {
+    // Error code bit 2 (U/S) set means the fault originates from ring 3:
+    // terminate only the offending process instead of the whole system.
+    if ((error_code & 0x4) && current_task && current_task->page_dir) {
+        serial_write("\nPAGE FAULT in user process! pid=");
+        serial_print_dec(current_task->id);
+        serial_write(" addr=0x");
+        
+        char hex[9];
+        hex[8] = 0;
+        unsigned int temp = faulting_address;
+        for(int i=7; i>=0; i--) {
+            int nibble = temp & 0xF;
+            hex[i] = nibble < 10 ? '0' + nibble : 'A' + nibble - 10;
+            temp >>= 4;
+        }
+        serial_write(hex);
+        serial_write(" eip=0x");
+        temp = eip;
+        for(int i=7; i>=0; i--) {
+            int nibble = temp & 0xF;
+            hex[i] = nibble < 10 ? '0' + nibble : 'A' + nibble - 10;
+            temp >>= 4;
+        }
+        serial_write(hex);
+        serial_write(" -> terminating process\n");
+        
+        vga_print("\n\033[91m[SIGSEGV] Page fault in user process, terminating it.\033[0m\n");
+        
+        task_mark_current_dead();
+        asm volatile("int $32"); // Reschedule; never returns to the dead task.
+        while(1) {
+            asm volatile("hlt");
+        }
+    }
+    
     vga_print("\nPAGE FAULT! Address: 0x");
-    serial_print("\nPAGE FAULT! Address: 0x");
+    serial_write("\nPAGE FAULT! Address: 0x");
     
     char hex[9];
     hex[8] = 0;
@@ -142,10 +193,10 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
         temp >>= 4;
     }
     vga_print(hex);
-    serial_print(hex);
+    serial_write(hex);
     
     vga_print(" Error Code: 0x");
-    serial_print(" Error Code: 0x");
+    serial_write(" Error Code: 0x");
     temp = error_code;
     for(int i=7; i>=0; i--) {
         int nibble = temp & 0xF;
@@ -153,10 +204,10 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
         temp >>= 4;
     }
     vga_print(hex);
-    serial_print(hex);
+    serial_write(hex);
     
     vga_print(" EIP: 0x");
-    serial_print(" EIP: 0x");
+    serial_write(" EIP: 0x");
     temp = eip;
     for(int i=7; i>=0; i--) {
         int nibble = temp & 0xF;
@@ -164,8 +215,8 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
         temp >>= 4;
     }
     vga_print(hex);
-    serial_print(hex);
-    serial_print(" Halt.\n");
+    serial_write(hex);
+    serial_write(" Halt.\n");
     
     vga_print(" EIP: 0x");
     temp = eip;
