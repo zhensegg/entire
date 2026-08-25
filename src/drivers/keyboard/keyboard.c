@@ -62,16 +62,52 @@ void keyboard_handler_main(void) {
             ctrl_pressed = 1;
         } else if (scancode == 0x3A) {
             caps_lock = !caps_lock;
+        } else if (scancode == 0x48) { // Up
+            key_buffer[key_write_pos] = '\033';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = '[';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = 'A';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+        } else if (scancode == 0x50) { // Down
+            key_buffer[key_write_pos] = '\033';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = '[';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = 'B';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+        } else if (scancode == 0x4D) { // Right
+            key_buffer[key_write_pos] = '\033';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = '[';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = 'C';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+        } else if (scancode == 0x4B) { // Left
+            key_buffer[key_write_pos] = '\033';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = '[';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+            key_buffer[key_write_pos] = 'D';
+            key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
         } else {
-            char character;
-            if (shift_pressed ^ caps_lock) {
-                character = keymap_upper[scancode];
-            } else {
-                character = keymap_lower[scancode];
+            char character = 0;
+            if (scancode < sizeof(keymap_lower)) {
+                if (shift_pressed ^ caps_lock) {
+                    character = keymap_upper[scancode];
+                } else {
+                    character = keymap_lower[scancode];
+                }
             }
             
             extern int ctrl_pressed;
-            if (ctrl_pressed && (character == 'c' || character == 'C')) {
+            if (ctrl_pressed && character >= 'a' && character <= 'z') {
+                character = character - 'a' + 1;
+            } else if (ctrl_pressed && character >= 'A' && character <= 'Z') {
+                character = character - 'A' + 1;
+            }
+            
+            if (character == 3) { // Ctrl+C
                 extern struct task* current_task;
                 if (current_task && current_task->page_dir != 0) { // user task
                     current_task->pending_signals |= 2; // SIGINT

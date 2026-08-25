@@ -108,13 +108,26 @@ void vga_print(const char* str) {
     while (*str) {
         if (*str == '\033' && *(str+1) == '[') {
             str += 2;
-            int code = 0;
-            while (*str >= '0' && *str <= '9') {
-                code = code * 10 + (*str - '0');
-                str++;
+            int args[4] = {0, 0, 0, 0};
+            int num_args = 0;
+            
+            while (1) {
+                if (*str >= '0' && *str <= '9') {
+                    args[num_args] = args[num_args] * 10 + (*str - '0');
+                    str++;
+                } else if (*str == ';') {
+                    num_args++;
+                    str++;
+                    if (num_args >= 4) break;
+                } else {
+                    num_args++;
+                    break;
+                }
             }
+            
             if (*str == 'm') {
                 str++;
+                int code = args[0];
                 if (code == 0) current_color = 0x07;
                 else if (code >= 30 && code <= 37) {
                     unsigned char colors[] = {0, 4, 2, 6, 1, 5, 3, 7};
@@ -124,19 +137,36 @@ void vga_print(const char* str) {
                     current_color = (current_color & 0xF0) | colors[code - 90];
                 }
                 continue;
-            } else if (*str == 'J' && code == 2) {
+            } else if (*str == 'J') {
                 str++;
-                vga_clear();
+                if (args[0] == 2) vga_clear();
                 continue;
-            } else if (*str == 'H') {
+            } else if (*str == 'H' || *str == 'f') {
                 str++;
-                vga_set_cursor(0, 0);
+                int y = (args[0] > 0) ? args[0] - 1 : 0;
+                int x = (num_args >= 2 && args[1] > 0) ? args[1] - 1 : 0;
+                vga_set_cursor(x, y);
+                continue;
+            } else if (*str == 'K') {
+                str++;
+                int mode = args[0];
+                if (mode == 0) {
+                    for (int cx = cursor_x; cx < VGA_WIDTH; cx++) {
+                        int pos = (cursor_y * VGA_WIDTH + cx) * 2;
+                        vga_buffer[pos] = ' ';
+                        vga_buffer[pos + 1] = current_color;
+                    }
+                } else if (mode == 2) {
+                    for (int cx = 0; cx < VGA_WIDTH; cx++) {
+                        int pos = (cursor_y * VGA_WIDTH + cx) * 2;
+                        vga_buffer[pos] = ' ';
+                        vga_buffer[pos + 1] = current_color;
+                    }
+                }
                 continue;
             } else {
-                // If it wasn't a recognized code, print the original escape characters
-                vga_putchar('\033');
-                vga_putchar('[');
-                // Note: code characters are lost here in simple parser, but it's fine for our needs
+                // Unknown code, skip the terminating character if valid
+                if (*str >= '@' && *str <= '~') str++;
                 continue;
             }
         }
