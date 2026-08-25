@@ -55,6 +55,22 @@ static inline void outw(unsigned short port, unsigned short data) {
     asm volatile("outw %0, %1" : : "a"(data), "Nd"(port));
 }
 
+// Save EFLAGS and disable interrupts. Restores the original IF state on
+// release, so the helpers are safe to nest (unlike bare cli/sti pairs).
+static inline unsigned int irq_save(void) {
+    unsigned int flags;
+    asm volatile("pushfl\n\tpopl %0" : "=r"(flags));
+    asm volatile("cli");
+    return flags;
+}
+
+static inline void irq_restore(unsigned int flags) {
+    asm volatile("pushl %0\n\tpopfl" : : "r"(flags));
+}
+
+void irq_enable(int irq);
+void irq_disable(int irq);
+
 
 #define MULTIBOOT_BOOTLOADER_MAGIC 0x2BADB002
 
