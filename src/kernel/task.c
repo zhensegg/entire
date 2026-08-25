@@ -9,6 +9,9 @@ struct task* current_task = NULL;
 static struct task* ready_queue = NULL;
 static unsigned int next_task_id = 1;
 static struct task* task_to_free = NULL;
+// Tasks that exited but still hold their struct for wait() reaping.
+// Singly linked through ->next (they are outside the ready ring).
+static struct task* zombie_list = NULL;
 
 // Kernel idle thread: keeps the scheduler's "find a runnable task" loop
 // finite and parks the CPU with hlt when nothing else is ready.
@@ -30,6 +33,8 @@ void tasking_init(void) {
     main_task->waiting_for_pid = 0;
     main_task->waiting_for_io = NULL;
     main_task->pending_signals = 0;
+    main_task->ppid = 0;
+    main_task->exit_status = 0;
     main_task->uid = 0;
     main_task->euid = 0;
     main_task->gid = 0;
@@ -66,6 +71,8 @@ struct task* create_task(void (*entry_point)(void)) {
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
     new_task->pending_signals = 0;
+    new_task->ppid = current_task ? current_task->id : 0;
+    new_task->exit_status = 0;
     if (current_task) {
         new_task->uid = current_task->uid;
         new_task->euid = current_task->euid;
@@ -126,6 +133,8 @@ void create_user_task(void (*entry_point)(void)) {
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
     new_task->pending_signals = 0;
+    new_task->ppid = current_task ? current_task->id : 0;
+    new_task->exit_status = 0;
     if (current_task) {
         new_task->uid = current_task->uid;
         new_task->euid = current_task->euid;
@@ -187,6 +196,8 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
     new_task->pending_signals = 0;
+    new_task->ppid = current_task ? current_task->id : 0;
+    new_task->exit_status = 0;
     extern struct task* current_task;
     if (current_task) {
         new_task->uid = current_task->uid;
@@ -293,15 +304,118 @@ int task_is_alive(struct task* t) {
     return 0;
 }
 
+static struct task* find_task_any(unsigned int pid) {
+    struct task* iter = ready_queue;
+    if (iter) {
+        do {
+            if (iter->id == pid) return iter;
+            iter = iter->next;
+        } while (iter != ready_queue);
+    }
+    for (iter = zombie_list; iter; iter = iter->next) {
+        if (iter->id == pid) return iter;
+    }
+    return NULL;
+}
+
+// Only tasks in the ready ring can be a living parent; zombies and dead
+// tasks are unlinked from it.
+static int task_has_living_parent(unsigned int pid) {
+    struct task* iter = ready_queue;
+    if (!iter) return 0;
+    do {
+        if (iter->id == pid && iter != current_task) return 1;
+        iter = iter->next;
+    } while (iter != ready_queue);
+    // The parent may be the caller itself (it cannot wait on itself, but
+    // a task's own id must not count as a living parent here).
+    return 0;
+}
+
+// Fully release a zombie: unlink from the zombie list and free every
+// resource it still holds (address space, kernel stack, struct).
+// Caller must hold interrupts disabled.
+static int reap_task(struct task* t) {
+    struct task** pp = &zombie_list;
+    while (*pp && *pp != t) pp = &(*pp)->next;
+    if (!*pp) return -1;
+
+    *pp = t->next;
+
+    unsigned int* pd = t->page_dir;
+    if (pd) {
+        for (int i = 32; i < 1024; i++) {
+            if (pd[i] & PAGE_PRESENT) {
+                unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
+                for (int j = 0; j < 1024; j++) {
+                    if (pt[j] & PAGE_PRESENT) {
+                        pmm_free_page((void*)(pt[j] & ~0xFFF));
+                    }
+                }
+                pmm_free_page((void*)pt);
+            }
+        }
+        pmm_free_page((void*)pd);
+        t->page_dir = NULL;
+    }
+    if (t->kernel_stack) {
+        pmm_free_page((void*)(t->kernel_stack - 4096));
+        t->kernel_stack = 0;
+    }
+
+    int status = t->exit_status;
+    kfree(t);
+    return status;
+}
+
+// Reap zombies orphaned by the death of their parent so background jobs
+// nobody waits for do not leak their task structs.
+static void orphan_sweep(unsigned int ppid) {
+    struct task* iter = zombie_list;
+    struct task* prev = NULL;
+    while (iter) {
+        struct task* next = iter->next;
+        if (iter->ppid == ppid) {
+            if (prev) prev->next = next;
+            else zombie_list = next;
+            // Detach before reaping: reap_task expects the node off-list.
+            iter->next = NULL;
+            reap_task(iter);
+        } else {
+            prev = iter;
+        }
+        iter = next;
+    }
+}
+
+// Common exit path: record status, release resources that belong to the
+// kernel rather than to scheduling, then either park the task as a
+// ZOMBIE for its parent to reap, or hand it to the deferred freer.
+// Must be called with t == current_task and interrupts disabled.
+static void task_exit_common(struct task* t, int status) {
+    t->exit_status = status;
+    close_task_fds(t);
+    orphan_sweep(t->id);
+
+    unlink_task_from_queue(t);
+
+    if (task_has_living_parent(t->ppid)) {
+        t->state = TASK_ZOMBIE;
+        t->next = zombie_list;
+        zombie_list = t;
+        wake_waiters_for_pid(t->id);
+    } else {
+        t->state = TASK_DEAD;
+        task_to_free = t; // Struct freed by the timer handler on a later tick.
+    }
+}
+
 void task_mark_current_dead(void) {
     struct task* dying = current_task;
     if (!dying) return;
 
-    dying->state = TASK_DEAD;
-    task_to_free = dying; // Struct itself is freed later by the timer handler.
-    close_task_fds(dying);
-    wake_waiters_for_pid(dying->id);
-    unlink_task_from_queue(dying);
+    // 139 = 128 + SIGSEGV, matching Unix exit status conventions.
+    task_exit_common(dying, 139);
 
     // Drop the dying address space before anyone else gets scheduled.
     asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
@@ -344,11 +458,7 @@ unsigned int timer_handler(unsigned int esp) {
         // Fully detach the dying task here: close its descriptors, wake up
         // waiters and remove it from the ready queue. Freeing the struct
         // while it is still linked would leave dangling next pointers.
-        current_task->state = TASK_DEAD;
-        task_to_free = current_task;
-        close_task_fds(current_task);
-        wake_waiters_for_pid(current_task->id);
-        unlink_task_from_queue(current_task);
+        task_exit_common(current_task, 130); // 128 + SIGINT
     } else {
         current_task->esp = esp;
     }
@@ -411,33 +521,35 @@ void yield(void) {
     asm volatile("int $32"); // Trigger a software interrupt to invoke the scheduler.
 }
 
-void destroy_current_process(void) {
+void destroy_current_process(int status) {
     asm volatile("cli");
-    task_mark_current_dead();
+    task_exit_common(current_task, status);
+    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
     asm volatile("int $32");
     while(1);
 }
 
+// wait(pid): blocks until the child exits and reaps it, returning its
+// exit status. Only own children can be waited for; returns -1 when the
+// pid does not exist, is not a child, or has already been reaped.
 int wait_for_task(unsigned int pid) {
-    unsigned int flags = irq_save();
-    int exists = 0;
-    struct task* iter = ready_queue;
-    if (iter) {
-        do {
-            if (iter->id == pid && iter->state != TASK_DEAD) { exists = 1; break; }
-            iter = iter->next;
-        } while (iter != ready_queue);
-    }
-    if (!exists) {
+    for (;;) {
+        unsigned int flags = irq_save();
+        struct task* t = find_task_any(pid);
+        if (!t || t->ppid != current_task->id || t->state == TASK_DEAD) {
+            irq_restore(flags);
+            return -1;
+        }
+        if (t->state == TASK_ZOMBIE) {
+            int status = reap_task(t);
+            irq_restore(flags);
+            return status;
+        }
+        current_task->state = TASK_SLEEPING;
+        current_task->waiting_for_pid = pid;
         irq_restore(flags);
-        return -1;
+        yield();
     }
-    
-    current_task->state = TASK_SLEEPING;
-    current_task->waiting_for_pid = pid;
-    irq_restore(flags);
-    yield();
-    return 0;
 }
 
 void sleep_on_io(void* io_obj) {
@@ -481,6 +593,8 @@ int task_fork(unsigned int esp) {
     child->waiting_for_pid = 0;
     child->waiting_for_io = NULL;
     child->pending_signals = 0;
+    child->ppid = parent->id;
+    child->exit_status = 0;
     child->uid = parent->uid;
     child->euid = parent->euid;
     child->gid = parent->gid;
@@ -596,6 +710,20 @@ int task_get_processes(void* buffer, int max_count) {
         count++;
         iter = iter->next;
     } while (iter != ready_queue && count < max_count);
+    
+    // Zombies live outside the ready ring but are still visible to ps.
+    for (iter = zombie_list; iter && count < max_count; iter = iter->next) {
+        info[count].id = iter->id;
+        info[count].state = iter->state;
+        
+        int i;
+        for (i = 0; i < 31 && iter->name[i]; i++) {
+            info[count].name[i] = iter->name[i];
+        }
+        info[count].name[i] = '\0';
+        
+        count++;
+    }
     
     return count;
 }

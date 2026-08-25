@@ -50,6 +50,9 @@ int main(int argc, char** argv) {
             case TASK_DEAD:
                 print("DEAD");
                 break;
+            case TASK_ZOMBIE:
+                print("ZOMBIE");
+                break;
             default:
                 print("UNKNOWN");
                 break;

@@ -10,11 +10,13 @@ typedef enum {
     TASK_RUNNING,
     TASK_READY,
     TASK_SLEEPING,
-    TASK_DEAD
+    TASK_DEAD,
+    TASK_ZOMBIE
 } task_state_t;
 
 struct task {
     unsigned int id;
+    unsigned int ppid;      // Parent pid; zombies are reaped by this parent.
     unsigned int esp;
     unsigned int kernel_stack;
     unsigned int* page_dir;
@@ -33,6 +35,7 @@ struct task {
     unsigned int gid;
     unsigned int egid;
     unsigned int umask;
+    int exit_status;        // Valid while in TASK_ZOMBIE.
 };
 
 extern struct task* current_task;
@@ -42,7 +45,7 @@ struct task* create_task(void (*entry_point)(void));
 void create_user_task(void (*entry_point)(void));
 struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int stack_top);
 int wait_for_task(unsigned int pid);
-void destroy_current_process(void);
+void destroy_current_process(int status);
 void sleep(unsigned int ms);
 void sleep_on_io(void* io_obj);
 void wakeup_tasks_waiting_for_io(void* io_obj);

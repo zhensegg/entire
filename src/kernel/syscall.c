@@ -78,18 +78,18 @@ void syscall_handler(unsigned int esp) {
         case 1:
             if (!validate_user_string((const char*)arg1)) {
                 vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             vga_print((const char*)arg1);
             break;
         case 2:
-            destroy_current_process();
+            destroy_current_process((int)arg1);
             break;
         case 3:
             if (!validate_user_ptr((void*)arg2, arg3)) {
                 vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_read(arg1, (char*)arg2, arg3);
@@ -97,7 +97,7 @@ void syscall_handler(unsigned int esp) {
         case 4:
             if (!validate_user_string((const char*)arg1)) {
                 vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             extern int elf_load(const char* filename);
@@ -108,7 +108,7 @@ void syscall_handler(unsigned int esp) {
             break;
         case 6:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             int fd = fs_open((const char*)arg1);
@@ -116,7 +116,7 @@ void syscall_handler(unsigned int esp) {
             break;
         case 7:
             if (!validate_user_ptr((void*)arg2, arg3)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_write(arg1, (const char*)arg2, arg3);
@@ -129,28 +129,28 @@ void syscall_handler(unsigned int esp) {
             break;
         case 10:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_create_dir((const char*)arg1);
             break;
         case 11:
             if (!validate_user_string((const char*)arg1) || !validate_user_ptr((void*)arg2, arg3)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_list((const char*)arg1, (char*)arg2, arg3, arg4);
             break;
         case 12:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_delete((const char*)arg1);
             break;
         case 13:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_change_dir((const char*)arg1);
@@ -158,7 +158,7 @@ void syscall_handler(unsigned int esp) {
         case 14:
             {
                 if (!validate_user_ptr((void*)arg1, arg2)) {
-                    destroy_current_process();
+                    destroy_current_process(139);
                     break;
                 }
                 const char* cwd = fs_get_cwd();
@@ -174,14 +174,14 @@ void syscall_handler(unsigned int esp) {
             break;
         case 15:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_create_file((const char*)arg1);
             break;
         case 16:
             if (!validate_user_ptr((void*)arg1, 6 * sizeof(int))) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             {
@@ -193,7 +193,7 @@ void syscall_handler(unsigned int esp) {
             break;
         case 17:
             if (!validate_user_ptr((void*)arg1, 2 * sizeof(int))) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_pipe((int*)arg1);
@@ -203,11 +203,11 @@ void syscall_handler(unsigned int esp) {
             break;
         case 19:
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             if (arg2 != 0 && !validate_user_string((const char*)arg2)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = elf_exec((const char*)arg1, (const char*)arg2, regs);
@@ -295,14 +295,14 @@ void syscall_handler(unsigned int esp) {
             break;
         case 29: // sys_chown
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_chown((const char*)arg1, arg2, arg3);
             break;
         case 30: // sys_chmod
             if (!validate_user_string((const char*)arg1)) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_chmod((const char*)arg1, arg2);
@@ -313,7 +313,7 @@ void syscall_handler(unsigned int esp) {
             break;
         case 32: // sys_stat
             if (!validate_user_string((const char*)arg1) || !validate_user_ptr((void*)arg2, sizeof(struct fs_stat))) {
-                destroy_current_process();
+                destroy_current_process(139);
                 break;
             }
             regs->eax = fs_stat((const char*)arg1, (struct fs_stat*)arg2);

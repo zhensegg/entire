@@ -5,7 +5,8 @@ typedef enum {
     TASK_RUNNING = 0,
     TASK_READY = 1,
     TASK_SLEEPING = 2,
-    TASK_DEAD = 3
+    TASK_DEAD = 3,
+    TASK_ZOMBIE = 4
 } process_state_t;
 
 struct process_info {
