@@ -1,10 +1,12 @@
 #include "devfs.h"
 #include "../../lib/lib.h"
 #include "../../drivers/vga/vga.h"
+#include "../../drivers/serial/serial.h"
 
 static int devfs_open(const char* path) {
     if (strcmp(path, "tty0") == 0) return 0;
     if (strcmp(path, "null") == 0) return 0;
+    if (strcmp(path, "ttyS0") == 0) return 0;
     return -1;
 }
 
@@ -21,6 +23,9 @@ static int devfs_read(const char* path, char* buf, size_t size, unsigned int off
     }
     if (strcmp(path, "null") == 0) {
         return 0; // EOF
+    }
+    if (strcmp(path, "ttyS0") == 0) {
+        return 0; // Serial input not supported yet: reads return EOF.
     }
     return -1;
 }
@@ -40,6 +45,12 @@ static int devfs_write(const char* path, const char* data, size_t size, unsigned
         return size;
     }
     if (strcmp(path, "null") == 0) {
+        return size;
+    }
+    if (strcmp(path, "ttyS0") == 0) {
+        for (size_t i = 0; i < size; i++) {
+            serial_putc(data[i]);
+        }
         return size;
     }
     return -1;
@@ -65,9 +76,10 @@ static int devfs_list_dir(const char* path, char* output, unsigned int output_si
     if (path[0] == '\0' || strcmp(path, "/") == 0) {
         if (detailed) {
             strcat(output, "2026-01-01 00:00  0  tty0\n");
+            strcat(output, "2026-01-01 00:00  0  ttyS0\n");
             strcat(output, "2026-01-01 00:00  0  null\n");
         } else {
-            strcat(output, "tty0 null ");
+            strcat(output, "tty0 ttyS0 null ");
         }
         return 0;
     }
@@ -75,7 +87,7 @@ static int devfs_list_dir(const char* path, char* output, unsigned int output_si
 }
 
 static int devfs_get_size(const char* path) {
-    if (strcmp(path, "tty0") == 0 || strcmp(path, "null") == 0) return 0;
+    if (strcmp(path, "tty0") == 0 || strcmp(path, "null") == 0 || strcmp(path, "ttyS0") == 0) return 0;
     return -1;
 }
 

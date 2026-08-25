@@ -95,6 +95,60 @@ void OSmain(unsigned int magic, unsigned int addr) {
     }
     
     vga_print("Starting User Space...\n");
+
+    // Headless test mode: run the userland test suite with stdout/stderr
+    // redirected to COM1, then report the exit status and power off.
+    if (mbi && (mbi->flags & (1 << 2))) {
+        const char* cl = (const char*)mbi->cmdline;
+        int is_alltests = 0;
+        for (int i = 0; cl[i]; i++) {
+            const char* p = "alltests";
+            int match = 1;
+            for (int j = 0; p[j]; j++) {
+                if (cl[i+j] != p[j]) { match = 0; break; }
+            }
+            if (match) { is_alltests = 1; break; }
+        }
+        if (is_alltests) {
+            serial_write("aurux: alltests mode\n");
+            // Keep our own descriptor open; sharing the pointer plus a
+            // refcount bump must leave no window where another open()
+            // could steal the slot.
+            int sfd = fs_open("/dev/ttyS0");
+            global_file_descriptor_t* sout = (sfd >= 0)
+                ? (global_file_descriptor_t*)current_task->fd_table[sfd]
+                : NULL;
+
+            int pid = elf_load("/bin/alltests.elf");
+            if (pid >= 0) {
+                struct task* t = task_get_by_id((unsigned int)pid);
+                if (t && sout) {
+                    t->fd_table[1] = sout;
+                    t->fd_table[2] = sout;
+                    sout->refcount += 2;
+                }
+                int status = wait_for_task((unsigned int)pid);
+                serial_write("ALLTESTS_EXIT status=");
+                { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
+                  unsigned int av = (unsigned int)(v < 0 ? -v : v);
+                  if (av == 0) tmp[m++] = '0';
+                  while (av > 0) { tmp[m++] = '0' + (char)(av % 10); av /= 10; }
+                  if (v < 0) tmp[n2++] = '-';
+                  char b[14]; int bi = 0;
+                  for (int k = 0; k < n2; k++) b[bi++] = tmp[k];
+                  while (m > 0) b[bi++] = tmp[--m];
+                  b[bi] = '\0';
+                  serial_write(b); }
+                serial_write("\n");
+            } else {
+                serial_write("ALLTESTS_EXIT status=-1 (load failed)\n");
+            }
+
+            outw(0x604, 0x2000);
+            while (1) asm volatile("hlt");
+        }
+    }
+
     int pid = elf_load("/bin/login.elf");
 #ifdef CRASH_TEST
     // Temporary verification path: also start the crash diagnostic.

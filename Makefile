@@ -96,6 +96,14 @@ smoketest: $(IMAGE)
 		-kernel $(KERNEL) -hda $(IMAGE) \
 		-append "test_all" -serial stdio
 
+# Full userland test suite (fork/exec/wait, pipes, signals, ps/ls/cat,
+# zombies, permission checks). Output goes to COM1; exits nonzero on failure.
+alltests: $(IMAGE)
+	qemu-system-i386 -display none -no-reboot \
+		-device isa-debug-exit,iobase=0x604,iosize=0x2 \
+		-kernel $(KERNEL) -hda $(IMAGE) \
+		-append "alltests" -serial stdio
+
 debug: $(IMAGE)
 	qemu-system-i386 -s -S $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
 
