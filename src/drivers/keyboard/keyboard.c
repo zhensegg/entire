@@ -121,7 +121,7 @@ void keyboard_handler_main(void) {
                 if (target && !task_is_alive(target)) target = NULL;
                 if (!target && current_task && current_task->page_dir != 0) target = current_task;
                 if (target && target->page_dir != 0) { // user task
-                    target->pending_signals |= 2; // SIGINT
+                    target->pending_signals |= (1u << 2); // SIGINT: bit N = signal N
                 }
             } else if (character != 0) {
                 key_buffer[key_write_pos] = character;

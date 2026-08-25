@@ -30,6 +30,8 @@ struct task {
     unsigned int waiting_for_pid;
     void* waiting_for_io;
     struct task* next;
+    struct task* znext; // Separate chain link for TASK_ZOMBIE: reusing ->next
+                        // would break the scheduler's ring-successor invariant.
     void* fd_table[16]; // Pointers to global_file_descriptor_t
     unsigned int pending_signals;
     unsigned int heap_start;
@@ -59,6 +61,7 @@ int task_kill(unsigned int pid, int signal);
 int task_get_processes(void* buf, int max_count);
 void task_mark_current_dead(void);
 int task_is_alive(struct task* t);
+struct task* task_get_by_id(unsigned int pid);
 
 unsigned int timer_handler(unsigned int esp);
 

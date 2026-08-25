@@ -32,6 +32,7 @@ void tasking_init(void) {
     main_task->sleep_ticks = 0;
     main_task->waiting_for_pid = 0;
     main_task->waiting_for_io = NULL;
+    main_task->znext = NULL;
     main_task->pending_signals = 0;
     main_task->ppid = 0;
     main_task->exit_status = 0;
@@ -70,6 +71,7 @@ struct task* create_task(void (*entry_point)(void)) {
     new_task->sleep_ticks = 0;
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
+    new_task->znext = NULL;
     new_task->pending_signals = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
@@ -132,6 +134,7 @@ void create_user_task(void (*entry_point)(void)) {
     new_task->sleep_ticks = 0;
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
+    new_task->znext = NULL;
     new_task->pending_signals = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
@@ -195,6 +198,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     new_task->sleep_ticks = 0;
     new_task->waiting_for_pid = 0;
     new_task->waiting_for_io = NULL;
+    new_task->znext = NULL;
     new_task->pending_signals = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
@@ -312,10 +316,17 @@ static struct task* find_task_any(unsigned int pid) {
             iter = iter->next;
         } while (iter != ready_queue);
     }
-    for (iter = zombie_list; iter; iter = iter->next) {
+    for (iter = zombie_list; iter; iter = iter->znext) {
         if (iter->id == pid) return iter;
     }
     return NULL;
+}
+
+struct task* task_get_by_id(unsigned int pid) {
+    unsigned int flags = irq_save();
+    struct task* t = find_task_any(pid);
+    irq_restore(flags);
+    return t;
 }
 
 // Only tasks in the ready ring can be a living parent; zombies and dead
@@ -337,10 +348,10 @@ static int task_has_living_parent(unsigned int pid) {
 // Caller must hold interrupts disabled.
 static int reap_task(struct task* t) {
     struct task** pp = &zombie_list;
-    while (*pp && *pp != t) pp = &(*pp)->next;
+    while (*pp && *pp != t) pp = &(*pp)->znext;
     if (!*pp) return -1;
 
-    *pp = t->next;
+    *pp = t->znext;
 
     unsigned int* pd = t->page_dir;
     if (pd) {
@@ -376,12 +387,11 @@ static void orphan_sweep(unsigned int ppid) {
     struct task* iter = zombie_list;
     struct task* prev = NULL;
     while (iter) {
-        struct task* next = iter->next;
+        struct task* next = iter->znext;
         if (iter->ppid == ppid) {
-            if (prev) prev->next = next;
+            if (prev) prev->znext = next;
             else zombie_list = next;
-            // Detach before reaping: reap_task expects the node off-list.
-            iter->next = NULL;
+            iter->znext = NULL;
             reap_task(iter);
         } else {
             prev = iter;
@@ -458,7 +468,7 @@ unsigned int timer_handler(unsigned int esp) {
         return esp;
     }
     
-    if (current_task->pending_signals & 2) { // SIGINT
+    if (current_task->pending_signals & (1u << 2)) { // SIGINT (bit N = signal N)
         // Fully detach the dying task here: close its descriptors, wake up
         // waiters and remove it from the ready queue. Freeing the struct
         // while it is still linked would leave dangling next pointers.
@@ -467,10 +477,19 @@ unsigned int timer_handler(unsigned int esp) {
         current_task->esp = esp;
     }
     
-    struct task* next_task = current_task->next;
+    // A dying current task is no longer part of the ring, and once it became
+    // a zombie its ->next must not be trusted as a ring successor. In that
+    // case both the sleep walk and the scheduling search start at the ring
+    // head instead of current's successor.
+    struct task* walk_head = ready_queue;
+    if (current_task->state != TASK_DEAD && current_task->state != TASK_ZOMBIE) {
+        walk_head = current_task->next;
+    }
     
-    struct task* iter = current_task->next;
-    do {
+    struct task* next_task = walk_head ? walk_head : NULL;
+    
+    struct task* iter = walk_head;
+    if (iter) do {
         if (iter->state == TASK_SLEEPING) {
             // Only timed sleeps have no wait target at all; tasks blocked
             // on IO or on a pid are woken exclusively by their producer,
@@ -481,11 +500,19 @@ unsigned int timer_handler(unsigned int esp) {
             }
         }
         iter = iter->next;
-    } while (iter != current_task->next);
+    } while (iter != walk_head);
     
-    while (next_task->state != TASK_READY && next_task->state != TASK_RUNNING) {
+    while (next_task && next_task->state != TASK_READY && next_task->state != TASK_RUNNING) {
         next_task = next_task->next;
-        // Single runnable task detection ensures loop termination.
+        if (next_task == walk_head) break; // Full circle: nothing runnable.
+    }
+    
+    if (!next_task || (next_task->state != TASK_READY && next_task->state != TASK_RUNNING)) {
+        // Nothing runnable right now (should not happen with the idle task,
+        // but never return a bogus context): keep the faulting frame and
+        // retry on the next tick.
+        outb(0x20, 0x20);
+        return esp;
     }
     
     // State modification is omitted as kernel threads default to a ready state unless sleeping.
@@ -571,20 +598,14 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
     if (!ready_queue) return;
     unsigned int flags = irq_save();
     struct task* iter = ready_queue;
-    int woken = 0;
     do {
         if (iter->state == TASK_SLEEPING && iter->waiting_for_io == io_obj) {
             iter->state = TASK_READY;
             iter->waiting_for_io = NULL;
-            woken++;
         }
         iter = iter->next;
     } while (iter != ready_queue);
     irq_restore(flags);
-    if (woken) {
-        extern void serial_write(const char*);
-        serial_write("[dbg] woke N readers\n");
-    }
 }
 
 int task_fork(unsigned int esp) {
@@ -605,6 +626,7 @@ int task_fork(unsigned int esp) {
     child->sleep_ticks = 0;
     child->waiting_for_pid = 0;
     child->waiting_for_io = NULL;
+    child->znext = NULL;
     child->pending_signals = 0;
     child->ppid = parent->id;
     child->exit_status = 0;
@@ -732,7 +754,7 @@ int task_get_processes(void* buffer, int max_count) {
     } while (iter != ready_queue && count < max_count);
     
     // Zombies live outside the ready ring but are still visible to ps.
-    for (iter = zombie_list; iter && count < max_count; iter = iter->next) {
+    for (iter = zombie_list; iter && count < max_count; iter = iter->znext) {
         info[count].id = iter->id;
         info[count].state = iter->state;
         
