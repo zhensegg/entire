@@ -69,6 +69,11 @@ int elf_load(const char* filename) {
     
     unsigned int current_pd;
     asm volatile("mov %%cr3, %0" : "=r"(current_pd));
+    // The following section dereferences user-space virtual addresses
+    // directly, which is only valid while new_pd is loaded. A timer tick
+    // would reschedule and restore another CR3 underneath us, so this
+    // window must be non-preemptible.
+    unsigned int irq_flags = irq_save();
     asm volatile("mov %0, %%cr3" :: "r"(new_pd));
     
     for (int i = 0; i < ehdr.e_phnum; i++) {
@@ -102,9 +107,6 @@ int elf_load(const char* filename) {
     
     unsigned int esp = user_stack_top;
     
-    // Switch to new_pd to write to the stack
-    asm volatile("mov %0, %%cr3" :: "r"(new_pd));
-    
     // Set up argc and argv for elf_load
     int argc = 1;
     char* argv[2];
@@ -132,6 +134,7 @@ int elf_load(const char* filename) {
     *(unsigned int*)esp = 0;
     
     asm volatile("mov %0, %%cr3" :: "r"(current_pd));
+    irq_restore(irq_flags);
     
     kfree(phdrs);
     fs_close(fd);
@@ -215,6 +218,11 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     
     extern struct task* current_task;
     unsigned int* old_pd = current_task->page_dir;
+    
+    // Everything below dereferences user virtual addresses or frees the
+    // old address space; a reschedule mid-way would switch CR3 under us.
+    // Run the whole replacement non-preemptibly.
+    unsigned int irq_flags = irq_save();
     
     // Switch immediately to new page directory so we can read directly into memory
     current_task->page_dir = new_pd;
@@ -327,6 +335,8 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
         }
     }
     pmm_free_page((void*)old_pd);
+    
+    irq_restore(irq_flags);
     
     kfree(phdrs);
     fs_close(fd);
