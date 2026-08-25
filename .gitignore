@@ -7,3 +7,4 @@ message.txt
 build/
 serial.log
 run_qemu_serial.bat
+.DS_Store
