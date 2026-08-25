@@ -468,7 +468,10 @@ unsigned int timer_handler(unsigned int esp) {
     struct task* iter = current_task->next;
     do {
         if (iter->state == TASK_SLEEPING) {
-            if (iter->waiting_for_pid == 0) {
+            // Only timed sleeps have no wait target at all; tasks blocked
+            // on IO or on a pid are woken exclusively by their producer,
+            // never by the timer.
+            if (iter->waiting_for_pid == 0 && iter->waiting_for_io == NULL) {
                 if (iter->sleep_ticks > 0) iter->sleep_ticks--;
                 if (iter->sleep_ticks == 0) iter->state = TASK_READY;
             }
@@ -564,14 +567,20 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
     if (!ready_queue) return;
     unsigned int flags = irq_save();
     struct task* iter = ready_queue;
+    int woken = 0;
     do {
         if (iter->state == TASK_SLEEPING && iter->waiting_for_io == io_obj) {
             iter->state = TASK_READY;
             iter->waiting_for_io = NULL;
+            woken++;
         }
         iter = iter->next;
     } while (iter != ready_queue);
     irq_restore(flags);
+    if (woken) {
+        extern void serial_write(const char*);
+        serial_write("[dbg] woke N readers\n");
+    }
 }
 
 int task_fork(unsigned int esp) {
