@@ -140,6 +140,13 @@ int fs_pipe(int fd_array[2]) {
     extern struct fs_driver pipe_fs_driver;
     extern struct task* current_task;
     
+    pipe_t* p = (pipe_t*)kmalloc(sizeof(pipe_t));
+    if (!p) return -1;
+    
+    // All four slot allocations plus table updates form one critical section,
+    // so concurrent pipe() calls cannot interleave and corrupt the tables.
+    unsigned int irq_flags = irq_save();
+    
     int g_r = -1, g_w = -1;
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
         if (!global_fd_table[i].used) {
@@ -147,7 +154,11 @@ int fs_pipe(int fd_array[2]) {
             else if (g_w == -1) { g_w = i; break; }
         }
     }
-    if (g_r == -1 || g_w == -1) return -1;
+    if (g_r == -1 || g_w == -1) {
+        irq_restore(irq_flags);
+        kfree(p);
+        return -1;
+    }
     
     int l_r = -1, l_w = -1;
     for (int i = 0; i < 16; i++) {
@@ -156,10 +167,12 @@ int fs_pipe(int fd_array[2]) {
             else if (l_w == -1) { l_w = i; break; }
         }
     }
-    if (l_r == -1 || l_w == -1) return -1;
+    if (l_r == -1 || l_w == -1) {
+        irq_restore(irq_flags);
+        kfree(p);
+        return -1;
+    }
     
-    pipe_t* p = (pipe_t*)kmalloc(sizeof(pipe_t));
-    if (!p) return -1;
     p->read_pos = 0;
     p->write_pos = 0;
     p->bytes_available = 0;
@@ -185,6 +198,8 @@ int fs_pipe(int fd_array[2]) {
     current_task->fd_table[l_r] = &global_fd_table[g_r];
     current_task->fd_table[l_w] = &global_fd_table[g_w];
     
+    irq_restore(irq_flags);
+    
     fd_array[0] = l_r;
     fd_array[1] = l_w;
     
@@ -192,20 +207,27 @@ int fs_pipe(int fd_array[2]) {
 }
 
 // Resolves a path against the current working directory.
-void fs_resolve_path(const char* input_path, char* absolute_path) {
+// Returns 0 on success, -1 if the path is malformed or too long.
+// The output buffer must hold at least 256 bytes.
+int fs_resolve_path(const char* input_path, char* absolute_path) {
+    char temp[256];
+    int t_idx;
+
+    if (!input_path || strlen(input_path) >= 256) return -1;
+
     if (input_path[0] == '/') {
         strcpy(absolute_path, input_path);
     } else {
+        size_t cwd_len = strlen(current_path);
+        if (cwd_len + 1 + strlen(input_path) >= 256) return -1;
         strcpy(absolute_path, current_path);
-        if (absolute_path[strlen(absolute_path) - 1] != '/') {
-            strcat(absolute_path, "/");
+        if (cwd_len > 0 && absolute_path[cwd_len - 1] != '/') {
+            absolute_path[cwd_len++] = '/';
         }
-        strcat(absolute_path, input_path);
+        strcpy(absolute_path + cwd_len, input_path);
     }
     
     // Normalize the absolute path to handle . and .. directories.
-    char temp[256];
-    int t_idx = 0;
     temp[0] = '/';
     temp[1] = '\0';
     t_idx = 1;
@@ -220,6 +242,7 @@ void fs_resolve_path(const char* input_path, char* absolute_path) {
         char token[64];
         int tok_idx = 0;
         while (absolute_path[i] != '\0' && absolute_path[i] != '/') {
+            if (tok_idx >= 63) return -1; // Path component too long
             token[tok_idx++] = absolute_path[i++];
         }
         token[tok_idx] = '\0';
@@ -232,6 +255,7 @@ void fs_resolve_path(const char* input_path, char* absolute_path) {
                 while (t_idx > 0 && temp[t_idx-1] != '/') t_idx--;
             }
         } else {
+            if (t_idx + tok_idx + 2 >= 256) return -1; // Result too long
             for(int k=0; k<tok_idx; k++) {
                 temp[t_idx++] = token[k];
             }
@@ -246,11 +270,12 @@ void fs_resolve_path(const char* input_path, char* absolute_path) {
     }
     
     strcpy(absolute_path, temp);
+    return 0;
 }
 
 int fs_open(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
@@ -260,6 +285,9 @@ int fs_open(const char* path) {
     if (open_err < 0) return open_err;
     
     extern struct task* current_task;
+    // Slot allocation in both tables must be atomic, otherwise two
+    // concurrently opening tasks can grab the same descriptor slot.
+    unsigned int irq_flags = irq_save();
     int l_fd = -1;
     for (int i = 0; i < 16; i++) {
         if (!current_task->fd_table[i]) {
@@ -267,7 +295,10 @@ int fs_open(const char* path) {
             break;
         }
     }
-    if (l_fd == -1) return -1;
+    if (l_fd == -1) {
+        irq_restore(irq_flags);
+        return -1;
+    }
     
     int g_fd = -1;
     for (int i = 0; i < MAX_OPEN_FILES; i++) {
@@ -276,7 +307,10 @@ int fs_open(const char* path) {
             break;
         }
     }
-    if (g_fd == -1) return -1;
+    if (g_fd == -1) {
+        irq_restore(irq_flags);
+        return -1;
+    }
     
     global_fd_table[g_fd].used = 1;
     global_fd_table[g_fd].refcount = 1;
@@ -287,6 +321,7 @@ int fs_open(const char* path) {
     global_fd_table[g_fd].mode = 0;
     
     current_task->fd_table[l_fd] = &global_fd_table[g_fd];
+    irq_restore(irq_flags);
     return l_fd;
 }
 
@@ -327,16 +362,27 @@ int fs_seek(int fd, unsigned int offset) {
 int fs_close(int fd) {
     extern struct task* current_task;
     if (fd < 0 || fd >= 16 || !current_task->fd_table[fd]) return -1;
+    
+    // Refcount updates must be atomic; descriptor parameters are captured
+    // locally because the slot becomes reusable before driver->close runs.
+    unsigned int irq_flags = irq_save();
     global_file_descriptor_t* gfd = (global_file_descriptor_t*)current_task->fd_table[fd];
     
     current_task->fd_table[fd] = 0;
     
     gfd->refcount--;
-    if (gfd->refcount <= 0) {
-        if (gfd->driver && gfd->driver->close) {
-            gfd->driver->close(gfd->offset, gfd->internal_data, gfd->mode);
-        }
+    int do_close = (gfd->refcount <= 0);
+    if (do_close) {
         gfd->used = 0;
+    }
+    struct fs_driver* drv = gfd->driver;
+    unsigned int offset = gfd->offset;
+    void* internal_data = gfd->internal_data;
+    int mode = gfd->mode;
+    irq_restore(irq_flags);
+    
+    if (do_close && drv && drv->close) {
+        drv->close(offset, internal_data, mode);
     }
     return 0;
 }
@@ -348,20 +394,22 @@ int fs_dup2(int oldfd, int newfd) {
     
     if (oldfd == newfd) return newfd;
     
+    unsigned int irq_flags = irq_save();
     if (current_task->fd_table[newfd]) {
-        fs_close(newfd);
+        fs_close(newfd); // Nested irq_save/restore keeps this atomic.
     }
     
     global_file_descriptor_t* gfd = (global_file_descriptor_t*)current_task->fd_table[oldfd];
     gfd->refcount++;
     current_task->fd_table[newfd] = gfd;
+    irq_restore(irq_flags);
     
     return newfd;
 }
 
 int fs_create_file(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
@@ -370,7 +418,7 @@ int fs_create_file(const char* path) {
 
 int fs_create_dir(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
@@ -379,7 +427,7 @@ int fs_create_dir(const char* path) {
 
 int fs_delete(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
@@ -388,7 +436,7 @@ int fs_delete(const char* path) {
 
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     
     output[0] = '\0';
     
@@ -404,15 +452,20 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
     }
     
     if (driver && driver->list_dir) {
-        char drv_out[2048];
+        // A kernel task stack is only one page, so a 2KB scratch buffer
+        // cannot live on the stack; use the heap instead.
+        char* drv_out = (char*)kmalloc(2048);
+        if (!drv_out) return -1;
         drv_out[0] = '\0';
         int res = driver->list_dir(rel_path, drv_out, 2048, detailed);
         if (res >= 0) {
             if (strlen(output) + strlen(drv_out) < output_size) {
                 strcat(output, drv_out);
             }
+            kfree(drv_out);
             return 0;
         }
+        kfree(drv_out);
     }
     
     if (output[0] != '\0') return 0;
@@ -421,7 +474,7 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
 
 int fs_change_dir(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
@@ -439,7 +492,7 @@ const char* fs_get_cwd(void) {
 
 int fs_exists(const char* path) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
@@ -448,7 +501,7 @@ int fs_exists(const char* path) {
 
 int fs_chown(const char* path, int uid, int gid) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->chown) return -1;
@@ -457,7 +510,7 @@ int fs_chown(const char* path, int uid, int gid) {
 
 int fs_chmod(const char* path, int mode) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->chmod) return -1;
@@ -466,7 +519,7 @@ int fs_chmod(const char* path, int mode) {
 
 int fs_stat(const char* path, struct fs_stat* st) {
     char abs_path[256];
-    fs_resolve_path(path, abs_path);
+    if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->stat) return -1;

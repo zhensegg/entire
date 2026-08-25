@@ -76,6 +76,10 @@ static int ext2_write_inode_sync(uint32_t inode_num, ext2_inode_t* inode) {
     uint32_t block_index = (index_in_bg * inode_size) / block_size;
     uint32_t offset_in_block = (index_in_bg * inode_size) % block_size;
     
+    // Read-modify-write of a shared inode table block must be atomic,
+    // otherwise concurrent writers to different inodes in the same block
+    // overwrite each other's changes.
+    unsigned int irq_flags = irq_save();
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
     ext2_read_block(inode_table_block + block_index, block_buf);
     
@@ -83,41 +87,54 @@ static int ext2_write_inode_sync(uint32_t inode_num, ext2_inode_t* inode) {
     ext2_write_block(inode_table_block + block_index, block_buf);
     
     kfree(block_buf);
+    irq_restore(irq_flags);
     return 0;
 }
 
 static uint32_t ext2_allocate_block(void) {
     if (sb.s_free_blocks_count == 0) return 0;
+    // Bitmap read-modify-write is not atomic; without this critical section
+    // two tasks can be preempted between read and write and allocate the
+    // same block twice.
+    unsigned int irq_flags = irq_save();
+    uint32_t result = 0;
     for (uint32_t g = 0; g < num_groups; g++) {
         if (bgd_table[g].bg_free_blocks_count > 0) {
             uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
             ext2_read_block(bgd_table[g].bg_block_bitmap, bitmap);
             for (uint32_t byte = 0; byte < block_size; byte++) {
                 if (bitmap[byte] != 0xFF) {
+                    int found = 0;
                     for (int bit = 0; bit < 8; bit++) {
                         if (!(bitmap[byte] & (1 << bit))) {
                             bitmap[byte] |= (1 << bit);
                             ext2_write_block(bgd_table[g].bg_block_bitmap, bitmap);
-                            kfree(bitmap);
                             bgd_table[g].bg_free_blocks_count--;
                             sb.s_free_blocks_count--;
                             ext2_write_bgd();
                             ext2_write_superblock();
-                            return g * blocks_per_group + (byte * 8 + bit) + sb.s_first_data_block;
+                            result = g * blocks_per_group + (byte * 8 + bit) + sb.s_first_data_block;
+                            found = 1;
+                            break;
                         }
                     }
+                    kfree(bitmap);
+                    if (found) goto done;
                 }
             }
             kfree(bitmap);
         }
     }
-    return 0;
+done:
+    irq_restore(irq_flags);
+    return result;
 }
 
 static void ext2_free_block(uint32_t block) {
     if (block < sb.s_first_data_block || block >= sb.s_blocks_count) return;
     uint32_t bg_index = (block - sb.s_first_data_block) / blocks_per_group;
     uint32_t bit_index = (block - sb.s_first_data_block) % blocks_per_group;
+    unsigned int irq_flags = irq_save();
     uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
     ext2_read_block(bgd_table[bg_index].bg_block_bitmap, bitmap);
     bitmap[bit_index / 8] &= ~(1 << (bit_index % 8));
@@ -127,40 +144,51 @@ static void ext2_free_block(uint32_t block) {
     sb.s_free_blocks_count++;
     ext2_write_bgd();
     ext2_write_superblock();
+    irq_restore(irq_flags);
 }
 
 static uint32_t ext2_allocate_inode(void) {
     if (sb.s_free_inodes_count == 0) return 0;
+    // Same critical section requirement as ext2_allocate_block.
+    unsigned int irq_flags = irq_save();
+    uint32_t result = 0;
     for (uint32_t g = 0; g < num_groups; g++) {
         if (bgd_table[g].bg_free_inodes_count > 0) {
             uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
             ext2_read_block(bgd_table[g].bg_inode_bitmap, bitmap);
             for (uint32_t byte = 0; byte < block_size; byte++) {
                 if (bitmap[byte] != 0xFF) {
+                    int found = 0;
                     for (int bit = 0; bit < 8; bit++) {
                         if (!(bitmap[byte] & (1 << bit))) {
                             bitmap[byte] |= (1 << bit);
                             ext2_write_block(bgd_table[g].bg_inode_bitmap, bitmap);
-                            kfree(bitmap);
                             bgd_table[g].bg_free_inodes_count--;
                             sb.s_free_inodes_count--;
                             ext2_write_bgd();
                             ext2_write_superblock();
-                            return g * inodes_per_group + (byte * 8 + bit) + 1;
+                            result = g * inodes_per_group + (byte * 8 + bit) + 1;
+                            found = 1;
+                            break;
                         }
                     }
+                    kfree(bitmap);
+                    if (found) goto done;
                 }
             }
             kfree(bitmap);
         }
     }
-    return 0;
+done:
+    irq_restore(irq_flags);
+    return result;
 }
 
 static void ext2_free_inode(uint32_t inode_num) {
     if (inode_num == 0 || inode_num > sb.s_inodes_count) return;
     uint32_t bg_index = (inode_num - 1) / inodes_per_group;
     uint32_t bit_index = (inode_num - 1) % inodes_per_group;
+    unsigned int irq_flags = irq_save();
     uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
     ext2_read_block(bgd_table[bg_index].bg_inode_bitmap, bitmap);
     bitmap[bit_index / 8] &= ~(1 << (bit_index % 8));
@@ -170,6 +198,7 @@ static void ext2_free_inode(uint32_t inode_num) {
     sb.s_free_inodes_count++;
     ext2_write_bgd();
     ext2_write_superblock();
+    irq_restore(irq_flags);
 }
 
 static uint32_t ext2_get_file_block(ext2_inode_t* inode, uint32_t file_block) {
@@ -782,12 +811,17 @@ int ext2_chown(const char* path, int uid, int gid) {
     uint32_t inum;
     if (ext2_resolve_path(path, &inode, &inum) < 0) return -1;
     
-    if (current_task && current_task->euid != 0 && inode.i_uid != current_task->euid) {
+    // Only root may change ownership; letting an owner reassign uid/gid
+    // enables privilege escalation when combined with the SUID bit.
+    if (!current_task || current_task->euid != 0) {
         return -1;
     }
     
     if (uid != -1) inode.i_uid = uid;
     if (gid != -1) inode.i_gid = gid;
+    
+    // chown must clear SUID/SGID (POSIX behaviour).
+    inode.i_mode &= ~(EXT2_S_ISUID | EXT2_S_ISGID);
     
     ext2_write_inode_sync(inum, &inode);
     return 0;

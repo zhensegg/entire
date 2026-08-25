@@ -69,7 +69,7 @@ int fs_create_file(const char* path);
 int fs_create_dir(const char* path);
 int fs_delete(const char* path);
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed);
-void fs_resolve_path(const char* input_path, char* abs_path);
+int fs_resolve_path(const char* input_path, char* abs_path);
 int fs_change_dir(const char* path);
 const char* fs_get_cwd(void);
 int fs_exists(const char* path);
