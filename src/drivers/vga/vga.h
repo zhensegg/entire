@@ -10,5 +10,6 @@ void vga_update_cursor(void);
 void vga_set_cursor(int x, int y);
 int vga_get_cursor_x(void);
 int vga_get_cursor_y(void);
+void vga_enable_framebuffer(void);
 
 #endif

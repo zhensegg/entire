@@ -324,6 +324,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     
     // Clean up old address space
     for (int i = 256; i < 1024; i++) {
+            if (pde_is_fb_shared(i)) continue;
         if (old_pd[i] & PAGE_PRESENT) {
             unsigned int* pt = (unsigned int*)(old_pd[i] & ~0xFFF);
             for (int j = 0; j < 1024; j++) {

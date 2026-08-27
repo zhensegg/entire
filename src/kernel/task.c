@@ -356,6 +356,7 @@ static int reap_task(struct task* t) {
     unsigned int* pd = t->page_dir;
     if (pd) {
         for (int i = 32; i < 1024; i++) {
+            if (pde_is_fb_shared(i)) continue;
             if (pd[i] & PAGE_PRESENT) {
                 unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
                 for (int j = 0; j < 1024; j++) {
@@ -441,6 +442,7 @@ unsigned int timer_handler(unsigned int esp) {
         unsigned int* pd = task_to_free->page_dir;
         if (pd) {
             for (int i = 32; i < 1024; i++) {
+            if (pde_is_fb_shared(i)) continue;
                 if (pd[i] & PAGE_PRESENT) {
                     unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
                     for (int j = 0; j < 1024; j++) {
@@ -664,6 +666,7 @@ int task_fork(unsigned int esp) {
             pmm_free_page((void*)(new_kstack_phys + pg * 4096));
         }
         for (int i = 32; i < 1024; i++) {
+            if (pde_is_fb_shared(i)) continue;
             if (new_pd[i] & PAGE_PRESENT) {
                 unsigned int* pt = (unsigned int*)(new_pd[i] & ~0xFFF);
                 for (int j = 0; j < 1024; j++) {

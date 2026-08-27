@@ -78,6 +78,12 @@ unsigned int* create_address_space(void) {
         new_pd[i] = kernel_page_dir[i];
     }
     
+    // Share the framebuffer window into every address space so kernel
+    // console output (which runs on the process's CR3) can draw.
+    for (unsigned int i = FB_PDE_START; i < FB_PDE_END; i++) {
+        if (kernel_page_dir[i] & PAGE_PRESENT) new_pd[i] = kernel_page_dir[i];
+    }
+    
     // Note: VGA buffer at 0xB8000 is within the first 4MB and is copied automatically
     return new_pd;
 }
@@ -95,8 +101,15 @@ unsigned int* clone_address_space(unsigned int* current_pd) {
         new_pd[i] = current_pd[i];
     }
     
+    // Share the framebuffer window (kernel-owned PTs, writable from ring 0
+    // but visible while running on a user CR3).
+    for (unsigned int i = FB_PDE_START; i < FB_PDE_END; i++) {
+        if (current_pd[i] & PAGE_PRESENT) new_pd[i] = current_pd[i];
+    }
+    
     // Copy user PDEs
     for (int i = 32; i < 1024; i++) {
+        if (pde_is_fb_shared(i)) continue;
         if (current_pd[i] & PAGE_PRESENT) {
             unsigned int* parent_pt = (unsigned int*)(current_pd[i] & ~0xFFF);
             unsigned int* new_pt = (unsigned int*)pmm_alloc_page();

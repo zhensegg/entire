@@ -13,6 +13,7 @@
 #include "syscall.h"
 #include "../drivers/ata/ata.h"
 #include "../drivers/serial/serial.h"
+#include "gfx/fb.h"
 #include "elf.h"
 
 
@@ -31,6 +32,10 @@ void OSmain(unsigned int magic, unsigned int addr) {
     memory_init(mbi);
     paging_init();
     serial_write("aurux: paging enabled\n");
+    if (fb_init()) {
+        vga_enable_framebuffer();
+        serial_write("aurux: framebuffer console active\n");
+    }
     
     ata_init();
     fs_init();
