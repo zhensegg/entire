@@ -27,13 +27,13 @@ for code in range(FIRST, LAST + 1):
     d = ImageDraw.Draw(img)
     d.text((x, y), ch, font=font, fill=255)
     px = img.load()
-    rows = [[1 if px[xx, yy] >= 128 else 0 for xx in range(CELL_W)]
+    rows = [[px[xx, yy] for xx in range(CELL_W)]
             for yy in range(CELL_H)]
     glyphs.append(rows)
 
 # Sanity: every printable ASCII glyph except space must have ink.
 empty = [chr(FIRST + i) for i, g in enumerate(glyphs)
-         if chr(FIRST + i) != ' ' and not any(any(r) for r in g)]
+         if chr(FIRST + i) != ' ' and not any(any(r > 20 for r in row) for row in g)]
 if empty:
     raise SystemExit(f"empty glyphs: {empty!r}")
 
@@ -57,16 +57,22 @@ with open(OUT_HDR, "w") as f:
 
 cols, rows_n = 16, 6
 S = 2
-prev = Image.new("RGB", (cols * CELL_W * S, rows_n * CELL_H * S), (16, 18, 22))
+bg = (16, 18, 22)
+fg = (210, 216, 224)
+prev = Image.new("RGB", (cols * CELL_W * S, rows_n * CELL_H * S), bg)
 pd = ImageDraw.Draw(prev)
 for i in range(95):
     x = (i % cols) * CELL_W * S
     y = (i // cols) * CELL_H * S
     for yy in range(CELL_H):
         for xx in range(CELL_W):
-            if glyphs[i][yy][xx]:
+            a = glyphs[i][yy][xx]
+            if a:
+                r = (fg[0]*a + bg[0]*(255-a)) // 255
+                g = (fg[1]*a + bg[1]*(255-a)) // 255
+                b = (fg[2]*a + bg[2]*(255-a)) // 255
                 pd.rectangle([x + xx * S, y + yy * S,
                               x + xx * S + S - 1, y + yy * S + S - 1],
-                             fill=(210, 216, 224))
+                             fill=(r, g, b))
 prev.save(OUT_PNG)
-print("header + preview written")
+print("header + preview written (grayscale antialiased)")

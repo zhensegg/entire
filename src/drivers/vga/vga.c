@@ -61,9 +61,17 @@ static void fb_draw_cell(int col, int row) {
     unsigned int pitch_dw = fb_pitch() / 4;
     for (int y = 0; y < FONT_GLYPH_H; y++) {
         for (int x = 0; x < FONT_GLYPH_W; x++) {
-            if (glyph[y][x]) {
-                unsigned int* p = fb + (py + y) * pitch_dw + (px + x);
+            unsigned char alpha = glyph[y][x];
+            if (alpha == 0) continue;
+            unsigned int* p = fb + (py + y) * pitch_dw + (px + x);
+            if (alpha == 255) {
                 *p = fg;
+            } else {
+                unsigned int bgc = bg;
+                unsigned int r = ((fg >> 16 & 0xFF) * alpha + (bgc >> 16 & 0xFF) * (255 - alpha)) / 255;
+                unsigned int g = ((fg >> 8 & 0xFF) * alpha + (bgc >> 8 & 0xFF) * (255 - alpha)) / 255;
+                unsigned int b = ((fg & 0xFF) * alpha + (bgc & 0xFF) * (255 - alpha)) / 255;
+                *p = (r << 16) | (g << 8) | b;
             }
         }
     }
