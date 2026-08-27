@@ -2,13 +2,15 @@
 """Render JetBrains Mono glyphs into a C bitmap header for the kernel console."""
 from PIL import Image, ImageFont, ImageDraw
 
-TTF = "/var/folders/d_/hh9yd4xn41q2mrr6w2wv_w1r0000gn/T/opencode/JBM-Regular.ttf"
-OUT_HDR = "/Users/marc/Documents/aurux/src/kernel/gfx/font_jbm.h"
-OUT_PNG = "/var/folders/d_/hh9yd4xn41q2mrr6w2wv_w1r0000gn/T/opencode/font_preview.png"
+import os
+_here = os.path.dirname(os.path.abspath(__file__))
+TTF = os.path.join(_here, "JBM-Regular.ttf")
+OUT_HDR = os.path.join(os.path.dirname(_here), "src/kernel/gfx/font_jbm.h")
+OUT_PNG = "/tmp/font_preview.png"
 
-CELL_W, CELL_H = 12, 24
-SIZE = 18          # metrics: ascent+descent == 24 -> fits the cell exactly
-Y_OFF = 2
+CELL_W, CELL_H = 16, 32
+SIZE = 24          # JetBrains Mono 24px -> advance ~14, fits 16x32 with padding
+Y_OFF = 4
 FIRST, LAST = 32, 126
 
 font = ImageFont.truetype(TTF, SIZE)
