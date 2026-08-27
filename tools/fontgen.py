@@ -15,21 +15,21 @@ SIZE = 22          # Hack 22px -> advance ~13, fits 16x32 with 1px side pads
 FIRST, LAST = 32, 126
 
 font = ImageFont.truetype(TTF, SIZE)
-ascent, descent = font.getmetrics()
-# Center the font's em box vertically inside the cell; baseline is then at
-# top_pad + ascent, which puts '_' near the bottom and caps near the top.
-baseline_y = (CELL_H - (ascent + descent)) // 2 + ascent
 
 glyphs = []
 for code in range(FIRST, LAST + 1):
     ch = chr(code)
-    # Use left-baseline anchor so (x_anchor, baseline_y) is the baseline point.
-    bbox = font.getbbox(ch, anchor="lb")
+    # Center every glyph inside the cell (both axes) so cap-height and
+    # x-height appear at the same visual level — requested as
+    # "выравнивание" (no caps-looking jitter).
+    bbox = font.getbbox(ch, anchor="lt")
     w = bbox[2] - bbox[0]
+    h = bbox[3] - bbox[1]
     x_anchor = (CELL_W - w) // 2 - bbox[0]
+    y_anchor = (CELL_H - h) // 2 - bbox[1]
     img = Image.new("L", (CELL_W, CELL_H), 0)
     d = ImageDraw.Draw(img)
-    d.text((x_anchor, baseline_y), ch, font=font, fill=255, anchor="lb")
+    d.text((x_anchor, y_anchor), ch, font=font, fill=255, anchor="lt")
     px = img.load()
     rows = [[px[xx, yy] for xx in range(CELL_W)]
             for yy in range(CELL_H)]
