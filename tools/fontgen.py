@@ -14,18 +14,21 @@ Y_OFF = 4
 FIRST, LAST = 32, 126
 
 font = ImageFont.truetype(TTF, SIZE)
+ascent, descent = font.getmetrics()
+# Center the font's em box vertically inside the cell; baseline is then at
+# top_pad + ascent, which puts '_' near the bottom and caps near the top.
+baseline_y = (CELL_H - (ascent + descent)) // 2 + ascent
 
 glyphs = []
 for code in range(FIRST, LAST + 1):
     ch = chr(code)
-    bbox = font.getbbox(ch)
+    # Use left-baseline anchor so (x_anchor, baseline_y) is the baseline point.
+    bbox = font.getbbox(ch, anchor="lb")
     w = bbox[2] - bbox[0]
-    h = bbox[3] - bbox[1]
-    x = (CELL_W - w) // 2 - bbox[0]
-    y = Y_OFF
+    x_anchor = (CELL_W - w) // 2 - bbox[0]
     img = Image.new("L", (CELL_W, CELL_H), 0)
     d = ImageDraw.Draw(img)
-    d.text((x, y), ch, font=font, fill=255)
+    d.text((x_anchor, baseline_y), ch, font=font, fill=255, anchor="lb")
     px = img.load()
     rows = [[px[xx, yy] for xx in range(CELL_W)]
             for yy in range(CELL_H)]

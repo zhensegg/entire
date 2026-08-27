@@ -85,10 +85,35 @@ static void fb_erase_cursor(void) {
 
 static void fb_draw_cursor(void) {
     if (!fb_mode) return;
-    if (fb_cursor_x < 0 || fb_cursor_x >= fb_cols || fb_cursor_y < 0 || fb_cursor_y >= fb_rows) return;
-    int px = fb_cursor_x * FONT_GLYPH_W;
-    int py = fb_cursor_y * FONT_GLYPH_H + FONT_GLYPH_H - 3;
-    fb_fill_rect(px, py, FONT_GLYPH_W, 3, color_to_rgb(current_color ? current_color : 0x07));
+    if (cursor_x < 0 || cursor_x >= fb_cols || cursor_y < 0 || cursor_y >= fb_rows) return;
+    int px = cursor_x * FONT_GLYPH_W;
+    int py = cursor_y * FONT_GLYPH_H;
+    char ch = fb_shadow[cursor_y][cursor_x];
+    unsigned char attr = fb_attr[cursor_y][cursor_x];
+    unsigned int fg = color_to_rgb(attr);
+    unsigned int bg = FB_BG;
+    // Block cursor: inverted cell so '_' and cursor are distinct.
+    fb_fill_rect(px, py, FONT_GLYPH_W, FONT_GLYPH_H, fg);
+    if (ch >= 32 && ch <= 126) {
+        const unsigned char (*glyph)[FONT_GLYPH_W] = font_jbm[ch - 32];
+        unsigned int* fb = fb_virt();
+        unsigned int pitch_dw = fb_pitch() / 4;
+        for (int y = 0; y < FONT_GLYPH_H; y++) {
+            for (int x = 0; x < FONT_GLYPH_W; x++) {
+                unsigned char alpha = glyph[y][x];
+                if (alpha == 0) continue;
+                unsigned int* p = fb + (py + y) * pitch_dw + (px + x);
+                if (alpha == 255) {
+                    *p = bg;
+                } else {
+                    unsigned int r = ((bg >> 16 & 0xFF) * alpha + (fg >> 16 & 0xFF) * (255 - alpha)) / 255;
+                    unsigned int g = ((bg >> 8 & 0xFF) * alpha + (fg >> 8 & 0xFF) * (255 - alpha)) / 255;
+                    unsigned int b = ((bg & 0xFF) * alpha + (fg & 0xFF) * (255 - alpha)) / 255;
+                    *p = (r << 16) | (g << 8) | b;
+                }
+            }
+        }
+    }
     fb_cursor_drawn = 1;
     fb_cursor_x = cursor_x;
     fb_cursor_y = cursor_y;
