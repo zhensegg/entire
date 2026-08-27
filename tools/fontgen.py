@@ -9,8 +9,8 @@ OUT_HDR = os.path.join(os.path.dirname(_here), "src/kernel/gfx/font_jbm.h")
 OUT_PNG = "/tmp/font_preview.png"
 
 CELL_W, CELL_H = 16, 32
-SIZE = 24          # JetBrains Mono 24px -> advance ~14, fits 16x32 with padding
-Y_OFF = 4
+SIZE = 20          # JetBrains Mono 20px -> advance ~12, leaves antialias padding in 16x32
+# Y_OFF computed from metrics below
 FIRST, LAST = 32, 126
 
 font = ImageFont.truetype(TTF, SIZE)

@@ -19,6 +19,9 @@ static unsigned char fb_attr[FB_MAX_ROWS][FB_MAX_COLS];
 static int fb_cursor_drawn = 0;
 static int fb_cursor_x = 0, fb_cursor_y = 0;
 
+#define FB_MARGIN_X 8
+#define FB_MARGIN_Y 8
+
 static const unsigned int palette[16] = {
     0x3A3F4B, // 0 black -> dark gray visible on bg
     0xE06C75, // 1 red
@@ -52,8 +55,8 @@ static void fb_draw_cell(int col, int row) {
     unsigned char attr = fb_attr[row][col];
     unsigned int fg = color_to_rgb(attr);
     unsigned int bg = FB_BG;
-    int px = col * FONT_GLYPH_W;
-    int py = row * FONT_GLYPH_H;
+    int px = FB_MARGIN_X + col * FONT_GLYPH_W;
+    int py = FB_MARGIN_Y + row * FONT_GLYPH_H;
     fb_fill_rect(px, py, FONT_GLYPH_W, FONT_GLYPH_H, bg);
     if (ch < 32 || ch > 126) return;
     const unsigned char (*glyph)[FONT_GLYPH_W] = font_jbm[ch - 32];
@@ -86,8 +89,8 @@ static void fb_erase_cursor(void) {
 static void fb_draw_cursor(void) {
     if (!fb_mode) return;
     if (cursor_x < 0 || cursor_x >= fb_cols || cursor_y < 0 || cursor_y >= fb_rows) return;
-    int px = cursor_x * FONT_GLYPH_W;
-    int py = cursor_y * FONT_GLYPH_H;
+    int px = FB_MARGIN_X + cursor_x * FONT_GLYPH_W;
+    int py = FB_MARGIN_Y + cursor_y * FONT_GLYPH_H;
     char ch = fb_shadow[cursor_y][cursor_x];
     unsigned char attr = fb_attr[cursor_y][cursor_x];
     unsigned int fg = color_to_rgb(attr);
@@ -132,10 +135,25 @@ static void fb_scroll(void) {
         fb_shadow[fb_rows - 1][x] = ' ';
         fb_attr[fb_rows - 1][x] = current_color;
     }
-    // Move framebuffer rows
-    fb_copy_rows_up(FONT_GLYPH_H * fb_pitch());
-    // Clear last text row
-    fb_fill_rect(0, (fb_rows - 1) * FONT_GLYPH_H, fb_width(), FONT_GLYPH_H, FB_BG);
+    // Scroll the text area only (keep margins as background).
+    {
+        extern void* memmove(void* dest, const void* src, size_t n);
+        unsigned int pitch = fb_pitch();
+        unsigned char* base = (unsigned char*)fb_virt();
+        unsigned int text_w_bytes = fb_cols * FONT_GLYPH_W * 4;
+        for (int row = 0; row < fb_rows - 1; row++) {
+            for (int line = 0; line < FONT_GLYPH_H; line++) {
+                unsigned char* dst = base + (FB_MARGIN_Y + row * FONT_GLYPH_H + line) * pitch + FB_MARGIN_X * 4;
+                unsigned char* src = base + (FB_MARGIN_Y + (row + 1) * FONT_GLYPH_H + line) * pitch + FB_MARGIN_X * 4;
+                memmove(dst, src, text_w_bytes);
+            }
+        }
+        // Clear last row's text area.
+        for (int line = 0; line < FONT_GLYPH_H; line++) {
+            unsigned int* dst = (unsigned int*)(base + (FB_MARGIN_Y + (fb_rows - 1) * FONT_GLYPH_H + line) * pitch + FB_MARGIN_X * 4);
+            for (int x = 0; x < fb_cols * FONT_GLYPH_W; x++) dst[x] = FB_BG;
+        }
+    }
 }
 
 void vga_init(void) {
@@ -463,8 +481,8 @@ void vga_printf(const char* format, ...) {
 void vga_enable_framebuffer(void) {
     if (!fb_is_active()) return;
     fb_mode = 1;
-    fb_cols = fb_width() / FONT_GLYPH_W;
-    fb_rows = fb_height() / FONT_GLYPH_H;
+    fb_cols = (fb_width() - FB_MARGIN_X * 2) / FONT_GLYPH_W;
+    fb_rows = (fb_height() - FB_MARGIN_Y * 2) / FONT_GLYPH_H;
     if (fb_cols > FB_MAX_COLS) fb_cols = FB_MAX_COLS;
     if (fb_rows > FB_MAX_ROWS) fb_rows = FB_MAX_ROWS;
     for (int y = 0; y < fb_rows; y++) {
