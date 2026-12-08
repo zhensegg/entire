@@ -15,7 +15,7 @@ int main(int argc, char** argv) {
         print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
         print("\033[96m| (_| | |_| | |  | |_| |>  < \033[0m\n");
         print("\033[96m \\__,_|\\__,_|_|   \\__,_/_/\\_\\\033[0m\n\n");
-        print("\033[93mWelcome to Aurux OS\033[0m\n\n");
+        print("\033[93mWelcome to Entire OS\033[0m\n\n");
         
         print("login: ");
         int pos = 0;

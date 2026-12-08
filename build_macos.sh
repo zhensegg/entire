@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Helper script to build and run the Aurux OS on macOS (M1/M2/M3/M4 Apple Silicon)
+# Helper script to build and run the Entire OS on macOS (M1/M2/M3/M4 Apple Silicon)
 
 export PATH="/opt/homebrew/opt/e2fsprogs/bin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
 

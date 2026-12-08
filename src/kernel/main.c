@@ -22,7 +22,7 @@
 void OSmain(unsigned int magic, unsigned int addr) {
     vga_init();
     serial_init();
-    serial_write("aurux: serial console online\n");
+    serial_write("entire: serial console online\n");
     
     struct multiboot_info* mbi = (struct multiboot_info*)addr;
     if (magic != MULTIBOOT_BOOTLOADER_MAGIC) {
@@ -33,15 +33,15 @@ void OSmain(unsigned int magic, unsigned int addr) {
     gdt_init();
     memory_init(mbi);
     paging_init();
-    serial_write("aurux: paging enabled\n");
+    serial_write("entire: paging enabled\n");
     if (fb_init()) {
         vga_enable_framebuffer();
-        serial_write("aurux: framebuffer console active\n");
+        serial_write("entire: framebuffer console active\n");
     }
     
     ata_init();
     fs_init();
-    serial_write("aurux: filesystem ready\n");
+    serial_write("entire: filesystem ready\n");
     
     keyboard_init();
     rtc_init();
@@ -49,11 +49,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
     tasking_init();
     pit_init(100); // Frequency set to 100 Hz.
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
-    serial_write("aurux: tasking and timer ready\n");
+    serial_write("entire: tasking and timer ready\n");
     
     if (net_init() == 0) {
         netfs_init();
-        serial_write("aurux: /net mounted\n");
+        serial_write("entire: /net mounted\n");
         if (mbi && (mbi->flags & (1 << 2))) {
             const char* cl = (const char*)mbi->cmdline;
             int want_nettest = 0;
@@ -79,8 +79,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
                 {
                     int uid = -1;
                     if (udp_open(&uid, 0) == 0 && udp_connect(uid, net_gw, 5555) == 0) {
-                        const char* msg = "aurux-udp-probe";
-                        int w = udp_send(uid, msg, 15);
+                        const char msg[] = "entire-udp-probe";
+                        int w = udp_send(uid, msg, sizeof(msg) - 1);
                         serial_write(w > 0 ? "UDPSEND ok\n" : "UDPSEND fail\n");
                     } else {
                         serial_write("UDP setup fail\n");
@@ -104,19 +104,14 @@ void OSmain(unsigned int magic, unsigned int addr) {
             }
         }
     } else {
-        serial_write("aurux: network unavailable\n");
+        serial_write("entire: network unavailable\n");
     }
     
-    vga_print("\033[96m  __ _ _   _ _ __ _   ___  __\033[0m\n");
-    vga_print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
-    vga_print("\033[96m| (_| | |_| | |  | |_| |>  < \033[0m\n");
-    vga_print("\033[96m \\__,_|\\__,_|_|   \\__,_/_/\\_\\\033[0m\n\n");
-    
-    vga_print("Booting aurux v0.7...\n");
-    
+    vga_print("\033[96mBooting Entire v0.7...\033[0m\n");
+
     if (mbi && (mbi->flags & (1 << 2))) {
         char* cmdline = (char*)mbi->cmdline;
-        serial_write("aurux: cmdline=\"");
+        serial_write("entire: cmdline=\"");
         serial_write(cmdline);
         serial_write("\"\n");
         int found = 0;
@@ -137,7 +132,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
             while (1) asm volatile("hlt");
         }
     } else {
-        serial_write("aurux: no multiboot cmdline\n");
+        serial_write("entire: no multiboot cmdline\n");
     }
     
     int fd = fs_open("message.txt");
@@ -173,7 +168,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
             if (match) { is_alltests = 1; break; }
         }
         if (is_alltests) {
-            serial_write("aurux: alltests mode\n");
+            serial_write("entire: alltests mode\n");
             // Keep our own descriptor open; sharing the pointer plus a
             // refcount bump must leave no window where another open()
             // could steal the slot.

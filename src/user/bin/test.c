@@ -18,7 +18,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     
-    print("=== Aurux Permission Test Suite ===\n");
+    print("=== Entire Permission Test Suite ===\n");
     
     // Test 1: Verify we are not root
     int uid = getuid();

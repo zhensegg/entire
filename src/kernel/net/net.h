@@ -1,7 +1,7 @@
 #ifndef NET_H
 #define NET_H
 
-// Network stack for AURUX (IPv4 over Ethernet on the Intel e1000).
+// Network stack for Entire (IPv4 over Ethernet on the Intel e1000).
 // IP addresses are stored in host byte order (e.g. 10.0.2.15 = 0x0A00020F);
 // port numbers likewise. Wire conversions happen in the framing code.
 

@@ -1,4 +1,4 @@
-# Makefile for aurux kernel
+# Makefile for entire kernel
 # Uses i686 cross-compiler
 
 CC ?= i686-linux-gnu-gcc
@@ -25,7 +25,7 @@ USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
 
 ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
 KERNEL = $(BUILD_DIR)/kernel.bin
-IMAGE = $(BUILD_DIR)/aurux.img
+IMAGE = $(BUILD_DIR)/entire.img
 SHELL_ELF = $(BUILD_DIR)/shell.elf
 
 # Output ELFs

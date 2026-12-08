@@ -148,7 +148,7 @@ int main(int argc, char** argv) {
         
         print("\033[92m");
         print(username);
-        print("@aurux\033[0m:\033[94m");
+        print("@entire\033[0m:\033[94m");
         
         int home_len = strlen(homedir);
         if (strncmp(cwd, homedir, home_len) == 0 && (cwd[home_len] == '/' || cwd[home_len] == '\0')) {

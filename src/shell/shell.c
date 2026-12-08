@@ -134,7 +134,7 @@ static char process_key(char c, int* cursor_pos) {
 void shell_run(void) {
     shell_init();
     
-    vga_print("aurux v1.0\n");
+    vga_print("entire v1.0\n");
     vga_print("Type 'help' for a list of commands.\n");
     
     int cursor_pos = 0;

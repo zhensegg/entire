@@ -85,7 +85,7 @@ static void cmd_clear(void) {
 }
 
 static void cmd_fetch(void) {
-    vga_print("aurux v1.0\n");
+    vga_print("entire v1.0\n");
     vga_print("author: haataru (github.com/haataru)\n");
     vga_print("VGA: 80x25 text mode\n");
     vga_print("Memory: ");

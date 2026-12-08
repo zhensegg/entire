@@ -40,7 +40,7 @@ static void test_file_io(void) {
     check(fd >= 0, "file/open", "open after create failed");
     if (fd < 0) return;
 
-    const char* msg = "hello aurux";
+    const char* msg = "hello entire";
     int len = 11;
     check(write(fd, msg, len) == len, "file/write", "short write");
     check(close(fd) == 0, "file/close", "close failed");
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
 
-    print("=== AURUX userland test suite ===\n");
+    print("=== Entire userland test suite ===\n");
 
     test_identity();
         test_file_io();
