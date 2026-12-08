@@ -6,6 +6,7 @@
 #include "../drivers/vga/vga.h"
 #include "../lib/lib.h"
 #include "syscall.h"
+#include "uring.h"
 
 int elf_load(const char* filename) {
     int fd = fs_open(filename);
@@ -164,7 +165,8 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     }
     
     struct fs_stat st;
-    if (fs_stat(filename, &st) == 0) {
+    int has_stat = fs_stat(filename, &st) == 0;
+    if (has_stat) {
         if (current_task && current_task->euid != 0) {
             if (st.uid == current_task->euid) {
                 if (!(st.mode & 0x0040)) { fs_close(fd); return -1; }
@@ -209,6 +211,11 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
         return -1;
     }
     
+    // The syscall path belongs to the old address space. Keep a kernel copy
+    // for argv[0] before switching page directories.
+    char exec_path[FS_PATH_MAX];
+    strcpy(exec_path, filename);
+
     char temp_args[256];
     temp_args[0] = '\0';
     if (args) {
@@ -224,6 +231,8 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     // Run the whole replacement non-preemptibly.
     unsigned int irq_flags = irq_save();
     
+    uring_release_task(current_task);
+
     // Switch immediately to new page directory so we can read directly into memory
     current_task->page_dir = new_pd;
     asm volatile("mov %0, %%cr3" :: "r"(new_pd));
@@ -293,9 +302,9 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     
     // Fallback if no args provided at all
     if (argc == 0) {
-        int filename_len = strlen(filename) + 1;
+        int filename_len = strlen(exec_path) + 1;
         esp -= filename_len;
-        strcpy((char*)esp, filename);
+        strcpy((char*)esp, exec_path);
         argv[argc++] = (char*)esp;
     }
     argv[argc] = NULL;
@@ -346,7 +355,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     regs->useresp = esp;
     regs->eax = 0;
     
-    if (fs_stat(filename, &st) == 0) {
+    if (has_stat) {
         if (st.mode & 0x0800) current_task->euid = st.uid; // SUID
         if (st.mode & 0x0400) current_task->egid = st.gid; // SGID
     }

@@ -41,7 +41,7 @@ static void test_file_io(void) {
     if (fd < 0) return;
 
     const char* msg = "hello entire";
-    int len = 11;
+    int len = strlen(msg);
     check(write(fd, msg, len) == len, "file/write", "short write");
     check(close(fd) == 0, "file/close", "close failed");
 
@@ -114,6 +114,14 @@ static void test_exec_status(void) {
     }
     st = wait(pid);
     check(st == 0, "exec/echo-args-status", "echo_args exited nonzero");
+
+    pid = fork();
+    if (pid == 0) {
+        char path[] = "/bin/echo_args.elf";
+        exec(path, "");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 0, "exec/default-argv", "exec could not use a user-stack path");
 }
 
 // ---- T5: pipes ---------------------------------------------------------
@@ -198,6 +206,90 @@ static void test_privileges_negative(void) {
     check(setuid(0) < 0, "priv/user-setuid-denied", "non-root setuid(0) succeeded!");
 }
 
+static void test_uring(void) {
+    int p[2];
+    if (pipe(p) < 0) {
+        fail("uring/pipe", "could not create fixture pipe");
+        return;
+    }
+    int ring = uring_create(1);
+    if (ring < 0) {
+        fail("uring/create", "could not create a ring");
+        close(p[0]);
+        close(p[1]);
+        return;
+    }
+
+    char buffer[16] = "X";
+    struct uring_sqe sqe = {
+        .op = URING_OP_WRITE, .fd = p[1], .buf = buffer, .len = 1, .uarg = 41
+    };
+    struct uring_cqe cqe;
+    int wrote = uring_submit(ring, &sqe) == 0
+        && uring_wait(ring, &cqe, 1, 100) == 1 && cqe.res == 1 && cqe.uarg == 41;
+    check(wrote && read(p[0], buffer, 1) == 1 && buffer[0] == 'X',
+          "uring/write", "queued write did not reach the pipe");
+
+    sqe = (struct uring_sqe){
+        .op = URING_OP_READ, .fd = p[0], .buf = buffer, .len = sizeof(buffer), .uarg = 42
+    };
+    check(uring_submit(ring, &sqe) == 0, "uring/submit", "could not queue read");
+
+    int child = fork();
+    if (child == 0) {
+        int denied = uring_wait(ring, &cqe, 1, 0) < 0
+            && uring_submit(ring, &sqe) < 0 && uring_free(ring) < 0;
+        exit(denied ? 0 : 1);
+    }
+    check(child > 0 && wait(child) == 0, "uring/owner", "child could use parent's ring");
+    check(uring_submit(ring, &sqe) < 0, "uring/capacity", "accepted request beyond capacity");
+    check(uring_wait(ring, &cqe, 1, 20) == 0, "uring/timeout", "empty pipe completed or blocked");
+
+    close(p[0]);
+    int replacement = open("/dev/null");
+    check(replacement == p[0], "uring/reuse-fixture", "descriptor was not reused");
+    check(write(p[1], "PING", 4) == 4, "uring/retained", "queued read lost its pipe endpoint");
+    check(uring_wait(ring, &cqe, 1, 100) == 1 && cqe.res == 4
+              && cqe.fd == (unsigned int)p[0] && cqe.uarg == 42 && memcmp(buffer, "PING", 4) == 0,
+          "uring/completion", "queued read did not return data from the original pipe");
+
+    if (replacement >= 0) close(replacement);
+    close(p[1]);
+    check(uring_free(ring) == 0, "uring/free", "could not free ring");
+}
+
+static void test_uring_exit_cleanup(void) {
+    int p[2];
+    if (pipe(p) < 0) {
+        fail("uring/exit-fixture", "could not create fixture pipe");
+        return;
+    }
+
+    int child = fork();
+    if (child == 0) {
+        char buffer;
+        struct uring_sqe sqe = {
+            .op = URING_OP_READ, .fd = p[0], .buf = &buffer, .len = sizeof(buffer)
+        };
+        int ring = uring_create(1);
+        exit(ring >= 0 && uring_submit(ring, &sqe) == 0 ? 0 : 1);
+    }
+    check(child > 0 && wait(child) == 0, "uring/exit", "child could not queue a read");
+
+    close(p[0]);
+    check(write(p[1], "X", 1) < 0, "uring/exit-reference", "exited child retained its pipe");
+    close(p[1]);
+
+    int rings[8];
+    int count = 0;
+    for (; count < 8; count++) {
+        rings[count] = uring_create(1);
+        if (rings[count] < 0) break;
+    }
+    check(count == 8, "uring/exit-slot", "exited child retained a ring slot");
+    for (int i = 0; i < count; i++) uring_free(rings[i]);
+}
+
 int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
@@ -205,10 +297,12 @@ int main(int argc, char** argv) {
     print("=== Entire userland test suite ===\n");
 
     test_identity();
-        test_file_io();
+    test_file_io();
     test_dirs();
     test_exec_status();
     test_pipes();
+    test_uring();
+    test_uring_exit_cleanup();
     test_signals();
     run_utility("/bin/ps.elf", "ps", "util/ps");
     run_utility("/bin/ls.elf", "ls /", "util/ls");

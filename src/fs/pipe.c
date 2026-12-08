@@ -3,9 +3,7 @@
 #include "../memory/memory.h"
 #include "../kernel/task.h"
 
-static int pipe_read(const char* path, char* buf, size_t size, unsigned int offset) {
-    (void)path;
-    pipe_t* p = (pipe_t*)offset;
+static int read_pipe(pipe_t* p, char* buf, size_t size, int blocking) {
     if (!p) return -1;
     
     int bytes_read = 0;
@@ -17,9 +15,9 @@ static int pipe_read(const char* path, char* buf, size_t size, unsigned int offs
                 break; // EOF
             }
             
-            // Release the lock before sleeping, then retry after wakeup.
+            if (blocking) sleep_on_io(p);
             irq_restore(irq_flags);
-            sleep_on_io(p);
+            if (!blocking) return bytes_read ? bytes_read : FS_IO_WOULD_BLOCK;
             continue;
         }
         
@@ -34,9 +32,7 @@ static int pipe_read(const char* path, char* buf, size_t size, unsigned int offs
     return bytes_read;
 }
 
-static int pipe_write(const char* path, const char* data, size_t size, unsigned int offset) {
-    (void)path;
-    pipe_t* p = (pipe_t*)offset;
+static int write_pipe(pipe_t* p, const char* data, size_t size, int blocking) {
     if (!p) return -1;
     
     int bytes_written = 0;
@@ -48,9 +44,9 @@ static int pipe_write(const char* path, const char* data, size_t size, unsigned 
         }
         
         if (p->bytes_available == PIPE_BUF_SIZE) {
-            // Release the lock before sleeping, then retry after wakeup.
+            if (blocking) sleep_on_io(p);
             irq_restore(irq_flags);
-            sleep_on_io(p);
+            if (!blocking) return bytes_written ? bytes_written : FS_IO_WOULD_BLOCK;
             continue;
         }
         
@@ -87,13 +83,24 @@ static int pipe_close_wrapper(unsigned int offset, void* internal_data, int mode
     return pipe_close((pipe_t*)internal_data, mode);
 }
 
-static void pipe_poll(const char* path, void* internal_data, int* can_read, int* can_write) {
+static int pipe_read(const char* path, char* buf, size_t size, unsigned int offset) {
     (void)path;
-    pipe_t* p = (pipe_t*)internal_data;
-    if (p) {
-        if (can_read) *can_read = (p->bytes_available > 0 || p->writers == 0);
-        if (can_write) *can_write = (p->bytes_available < PIPE_BUF_SIZE && p->readers > 0);
-    }
+    return read_pipe((pipe_t*)offset, buf, size, 1);
+}
+
+static int pipe_write(const char* path, const char* data, size_t size, unsigned int offset) {
+    (void)path;
+    return write_pipe((pipe_t*)offset, data, size, 1);
+}
+
+static int pipe_try_read(const char* path, char* buf, size_t size, unsigned int offset) {
+    (void)path;
+    return read_pipe((pipe_t*)offset, buf, size, 0);
+}
+
+static int pipe_try_write(const char* path, const char* data, size_t size, unsigned int offset) {
+    (void)path;
+    return write_pipe((pipe_t*)offset, data, size, 0);
 }
 
 struct fs_driver pipe_fs_driver = {
@@ -107,5 +114,6 @@ struct fs_driver pipe_fs_driver = {
     .list_dir = 0,
     .get_size = 0,
     .is_dir = 0,
-    .poll = pipe_poll
+    .try_read = pipe_try_read,
+    .try_write = pipe_try_write
 };

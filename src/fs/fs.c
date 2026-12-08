@@ -333,35 +333,65 @@ int fs_open(const char* path) {
     return l_fd;
 }
 
-int fs_read(int fd, char* buf, size_t size) {
-    if (fd < 0 || fd >= FS_FD_LIMIT || !current_task->fd_table[fd]) return -1;
-    struct fs_file* gfd = current_task->fd_table[fd];
-    
-    struct fs_driver* driver = gfd->driver;
-    if (!driver) return -1;
-    
-    int bytes = driver->read(gfd->path, buf, size, gfd->offset);
+static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
+    if (!file || file->mode == 2 || !file->driver->read) return -1;
+
+    int bytes = try_only && file->driver->try_read
+        ? file->driver->try_read(file->path, buf, size, file->offset)
+        : file->driver->read(file->path, buf, size, file->offset);
     extern struct fs_driver pipe_fs_driver;
-    if (bytes > 0 && driver != &pipe_fs_driver) gfd->offset += bytes;
+    if (bytes > 0 && file->driver != &pipe_fs_driver) file->offset += bytes;
     return bytes;
+}
+
+static int write_file(struct fs_file* file, const char* data, size_t size, int try_only) {
+    if (!file || file->mode == 1 || !file->driver->write) return -1;
+
+    int bytes = try_only && file->driver->try_write
+        ? file->driver->try_write(file->path, data, size, file->offset)
+        : file->driver->write(file->path, data, size, file->offset);
+    extern struct fs_driver pipe_fs_driver;
+    if (bytes > 0 && file->driver != &pipe_fs_driver) file->offset += bytes;
+    return bytes;
+}
+
+static struct fs_file* file_for_fd(int fd) {
+    if (fd < 0 || fd >= FS_FD_LIMIT) return NULL;
+    return current_task->fd_table[fd];
+}
+
+int fs_read(int fd, char* buf, size_t size) {
+    return read_file(file_for_fd(fd), buf, size, 0);
 }
 
 int fs_write(int fd, const char* data, size_t size) {
-    if (fd < 0 || fd >= FS_FD_LIMIT || !current_task->fd_table[fd]) return -1;
-    struct fs_file* gfd = current_task->fd_table[fd];
-    struct fs_driver* driver = gfd->driver;
-    
-    int bytes = driver->write(gfd->path, data, size, gfd->offset);
-    extern struct fs_driver pipe_fs_driver;
-    if (bytes > 0 && driver != &pipe_fs_driver) gfd->offset += bytes;
-    return bytes;
+    return write_file(file_for_fd(fd), data, size, 0);
+}
+
+int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
+    int result = read_file(file, buf, size, 1);
+    return result == FS_IO_WOULD_BLOCK && !file->driver->try_read ? -1 : result;
+}
+
+int fs_try_write_file(struct fs_file* file, const char* data, size_t size) {
+    int result = write_file(file, data, size, 1);
+    return result == FS_IO_WOULD_BLOCK && !file->driver->try_write ? -1 : result;
 }
 
 int fs_seek(int fd, unsigned int offset) {
-    if (fd < 0 || fd >= FS_FD_LIMIT || !current_task->fd_table[fd]) return -1;
-    struct fs_file* gfd = current_task->fd_table[fd];
-    gfd->offset = offset;
+    struct fs_file* file = file_for_fd(fd);
+    extern struct fs_driver pipe_fs_driver;
+    if (!file || file->driver == &pipe_fs_driver) return -1;
+    file->offset = offset;
     return 0;
+}
+
+struct fs_file* fs_retain_file(int fd) {
+    unsigned int flags = irq_save();
+    struct fs_file* file = file_for_fd(fd);
+    if (file) file->refcount++;
+    irq_restore(flags);
+    return file;
 }
 
 // Called with interrupts disabled. Detach the descriptor before dropping its reference.
@@ -371,6 +401,12 @@ static void put_file(struct fs_file* file) {
         file->driver->close(file->offset, file->internal_data, file->mode);
     }
     file->used = 0;
+}
+
+void fs_release_file(struct fs_file* file) {
+    unsigned int flags = irq_save();
+    put_file(file);
+    irq_restore(flags);
 }
 
 static int close_task_fd(struct task* task, int fd) {
@@ -538,15 +574,4 @@ int fs_stat(const char* path, struct fs_stat* st) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->stat) return -1;
     return driver->stat(rel_path, st);
-}
-
-int fs_poll(int fd, int* can_read, int* can_write) {
-    if (fd < 0 || fd >= FS_FD_LIMIT || !current_task->fd_table[fd]) return -1;
-    struct fs_file* gfd = current_task->fd_table[fd];
-    if (can_read) *can_read = 1;
-    if (can_write) *can_write = 1;
-    if (gfd->driver && gfd->driver->poll) {
-        gfd->driver->poll(gfd->path, gfd->internal_data, can_read, can_write);
-    }
-    return 0;
 }

@@ -1,4 +1,5 @@
 #include "task.h"
+#include "uring.h"
 #include "../drivers/pit/pit.h"
 #include "../fs/fs.h"
 #include "../lib/lib.h"
@@ -391,6 +392,7 @@ static void orphan_sweep(unsigned int ppid) {
 // Must be called with t == current_task and interrupts disabled.
 static void task_exit_common(struct task* t, int status) {
     t->exit_status = status;
+    uring_release_task(t);
     fs_close_task_files(t);
     orphan_sweep(t->id);
 

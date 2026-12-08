@@ -4,6 +4,7 @@
 #include "kernel.h"
 
 void syscall_handler(unsigned int esp);
+int validate_user_buffer(const void* ptr, unsigned int size, int writable);
 
 struct registers {
     unsigned int edi;

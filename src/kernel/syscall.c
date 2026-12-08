@@ -14,7 +14,7 @@ extern int task_kill(unsigned int pid, int signal);
 extern int task_get_processes(void* buffer, int max_count);
 extern struct task* current_task;
 
-static int validate_user_ptr(const void* ptr, unsigned int size) {
+int validate_user_buffer(const void* ptr, unsigned int size, int writable) {
     unsigned int addr = (unsigned int)ptr;
     if (addr < 0x01000000) return 0;
     if (addr + size < addr) return 0;
@@ -36,8 +36,13 @@ static int validate_user_ptr(const void* ptr, unsigned int size) {
         unsigned int* pt = (unsigned int*)(pd[pd_idx] & ~0xFFF);
         if (!(pt[pt_idx] & PAGE_PRESENT)) return 0;
         if (!(pt[pt_idx] & PAGE_USER)) return 0;
+        if (writable && (!(pd[pd_idx] & PAGE_WRITE) || !(pt[pt_idx] & PAGE_WRITE))) return 0;
     }
     return 1;
+}
+
+static int validate_user_ptr(const void* ptr, unsigned int size) {
+    return validate_user_buffer(ptr, size, 0);
 }
 
 static int validate_user_string(const char* str) {
@@ -323,7 +328,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = current_task->euid;
             break;
         case 100: // sys_uring_create(entries)
-            regs->eax = uring_create(arg1);
+            regs->eax = sys_uring_create(arg1);
             break;
         case 101: // sys_uring_submit(ring, const struct uring_sqe* sqe)
             if (!validate_user_ptr((void*)arg2, sizeof(struct uring_sqe))) {
@@ -332,14 +337,14 @@ void syscall_handler(unsigned int esp) {
             }
             {
                 struct uring_sqe* sqe = (struct uring_sqe*)arg2;
-                regs->eax = uring_submit(arg1, sqe->op, sqe->fd, sqe->buf, sqe->len, sqe->uarg);
+                regs->eax = sys_uring_submit(arg1, sqe->op, sqe->fd, sqe->buf, sqe->len, sqe->uarg);
             }
             break;
         case 102: // sys_uring_wait(ring, cqes, max, timeout_ms)
-            regs->eax = uring_wait((int)arg1, (struct uring_cqe*)arg2, (int)arg3, arg4);
+            regs->eax = sys_uring_wait((int)arg1, (struct uring_cqe*)arg2, (int)arg3, arg4);
             break;
         case 103: // sys_uring_free(ring)
-            regs->eax = uring_free((int)arg1);
+            regs->eax = sys_uring_free((int)arg1);
             break;
         default:
             vga_print("Unknown syscall!\n");

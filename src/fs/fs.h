@@ -36,9 +36,8 @@ struct fs_driver {
     int (*chmod)(const char* path, int mode);
     int (*stat)(const char* path, struct fs_stat* st);
     int (*close)(unsigned int offset, void* internal_data, int mode);
-    // Optional readiness probe used by the async I/O (io_uring) layer.
-    // Sets can_read / can_write (1 = ready). NULL means always ready.
-    void (*poll)(const char* path, void* internal_data, int* can_read, int* can_write);
+    int (*try_read)(const char* path, char* buf, size_t size, unsigned int offset);
+    int (*try_write)(const char* path, const char* data, size_t size, unsigned int offset);
 };
 
 #define MAX_MOUNT_POINTS 8
@@ -76,6 +75,12 @@ int fs_chown(const char* path, int uid, int gid);
 int fs_chmod(const char* path, int mode);
 int fs_get_file_size(const char* path);
 int fs_stat(const char* path, struct fs_stat* st);
-int fs_poll(int fd, int* can_read, int* can_write);
+// A retained file remains valid after its descriptor is closed or reused.
+struct fs_file* fs_retain_file(int fd);
+void fs_release_file(struct fs_file* file);
+
+#define FS_IO_WOULD_BLOCK (-2)
+int fs_try_read_file(struct fs_file* file, char* buf, size_t size);
+int fs_try_write_file(struct fs_file* file, const char* data, size_t size);
 
 #endif
