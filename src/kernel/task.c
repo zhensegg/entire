@@ -41,7 +41,8 @@ void tasking_init(void) {
     main_task->gid = 0;
     main_task->egid = 0;
     main_task->umask = 022;
-    for (int i = 0; i < 16; i++) main_task->fd_table[i] = NULL;
+    strcpy(main_task->cwd, "/");
+    fs_init_task_files(main_task, NULL);
     strcpy(main_task->name, "kernel");
     main_task->next = main_task; // Circular queue implementation for round-robin scheduling.
     
@@ -88,7 +89,8 @@ struct task* create_task(void (*entry_point)(void)) {
         new_task->egid = 0;
         new_task->umask = 022;
     }
-    for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
+    strcpy(new_task->cwd, fs_get_cwd());
+    fs_init_task_files(new_task, NULL);
     new_task->name[0] = '\0';
     
     unsigned int* stack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
@@ -151,7 +153,8 @@ void create_user_task(void (*entry_point)(void)) {
         new_task->egid = 0;
         new_task->umask = 022;
     }
-    for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
+    strcpy(new_task->cwd, fs_get_cwd());
+    fs_init_task_files(new_task, NULL);
     new_task->name[0] = '\0';
     
     unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
@@ -216,16 +219,8 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
         new_task->egid = 0;
         new_task->umask = 022;
     }
-    if (current_task) {
-        for (int i = 0; i < 16; i++) {
-            new_task->fd_table[i] = current_task->fd_table[i];
-            if (new_task->fd_table[i]) {
-                ((global_file_descriptor_t*)new_task->fd_table[i])->refcount++;
-            }
-        }
-    } else {
-        for (int i = 0; i < 16; i++) new_task->fd_table[i] = NULL;
-    }
+    strcpy(new_task->cwd, fs_get_cwd());
+    fs_init_task_files(new_task, current_task);
     new_task->name[0] = '\0';
     
     unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
@@ -258,17 +253,6 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     
     asm volatile("sti");
     return new_task;
-}
-
-// Release all file descriptors of a dying task. Must only be called while
-// the task being cleaned up is still current_task (fs_close relies on it).
-static void close_task_fds(struct task* t) {
-    extern int fs_close(int fd);
-    for (int i = 0; i < 16; i++) {
-        if (t->fd_table[i]) {
-            fs_close(i);
-        }
-    }
 }
 
 // Wake every task sleeping in wait_for_task(pid).
@@ -407,7 +391,7 @@ static void orphan_sweep(unsigned int ppid) {
 // Must be called with t == current_task and interrupts disabled.
 static void task_exit_common(struct task* t, int status) {
     t->exit_status = status;
-    close_task_fds(t);
+    fs_close_task_files(t);
     orphan_sweep(t->id);
 
     unlink_task_from_queue(t);
@@ -640,14 +624,6 @@ int task_fork(unsigned int esp) {
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
     
-    for (int i = 0; i < 16; i++) {
-        child->fd_table[i] = parent->fd_table[i];
-        if (child->fd_table[i]) {
-            int* refcount = (int*)child->fd_table[i] + 1; // Assuming refcount is the second field (after int used)
-            (*refcount)++;
-        }
-    }
-    
     unsigned int new_kstack_phys = (unsigned int)pmm_alloc_pages(KERNEL_STACK_PAGES);
     unsigned int scratch_vaddr = 0xE0000000;
     for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
@@ -699,6 +675,8 @@ int task_fork(unsigned int esp) {
     while (last->next != ready_queue) {
         last = last->next;
     }
+    strcpy(child->cwd, parent->cwd);
+    fs_init_task_files(child, parent);
     last->next = child;
     child->next = ready_queue;
     

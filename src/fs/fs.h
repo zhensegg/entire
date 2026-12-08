@@ -6,7 +6,11 @@
 #define FS_TYPE_FILE 1
 #define FS_TYPE_DIRECTORY 2
 
-#define MAX_OPEN_FILES 16
+#define FS_FD_LIMIT 16
+#define FS_PATH_MAX 256
+
+struct fs_file;
+struct task;
 
 #ifndef FS_STAT_DEFINED
 #define FS_STAT_DEFINED
@@ -45,20 +49,12 @@ struct mount_point {
     struct fs_driver* driver;
 };
 
-typedef struct {
-    int used;
-    int refcount;
-    char path[256];
-    unsigned int offset;
-    struct fs_driver* driver;
-    void* internal_data;
-    int mode; // 0 = read/write, 1 = read-only, 2 = write-only
-} global_file_descriptor_t;
-
 int fs_mount(const char* prefix, struct fs_driver* driver);
 struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path);
 
 void fs_init(void);
+void fs_init_task_files(struct task* task, const struct task* parent);
+void fs_close_task_files(struct task* task);
 
 int fs_open(const char* path);
 int fs_read(int fd, char* buf, size_t size);

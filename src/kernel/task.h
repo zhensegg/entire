@@ -5,6 +5,7 @@
 #include "../memory/memory.h"
 #include "../memory/paging.h"
 #include "gdt.h"
+#include "../fs/fs.h"
 
 typedef enum {
     TASK_RUNNING,
@@ -32,7 +33,8 @@ struct task {
     struct task* next;
     struct task* znext; // Separate chain link for TASK_ZOMBIE: reusing ->next
                         // would break the scheduler's ring-successor invariant.
-    void* fd_table[16]; // Pointers to global_file_descriptor_t
+    struct fs_file* fd_table[FS_FD_LIMIT];
+    char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
     unsigned int heap_start;
     unsigned int heap_end;

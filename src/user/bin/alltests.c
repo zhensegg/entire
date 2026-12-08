@@ -78,6 +78,16 @@ static void test_dirs(void) {
     check(stat("/t_dir/inner.txt", &st) == 0, "dir/absolute-view", "stat via abs path failed");
     unlink("/t_dir/inner.txt");
 
+    int child = fork();
+    if (child == 0) {
+        if (getcwd(cwd, sizeof(cwd)) < 0 || strcmp(cwd, "/t_dir") != 0) exit(1);
+        if (chdir("/") < 0) exit(2);
+        exit(0);
+    }
+    check(child > 0 && wait(child) == 0, "dir/child-cwd", "child failed to inherit or change cwd");
+    check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/t_dir") == 0,
+          "dir/parent-cwd", "child chdir changed parent's cwd");
+
     check(chdir("..") == 0, "dir/chdir-up", "chdir .. failed");
     check(getcwd(cwd, sizeof(cwd)) == 0 && strcmp(cwd, "/") == 0,
           "dir/cwd-back-to-root", cwd);

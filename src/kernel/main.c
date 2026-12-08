@@ -158,23 +158,16 @@ void OSmain(unsigned int magic, unsigned int addr) {
     // redirected to COM1, then report the exit status and power off.
     if (has_boot_option(cmdline, "alltests")) {
         serial_write("entire: alltests mode\n");
-        // Keep our own descriptor open; sharing the pointer plus a
-        // refcount bump must leave no window where another open()
-        // could steal the slot.
         int sfd = fs_open("/dev/ttyS0");
-        global_file_descriptor_t* sout = (sfd >= 0)
-            ? (global_file_descriptor_t*)current_task->fd_table[sfd]
-            : NULL;
+        if (sfd < 0 || fs_dup2(sfd, 1) < 0 || fs_dup2(sfd, 2) < 0) {
+            serial_write("ALLTESTS_EXIT status=-1 (serial setup failed)\n");
+            finish_qemu_test(1);
+        }
+        if (sfd > 2) fs_close(sfd);
 
         int pid = elf_load("/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {
-            struct task* t = task_get_by_id((unsigned int)pid);
-            if (t && sout) {
-                t->fd_table[1] = sout;
-                t->fd_table[2] = sout;
-                sout->refcount += 2;
-            }
             status = wait_for_task((unsigned int)pid);
             serial_write("ALLTESTS_EXIT status=");
             { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
