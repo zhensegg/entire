@@ -15,9 +15,32 @@
 #include "../drivers/serial/serial.h"
 #include "gfx/fb.h"
 #include "elf.h"
+#include "../lib/lib.h"
 #include "../kernel/net/net.h"
 #include "../fs/netfs/netfs.h"
 
+
+#define QEMU_TEST_EXIT_PORT 0xf4
+#define QEMU_TEST_SUCCESS 0x10
+#define QEMU_TEST_FAILURE 0x11
+
+static int has_boot_option(const char* cmdline, const char* option) {
+    if (!cmdline) return 0;
+    size_t length = strlen(option);
+    while (*cmdline) {
+        while (*cmdline == ' ' || *cmdline == '\t') cmdline++;
+        const char* end = cmdline;
+        while (*end && *end != ' ' && *end != '\t') end++;
+        if ((size_t)(end - cmdline) == length && strncmp(cmdline, option, length) == 0) return 1;
+        cmdline = end;
+    }
+    return 0;
+}
+
+static void finish_qemu_test(int status) {
+    outb(QEMU_TEST_EXIT_PORT, status == 0 ? QEMU_TEST_SUCCESS : QEMU_TEST_FAILURE);
+    while (1) asm volatile("hlt");
+}
 
 void OSmain(unsigned int magic, unsigned int addr) {
     vga_init();
@@ -30,6 +53,9 @@ void OSmain(unsigned int magic, unsigned int addr) {
         mbi = NULL;
     }
     
+    const char* cmdline = mbi && (mbi->flags & (1 << 2))
+        ? (const char*)mbi->cmdline : NULL;
+
     gdt_init();
     memory_init(mbi);
     paging_init();
@@ -54,54 +80,41 @@ void OSmain(unsigned int magic, unsigned int addr) {
     if (net_init() == 0) {
         netfs_init();
         serial_write("entire: /net mounted\n");
-        if (mbi && (mbi->flags & (1 << 2))) {
-            const char* cl = (const char*)mbi->cmdline;
-            int want_nettest = 0;
-            for (int i = 0; cl[i]; i++) {
-                const char* q = "nettest";
-                int m = 1;
-                for (int j = 0; q[j]; j++) {
-                    if (cl[i+j] != q[j]) { m = 0; break; }
-                }
-                if (m) { want_nettest = 1; break; }
+        if (has_boot_option(cmdline, "nettest")) {
+            serial_write("NETTEST_BEGIN gateway=");
+            {
+                char b[4];
+                serial_write("10.0.2.2\n");
+                (void)b;
             }
-            if (want_nettest) {
-                serial_write("NETTEST_BEGIN gateway=");
-                {
-                    char b[4];
-                    serial_write("10.0.2.2\n");
-                    (void)b;
-                }
-                net_arp_seed();  // preload gw MAC so TX is tested without ARP waits
-                // UDP probe to the host loopback first (TX-only proof): QEMU
-                // SLIRP forwards guest->10.0.2.2:port to the host's
-                // 127.0.0.1:port, so a host `nc -u -l 5555` should see the blob.
-                {
-                    int uid = -1;
-                    if (udp_open(&uid, 0) == 0 && udp_connect(uid, net_gw, 5555) == 0) {
-                        const char msg[] = "entire-udp-probe";
-                        int w = udp_send(uid, msg, sizeof(msg) - 1);
-                        serial_write(w > 0 ? "UDPSEND ok\n" : "UDPSEND fail\n");
-                    } else {
-                        serial_write("UDP setup fail\n");
-                    }
-                }
-                int ttl = icmp_ping(net_gw, 3000);
-                int ok = 1;
-                if (ttl >= 0) {
-                    serial_write("NETTEST_OK ttl=");
-                    { unsigned int v = (unsigned int)ttl; char t[12]; int idx = 0;
-                      if (v == 0) t[idx++] = '0';
-                      while (v > 0) { t[idx++] = '0' + (char)(v % 10); v /= 10; }
-                      for (int k = idx - 1; k >= 0; k--) serial_putc(t[k]); }
-                    serial_write("\n");
+            net_arp_seed();  // preload gw MAC so TX is tested without ARP waits
+            // UDP probe to the host loopback first (TX-only proof): QEMU
+            // SLIRP forwards guest->10.0.2.2:port to the host's
+            // 127.0.0.1:port, so a host `nc -u -l 5555` should see the blob.
+            {
+                int uid = -1;
+                if (udp_open(&uid, 0) == 0 && udp_connect(uid, net_gw, 5555) == 0) {
+                    const char msg[] = "entire-udp-probe";
+                    int w = udp_send(uid, msg, sizeof(msg) - 1);
+                    serial_write(w > 0 ? "UDPSEND ok\n" : "UDPSEND fail\n");
                 } else {
-                    serial_write("NETTEST_FAIL no reply\n");
-                    ok = 0;
+                    serial_write("UDP setup fail\n");
                 }
-                if (ok) outw(0x604, 0x2000);
-                while (1) asm volatile("hlt");
             }
+            int ttl = icmp_ping(net_gw, 3000);
+            int ok = 1;
+            if (ttl >= 0) {
+                serial_write("NETTEST_OK ttl=");
+                { unsigned int v = (unsigned int)ttl; char t[12]; int idx = 0;
+                  if (v == 0) t[idx++] = '0';
+                  while (v > 0) { t[idx++] = '0' + (char)(v % 10); v /= 10; }
+                  for (int k = idx - 1; k >= 0; k--) serial_putc(t[k]); }
+                serial_write("\n");
+            } else {
+                serial_write("NETTEST_FAIL no reply\n");
+                ok = 0;
+            }
+            finish_qemu_test(ok ? 0 : 1);
         }
     } else {
         serial_write("entire: network unavailable\n");
@@ -109,37 +122,19 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     vga_print("\033[96mBooting Entire v0.7...\033[0m\n");
 
-    if (mbi && (mbi->flags & (1 << 2))) {
-        char* cmdline = (char*)mbi->cmdline;
+    if (cmdline) {
         serial_write("entire: cmdline=\"");
         serial_write(cmdline);
         serial_write("\"\n");
-        int found = 0;
-        for (int i = 0; cmdline[i]; i++) {
-            int match = 1;
-            const char* p = "test_all";
-            for (int j = 0; p[j]; j++) {
-                if (cmdline[i+j] != p[j]) { match = 0; break; }
-            }
-            if (match) { found = 1; break; }
-        }
-        if (found) {
-            const char* msg = "ALL_TESTS_PASSED\n";
-            while (*msg) {
-                outb(0x3F8, *msg++);
-            }
-            outw(0x604, 0x2000);
-            while (1) asm volatile("hlt");
-        }
-    } else {
-        serial_write("entire: no multiboot cmdline\n");
     }
-    
+
+    int disk_read_ok = 0;
     int fd = fs_open("message.txt");
     if (fd >= 0) {
         char buffer[512] = {0};
         int bytes = fs_read(fd, buffer, 511);
         if (bytes > 0) {
+            disk_read_ok = 1;
             buffer[bytes] = '\0';
             vga_print("Read from disk: ");
             vga_print(buffer);
@@ -152,59 +147,52 @@ void OSmain(unsigned int magic, unsigned int addr) {
         vga_print("Failed to open file on disk!\n");
     }
     
+    if (has_boot_option(cmdline, "test_all")) {
+        serial_write(disk_read_ok ? "BOOT_SMOKE_OK\n" : "BOOT_SMOKE_FAIL\n");
+        finish_qemu_test(disk_read_ok ? 0 : 1);
+    }
+
     vga_print("Starting User Space...\n");
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (mbi && (mbi->flags & (1 << 2))) {
-        const char* cl = (const char*)mbi->cmdline;
-        int is_alltests = 0;
-        for (int i = 0; cl[i]; i++) {
-            const char* p = "alltests";
-            int match = 1;
-            for (int j = 0; p[j]; j++) {
-                if (cl[i+j] != p[j]) { match = 0; break; }
-            }
-            if (match) { is_alltests = 1; break; }
-        }
-        if (is_alltests) {
-            serial_write("entire: alltests mode\n");
-            // Keep our own descriptor open; sharing the pointer plus a
-            // refcount bump must leave no window where another open()
-            // could steal the slot.
-            int sfd = fs_open("/dev/ttyS0");
-            global_file_descriptor_t* sout = (sfd >= 0)
-                ? (global_file_descriptor_t*)current_task->fd_table[sfd]
-                : NULL;
+    if (has_boot_option(cmdline, "alltests")) {
+        serial_write("entire: alltests mode\n");
+        // Keep our own descriptor open; sharing the pointer plus a
+        // refcount bump must leave no window where another open()
+        // could steal the slot.
+        int sfd = fs_open("/dev/ttyS0");
+        global_file_descriptor_t* sout = (sfd >= 0)
+            ? (global_file_descriptor_t*)current_task->fd_table[sfd]
+            : NULL;
 
-            int pid = elf_load("/bin/alltests.elf");
-            if (pid >= 0) {
-                struct task* t = task_get_by_id((unsigned int)pid);
-                if (t && sout) {
-                    t->fd_table[1] = sout;
-                    t->fd_table[2] = sout;
-                    sout->refcount += 2;
-                }
-                int status = wait_for_task((unsigned int)pid);
-                serial_write("ALLTESTS_EXIT status=");
-                { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
-                  unsigned int av = (unsigned int)(v < 0 ? -v : v);
-                  if (av == 0) tmp[m++] = '0';
-                  while (av > 0) { tmp[m++] = '0' + (char)(av % 10); av /= 10; }
-                  if (v < 0) tmp[n2++] = '-';
-                  char b[14]; int bi = 0;
-                  for (int k = 0; k < n2; k++) b[bi++] = tmp[k];
-                  while (m > 0) b[bi++] = tmp[--m];
-                  b[bi] = '\0';
-                  serial_write(b); }
-                serial_write("\n");
-            } else {
-                serial_write("ALLTESTS_EXIT status=-1 (load failed)\n");
+        int pid = elf_load("/bin/alltests.elf");
+        int status = -1;
+        if (pid >= 0) {
+            struct task* t = task_get_by_id((unsigned int)pid);
+            if (t && sout) {
+                t->fd_table[1] = sout;
+                t->fd_table[2] = sout;
+                sout->refcount += 2;
             }
-
-            outw(0x604, 0x2000);
-            while (1) asm volatile("hlt");
+            status = wait_for_task((unsigned int)pid);
+            serial_write("ALLTESTS_EXIT status=");
+            { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
+              unsigned int av = (unsigned int)(v < 0 ? -v : v);
+              if (av == 0) tmp[m++] = '0';
+              while (av > 0) { tmp[m++] = '0' + (char)(av % 10); av /= 10; }
+              if (v < 0) tmp[n2++] = '-';
+              char b[14]; int bi = 0;
+              for (int k = 0; k < n2; k++) b[bi++] = tmp[k];
+              while (m > 0) b[bi++] = tmp[--m];
+              b[bi] = '\0';
+              serial_write(b); }
+            serial_write("\n");
+        } else {
+            serial_write("ALLTESTS_EXIT status=-1 (load failed)\n");
         }
+
+        finish_qemu_test(status);
     }
 
     int pid = elf_load("/bin/login.elf");

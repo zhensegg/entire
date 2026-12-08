@@ -31,18 +31,13 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
 
-.PHONY: all clean run dirs check debug
+.PHONY: all clean run check debug smoketest alltests
 
-all: dirs $(IMAGE)
+all: $(IMAGE)
 
-dirs:
-	@mkdir -p $(BUILD_DIR)
-	@mkdir -p $(BUILD_DIR)/bin
-	@mkdir -p $(sort $(dir $(KERNEL_OBJS) $(USER_LIB_OBJS) $(USER_BIN_OBJS) $(ASM_OBJ)))
-
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS)
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups Makefile
 	@rm -f $(IMAGE)
-	@mkdir -p build
+	@mkdir -p $(dir $@)
 	dd if=/dev/zero of=$(IMAGE) bs=1M count=64
 	mke2fs -t ext2 -b 1024 $(IMAGE)
 	e2mkdir $(IMAGE):/bin || true
@@ -78,9 +73,13 @@ $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link
 	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
 
 $(BUILD_DIR)/src/%.o: src/%.c
-	$(CC) $(CFLAGS) -c -o $@ $<
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d) $(BUILD_DIR)/src/user/shell.d
 
 $(BUILD_DIR)/src/boot/boot.o: src/boot/boot.asm
+	@mkdir -p $(dir $@)
 	$(AS) $(ASFLAGS) -o $@ $<
 
 QEMU_FLAGS ?=
@@ -90,23 +89,9 @@ run: $(IMAGE)
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp::127.0.0.1:5555-:80 \
 		-kernel $(KERNEL) -hda $(IMAGE)
 
-# Headless boot self-test: the kernel detects "test_all" on the multiboot
-# command line, prints ALL_TESTS_PASSED to COM1 and powers off via isa-debug-exit.
-smoketest: $(IMAGE)
-	qemu-system-i386 -display none -no-reboot \
-		-device isa-debug-exit,iobase=0x604,iosize=0x2 \
-		-device e1000,netdev=u0 -netdev user,id=u0 \
-		-kernel $(KERNEL) -hda $(IMAGE) \
-		-append "test_all" -serial stdio
-
-# Full userland test suite (fork/exec/wait, pipes, signals, ps/ls/cat,
-# zombies, permission checks). Output goes to COM1; exits nonzero on failure.
-alltests: $(IMAGE)
-	qemu-system-i386 -display none -no-reboot \
-		-device isa-debug-exit,iobase=0x604,iosize=0x2 \
-		-device e1000,netdev=u0 -netdev user,id=u0 \
-		-kernel $(KERNEL) -hda $(IMAGE) \
-		-append "alltests" -serial stdio
+# Boot checks run against snapshots so they cannot modify the disk image.
+smoketest alltests: $(IMAGE)
+	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 debug: $(IMAGE)
 	qemu-system-i386 -s -S $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
