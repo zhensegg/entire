@@ -87,6 +87,15 @@ static int pipe_close_wrapper(unsigned int offset, void* internal_data, int mode
     return pipe_close((pipe_t*)internal_data, mode);
 }
 
+static void pipe_poll(const char* path, void* internal_data, int* can_read, int* can_write) {
+    (void)path;
+    pipe_t* p = (pipe_t*)internal_data;
+    if (p) {
+        if (can_read) *can_read = (p->bytes_available > 0 || p->writers == 0);
+        if (can_write) *can_write = (p->bytes_available < PIPE_BUF_SIZE && p->readers > 0);
+    }
+}
+
 struct fs_driver pipe_fs_driver = {
     .open = 0,
     .read = pipe_read,
@@ -97,5 +106,6 @@ struct fs_driver pipe_fs_driver = {
     .delete_file = 0,
     .list_dir = 0,
     .get_size = 0,
-    .is_dir = 0
+    .is_dir = 0,
+    .poll = pipe_poll
 };

@@ -100,15 +100,18 @@ int fb_init(void) {
         return 0;
     }
 
-    const unsigned int W = 2560, H = 1440;
-    const unsigned int FALLBACK_W = 1920, FALLBACK_H = 1080;
+    // Lower resolution keeps the console text readable: the QEMU window is
+    // zoom-to-fit onto the host screen, so 1280x720 renders ~2x bigger glyphs
+    // than 2560x1440 with the same 16x32 font.
+    const unsigned int W = 1280, H = 720;
+    const unsigned int FALLBACK_W = 1024, FALLBACK_H = 768;
     const unsigned int BPP = 32;
 
     bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
 
     int ok = bga_try_mode(W, H, BPP);
     if (!ok) {
-        serial_write("fb: 2560x1440 rejected, trying 1920x1080 fallback\n");
+        serial_write("fb: 1280x720 rejected, trying 1024x768 fallback\n");
         bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
         ok = bga_try_mode(FALLBACK_W, FALLBACK_H, BPP);
         if (!ok) {

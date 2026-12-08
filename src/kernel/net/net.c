@@ -1,0 +1,397 @@
+#include "net.h"
+#include "../kernel.h"
+#include "../../drivers/net/e1000.h"
+#include "../../drivers/serial/serial.h"
+#include "../task.h"
+#include "../../drivers/pit/pit.h"
+#include "../../lib/lib.h"
+
+// RX dispatch hooks into the transport modules.
+extern void udp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len);
+extern void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len);
+
+unsigned char net_mac[6];
+unsigned int net_ip = NET_IP_SELF;
+unsigned int net_gw = NET_IP_GW;
+unsigned int net_mask = NET_MASK;
+
+static struct arp_entry arp_table[ARP_TABLE_SIZE];
+static unsigned int ip_id = 0;
+static int net_enabled = 0;
+
+// Serial debug helpers (all output goes to COM1 as well as the screen-less
+// boot, so we can inspect the stack from the host in headless mode).
+static void dputc(char c) { outb(0x3F8, c); }
+static void dputs(const char* s) { while (*s) dputc(*s++); }
+static void dhex(unsigned int v) {
+    char buf[9]; buf[8] = 0;
+    for (int i = 7; i >= 0; i--) { buf[i] = "0123456789abcdef"[v & 0xF]; v >>= 4; }
+    dputs(buf);
+}
+static void ddec(unsigned int v) {
+    char b[12]; int m = 0;
+    if (v == 0) b[m++] = '0';
+    while (v) { b[m++] = '0' + (char)(v % 10); v /= 10; }
+    while (m) dputc(b[--m]);
+}
+
+unsigned short net_checksum(const void* data, unsigned int len) {
+    return (unsigned short)(~(net_wsum(data, len)));
+}
+
+unsigned short net_wsum(const void* data, unsigned int len) {
+    const unsigned char* d = (const unsigned char*)data;
+    unsigned int sum = 0;
+    unsigned int i = 0;
+    for (; i + 1 < len; i += 2) sum += (unsigned int)((d[i] << 8) | d[i + 1]);
+    if (i < len) sum += (unsigned int)(d[i] << 8);
+    while (sum >> 16) sum = (sum & 0xFFFF) + (sum >> 16);
+    return (unsigned short)(sum & 0xFFFF);
+}
+
+// -------- ARP --------------------------------------------------------------
+
+static struct arp_entry* arp_lookup(unsigned int ip) {
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+        if (arp_table[i].valid && arp_table[i].ip == ip) return &arp_table[i];
+    }
+    return NULL;
+}
+
+static void arp_insert(unsigned int ip, const unsigned char* mac) {
+    struct arp_entry* e = NULL;
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+        if (arp_table[i].valid && arp_table[i].ip == ip) { e = &arp_table[i]; break; }
+    }
+    if (!e) {
+        // Overflow: replace the least recently seen entry.
+        unsigned int oldest = (unsigned int)-1;
+        for (int i = 0; i < ARP_TABLE_SIZE; i++) {
+            if (!arp_table[i].valid) { e = &arp_table[i]; break; }
+            if (arp_table[i].last_seen < oldest) { oldest = arp_table[i].last_seen; e = &arp_table[i]; }
+        }
+    }
+    for (int i = 0; i < 6; i++) e->mac[i] = mac[i];
+    e->ip = ip;
+    e->valid = 1;
+    e->last_seen = get_ticks();
+}
+
+int net_arp_cached(unsigned int ip) {
+    struct arp_entry* e = arp_lookup(ip);
+    if (!e) return 0;
+    if ((get_ticks() - e->last_seen) / 100 > ARP_CACHE_TTL) return 0;
+    return 1;
+}
+
+void net_arp_seed(void) {
+    // SLIRP's gateway MAC (used to test TX without waiting for an ARP reply).
+    static const unsigned char gw[6] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x02};
+    arp_insert(net_gw, gw);
+}
+
+static void arp_get_mac(unsigned int ip, unsigned char* mac) {
+    struct arp_entry* e = arp_lookup(ip);
+    if (e) {
+        for (int i = 0; i < 6; i++) mac[i] = e->mac[i];
+    }
+}
+
+static void net_arp_request(unsigned int ip) {
+    unsigned char frame[14 + 28];
+    unsigned char bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+    unsigned char zero[6] = {0, 0, 0, 0, 0, 0};
+    for (int i = 0; i < 6; i++) { frame[i] = bcast[i]; frame[6 + i] = net_mac[i]; }
+    net_put16(frame + 12, ETH_P_ARP);
+    unsigned char* a = frame + 14;
+    net_put16(a + 0, 1);          // ethernet
+    net_put16(a + 2, ETH_P_IP);   // ipv4
+    a[4] = 6; a[5] = 4;
+    net_put16(a + 6, 1);          // request
+    for (int i = 0; i < 6; i++) a[8 + i] = net_mac[i];
+    net_put32(a + 14, net_ip);
+    for (int i = 0; i < 6; i++) a[18 + i] = zero[i];
+    net_put32(a + 24, ip);
+    e1000_send(frame, sizeof(frame));
+}
+
+// -------- Ethernet / IP send ----------------------------------------------
+
+// Builds and transmits an Ethernet frame carrying SYN/Ping style "short"
+// packets. Returns number of bytes sent (the IP length) or -1.
+static int net_eth_send_ip(const unsigned char* dst_mac, unsigned int dst_ip,
+                           unsigned char proto, const unsigned char* payload, unsigned int len) {
+    unsigned char frame[1518];
+    if (len > 1500) return -1;
+    for (int i = 0; i < 6; i++) { frame[i] = dst_mac[i]; frame[6 + i] = net_mac[i]; }
+    net_put16(frame + 12, ETH_P_IP);
+
+    unsigned char* ip = frame + 14;
+    ip[0] = 0x45;                 // version 4, IHL 5
+    ip[1] = 0;
+    net_put16(ip + 2, (unsigned short)(20 + len));
+    net_put16(ip + 4, (unsigned short)ip_id++);
+    net_put16(ip + 6, 0x4000);    // DF
+    ip[8] = 64;
+    ip[9] = proto;
+    net_put16(ip + 10, 0);        // checksum placeholder
+    net_put32(ip + 12, net_ip);
+    net_put32(ip + 16, dst_ip);
+    net_put16(ip + 10, net_checksum(ip, 20));
+    if (len) memcpy(ip + 20, payload, len);
+
+    unsigned int total = 14 + 20 + len;
+    if (total < 60) { memset(frame + total, 0, 60 - total); total = 60; }
+    if (e1000_send(frame, total) < 0) return -1;
+    return (int)len;
+}
+
+int net_ip_send_nosleep(unsigned int dst_ip, unsigned char proto,
+                        const void* payload, unsigned int len) {
+    unsigned int target;
+    if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
+    else target = net_gw;
+    if (!net_arp_cached(target)) return -2;
+    unsigned char dmac[6];
+    arp_get_mac(target, dmac);
+    return net_eth_send_ip(dmac, dst_ip, proto, payload, len);
+}
+
+int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, unsigned int len) {
+    unsigned int target;
+    if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
+    else target = net_gw;
+
+    if (!net_arp_cached(target)) {
+        // Resolve synchronously: fire ARP requests and poll the cache for
+        // up to ~1 second. Safe to block here - only process context calls
+        // this function (the interrupt path uses net_ip_send_nosleep).
+        for (int k = 0; k < 10; k++) {
+            net_arp_request(target);
+            for (int j = 0; j < 10; j++) {
+                sleep(10);
+                if (net_arp_cached(target)) break;
+            }
+            if (net_arp_cached(target)) break;
+        }
+        if (!net_arp_cached(target)) {
+            dputs("net: arp timeout for ");
+            dhex(target);
+            dputs("\n");
+            return -1;
+        }
+    }
+    unsigned char dmac[6];
+    arp_get_mac(target, dmac);
+    return net_eth_send_ip(dmac, dst_ip, proto, payload, len);
+}
+
+// -------- RX ---------------------------------------------------------------
+
+static void handle_arp(const unsigned char* p, unsigned int len) {
+    if (len < 28) return;
+    // Only ethernet/ipv4.
+    if (net_get16(p) != 1 || net_get16(p + 2) != ETH_P_IP) return;
+    if (p[4] != 6 || p[5] != 4) return;
+    int op = net_get16(p + 6);
+    unsigned char sendermac[6];
+    for (int i = 0; i < 6; i++) sendermac[i] = p[8 + i];
+    unsigned int senderip = net_get32(p + 14);
+    unsigned int targetip = net_get32(p + 24);
+
+    arp_insert(senderip, sendermac);
+
+    if (op == 1 && targetip == net_ip) {
+        // ARP reply
+        unsigned char frame[14 + 28];
+        for (int i = 0; i < 6; i++) { frame[i] = sendermac[i]; frame[6 + i] = net_mac[i]; }
+        net_put16(frame + 12, ETH_P_ARP);
+        unsigned char* a = frame + 14;
+        net_put16(a + 0, 1);
+        net_put16(a + 2, ETH_P_IP);
+        a[4] = 6; a[5] = 4;
+        net_put16(a + 6, 2);
+        for (int i = 0; i < 6; i++) a[8 + i] = net_mac[i];
+        net_put32(a + 14, net_ip);
+        for (int i = 0; i < 6; i++) a[18 + i] = sendermac[i];
+        net_put32(a + 24, senderip);
+        e1000_send(frame, sizeof(frame));
+    }
+}
+
+// -------- ICMP -------------------------------------------------------------
+
+static struct {
+    int active;
+    unsigned int id;
+    unsigned int seq;
+    int got;
+    unsigned int ttl;
+} g_ping = {0};
+
+void icmp_echo_reply(unsigned int ip, const unsigned char* payload, unsigned int len, unsigned int ttl) {
+    if (!g_ping.active) return;
+    if (len < 8) return;
+    unsigned int id = net_get16(payload + 4);
+    unsigned int seq = net_get16(payload + 6);
+    if (id == g_ping.id && seq == g_ping.seq) {
+        g_ping.got = 1;
+        g_ping.ttl = ttl;
+        (void)ip;
+    }
+}
+
+static void handle_icmp(unsigned int src_ip, const unsigned char* p, unsigned int len, unsigned int ttl) {
+    if (len < 8) return;
+    int type = p[0];
+    if (type == 8) {   // echo request -> reply
+        unsigned char out[64];
+        unsigned int l = len;
+        if (l > 60) l = 60;
+        out[0] = 0;                    // echo reply
+        out[1] = 0;
+        net_put16(out + 2, 0);         // checksum
+        for (unsigned int i = 4; i < l; i++) out[i] = p[i];
+        net_put16(out + 2, net_checksum(out, l));
+        net_ip_send_nosleep(src_ip, IP_PROTO_ICMP, out, l);
+    } else if (type == 0) {   // echo reply from a ping we sent
+        icmp_echo_reply(src_ip, p, len, ttl);
+    }
+}
+
+static void handle_ip(const unsigned char* p, unsigned int len) {
+    if (len < 20) return;
+    if ((p[0] >> 4) != 4) return;
+    unsigned int ihl = (p[0] & 0xF) * 4;
+    if (ihl < 20) return;
+    unsigned int total = net_get16(p + 2);
+    if (total > len) total = len;
+    unsigned int dst = net_get32(p + 16);
+    // Accept unicast to us + broadcast.
+    if (dst != net_ip && dst != 0xFFFFFFFFu) return;
+    unsigned char proto = p[9];
+    unsigned int src = net_get32(p + 12);
+    const unsigned char* seg = p + ihl;
+    unsigned int seglen = (total > ihl) ? total - ihl : 0;
+    if (proto == IP_PROTO_ICMP) handle_icmp(src, seg, seglen, p[8]);
+    else if (proto == IP_PROTO_UDP) udp_rx(src, seg, seglen);
+    else if (proto == IP_PROTO_TCP) tcp_rx(src, seg, seglen);
+}
+
+int net_queue_rx(const unsigned char* data, unsigned int len) {
+    if (!net_enabled) return 0;
+    if (len < 14) return -1;
+    unsigned int etype = net_get16(data + 12);
+    {
+        static int dbg = 8;
+        if (dbg > 0) {
+            dbg--;
+            dputs("net[rx] len=");
+            ddec(len);
+            dputs(" etype=");
+            dhex(etype);
+            dputs("\n");
+        }
+    }
+    const unsigned char* p = data + 14;
+    unsigned int plen = len - 14;
+    if (etype == ETH_P_ARP) handle_arp(p, plen);
+    else if (etype == ETH_P_IP) handle_ip(p, plen);
+    return 0;
+}
+
+// -------- setup / maintenance ----------------------------------------------
+
+int net_init(void) {
+    if (e1000_init() < 0) return -1;
+    e1000_get_mac(net_mac);
+    if (!e1000_active()) return -1;
+    for (int i = 0; i < ARP_TABLE_SIZE; i++) arp_table[i].valid = 0;
+    // Seed the gateway MAC: QEMU's SLIRP answers ARP reliably; pre-seeding
+    // is only a fallback for the very first packet.
+    net_enabled = 1;
+    dputs("net: ip=");
+    for (int s = 24; s >= 0; s -= 8) { ddec((net_ip >> s) & 0xFF); if (s) dputc('.'); }
+    dputs(" gw=");
+    for (int s = 24; s >= 0; s -= 8) { ddec((net_gw >> s) & 0xFF); if (s) dputc('.'); }
+    dputs("\n");
+    return 0;
+}
+
+// IP printing used by the /net filesystem and user tools.
+void net_ip_str(unsigned int ip, char* out) {
+    out += sprintf(out, "%u.%u.%u.%u", (ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+                   (ip >> 8) & 0xFF, ip & 0xFF);
+    *out = 0;
+}
+
+static void append_mac(char* out, int* off, const unsigned char* mac) {
+    for (int i = 0; i < 6; i++) {
+        if (mac[i] < 16) out[(*off)++] = '0';
+        *off += sprintf(out + *off, "%x", mac[i]);
+        if (i < 5) out[(*off)++] = ':';
+    }
+}
+
+void net_dump_arp(char* out, int n) {
+    int off = 0;
+    for (int i = 0; i < ARP_TABLE_SIZE && off < n - 40; i++) {
+        if (!arp_table[i].valid) continue;
+        off += sprintf(out + off, "%u.%u.%u.%u ",
+                       (arp_table[i].ip >> 24) & 0xFF, (arp_table[i].ip >> 16) & 0xFF,
+                       (arp_table[i].ip >> 8) & 0xFF, arp_table[i].ip & 0xFF);
+        append_mac(out, &off, arp_table[i].mac);
+        out[off++] = '\n';
+    }
+    out[off] = 0;
+}
+
+int icmp_ping(unsigned int ip, unsigned int timeout_ms) {
+    if (!net_enabled) return -1;
+    g_ping.active = 1;
+    g_ping.id = (get_ticks() * 7) & 0xFFFF;
+    g_ping.seq = 0;
+    g_ping.got = 0;
+
+    unsigned char req[16];
+    req[0] = 8; req[1] = 0;
+    net_put16(req + 2, 0);
+    net_put16(req + 4, (unsigned short)g_ping.id);
+    net_put16(req + 6, 0);
+    net_put16(req + 2, net_checksum(req, 8));
+
+    if (net_ip_send(ip, IP_PROTO_ICMP, req, 8) < 0) {
+        g_ping.active = 0;
+        return -1;
+    }
+
+    unsigned int deadline = get_ticks() + timeout_ms / 10 + 1;
+    while (get_ticks() < deadline) {
+        sleep(100);
+        if (g_ping.got) {
+            unsigned int ttl = g_ping.ttl;
+            g_ping.active = 0;
+            return (int)ttl;
+        }
+    }
+    g_ping.active = 0;
+    return -1;
+}
+
+static unsigned int last_tick = 0;
+
+void net_tick(void) {
+    if (!net_enabled) return;
+    unsigned int now = get_ticks();
+    if (now - last_tick >= 50) {   // every 500ms
+        last_tick = now;
+        extern void tcp_tick(unsigned int now);
+        tcp_tick(now);
+    }
+    e1000_poll();
+}
+
+void net_update(void) {
+    if (!net_enabled) return;
+    net_tick();
+}

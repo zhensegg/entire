@@ -525,3 +525,15 @@ int fs_stat(const char* path, struct fs_stat* st) {
     if (!driver || !driver->stat) return -1;
     return driver->stat(rel_path, st);
 }
+
+int fs_poll(int fd, int* can_read, int* can_write) {
+    extern struct task* current_task;
+    if (fd < 0 || fd >= 16 || !current_task->fd_table[fd]) return -1;
+    global_file_descriptor_t* gfd = (global_file_descriptor_t*)current_task->fd_table[fd];
+    if (can_read) *can_read = 1;
+    if (can_write) *can_write = 1;
+    if (gfd->driver && gfd->driver->poll) {
+        gfd->driver->poll(gfd->path, gfd->internal_data, can_read, can_write);
+    }
+    return 0;
+}

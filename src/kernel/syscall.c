@@ -5,6 +5,7 @@
 #include "../memory/paging.h"
 #include "../fs/fs.h"
 #include "../drivers/rtc/rtc.h"
+#include "uring.h"
 
 extern int task_fork(unsigned int esp);
 extern int elf_exec(const char* filename, const char* args, struct registers* regs);
@@ -320,6 +321,25 @@ void syscall_handler(unsigned int esp) {
             break;
         case 33: // sys_geteuid
             regs->eax = current_task->euid;
+            break;
+        case 100: // sys_uring_create(entries)
+            regs->eax = uring_create(arg1);
+            break;
+        case 101: // sys_uring_submit(ring, const struct uring_sqe* sqe)
+            if (!validate_user_ptr((void*)arg2, sizeof(struct uring_sqe))) {
+                destroy_current_process(139);
+                break;
+            }
+            {
+                struct uring_sqe* sqe = (struct uring_sqe*)arg2;
+                regs->eax = uring_submit(arg1, sqe->op, sqe->fd, sqe->buf, sqe->len, sqe->uarg);
+            }
+            break;
+        case 102: // sys_uring_wait(ring, cqes, max, timeout_ms)
+            regs->eax = uring_wait((int)arg1, (struct uring_cqe*)arg2, (int)arg3, arg4);
+            break;
+        case 103: // sys_uring_free(ring)
+            regs->eax = uring_free((int)arg1);
             break;
         default:
             vga_print("Unknown syscall!\n");

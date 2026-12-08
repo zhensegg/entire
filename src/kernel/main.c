@@ -15,6 +15,8 @@
 #include "../drivers/serial/serial.h"
 #include "gfx/fb.h"
 #include "elf.h"
+#include "../kernel/net/net.h"
+#include "../fs/netfs/netfs.h"
 
 
 void OSmain(unsigned int magic, unsigned int addr) {
@@ -48,6 +50,62 @@ void OSmain(unsigned int magic, unsigned int addr) {
     pit_init(100); // Frequency set to 100 Hz.
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("aurux: tasking and timer ready\n");
+    
+    if (net_init() == 0) {
+        netfs_init();
+        serial_write("aurux: /net mounted\n");
+        if (mbi && (mbi->flags & (1 << 2))) {
+            const char* cl = (const char*)mbi->cmdline;
+            int want_nettest = 0;
+            for (int i = 0; cl[i]; i++) {
+                const char* q = "nettest";
+                int m = 1;
+                for (int j = 0; q[j]; j++) {
+                    if (cl[i+j] != q[j]) { m = 0; break; }
+                }
+                if (m) { want_nettest = 1; break; }
+            }
+            if (want_nettest) {
+                serial_write("NETTEST_BEGIN gateway=");
+                {
+                    char b[4];
+                    serial_write("10.0.2.2\n");
+                    (void)b;
+                }
+                net_arp_seed();  // preload gw MAC so TX is tested without ARP waits
+                // UDP probe to the host loopback first (TX-only proof): QEMU
+                // SLIRP forwards guest->10.0.2.2:port to the host's
+                // 127.0.0.1:port, so a host `nc -u -l 5555` should see the blob.
+                {
+                    int uid = -1;
+                    if (udp_open(&uid, 0) == 0 && udp_connect(uid, net_gw, 5555) == 0) {
+                        const char* msg = "aurux-udp-probe";
+                        int w = udp_send(uid, msg, 15);
+                        serial_write(w > 0 ? "UDPSEND ok\n" : "UDPSEND fail\n");
+                    } else {
+                        serial_write("UDP setup fail\n");
+                    }
+                }
+                int ttl = icmp_ping(net_gw, 3000);
+                int ok = 1;
+                if (ttl >= 0) {
+                    serial_write("NETTEST_OK ttl=");
+                    { unsigned int v = (unsigned int)ttl; char t[12]; int idx = 0;
+                      if (v == 0) t[idx++] = '0';
+                      while (v > 0) { t[idx++] = '0' + (char)(v % 10); v /= 10; }
+                      for (int k = idx - 1; k >= 0; k--) serial_putc(t[k]); }
+                    serial_write("\n");
+                } else {
+                    serial_write("NETTEST_FAIL no reply\n");
+                    ok = 0;
+                }
+                if (ok) outw(0x604, 0x2000);
+                while (1) asm volatile("hlt");
+            }
+        }
+    } else {
+        serial_write("aurux: network unavailable\n");
+    }
     
     vga_print("\033[96m  __ _ _   _ _ __ _   ___  __\033[0m\n");
     vga_print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
@@ -169,6 +227,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     while (1) {
         yield();
+        net_update();
         asm volatile("hlt");
     }
 }

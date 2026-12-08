@@ -96,6 +96,13 @@ static int devfs_is_dir(const char* path) {
     return 0;
 }
 
+static void devfs_poll(const char* path, void* internal_data, int* can_read, int* can_write) {
+    (void)internal_data;
+    if (can_read) *can_read = 1;
+    if (can_write) *can_write = 1;
+    (void)path;
+}
+
 struct fs_driver devfs_driver = {
     .open = devfs_open,
     .read = devfs_read,
@@ -105,7 +112,8 @@ struct fs_driver devfs_driver = {
     .delete_file = devfs_delete_file,
     .list_dir = devfs_list_dir,
     .get_size = devfs_get_size,
-    .is_dir = devfs_is_dir
+    .is_dir = devfs_is_dir,
+    .poll = devfs_poll
 };
 
 void devfs_init(void) {

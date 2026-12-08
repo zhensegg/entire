@@ -189,3 +189,27 @@ int geteuid(void) {
     return ret;
 }
 
+int uring_create(unsigned int entries) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(100), "b"(entries) : "memory");
+    return ret;
+}
+
+int uring_submit(int ring, const struct uring_sqe* sqe) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(101), "b"(ring), "c"(sqe) : "memory");
+    return ret;
+}
+
+int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(102), "b"(ring), "c"(cqes), "d"(max), "S"(timeout_ms) : "memory");
+    return ret;
+}
+
+int uring_free(int ring) {
+    int ret;
+    asm volatile("int $0x80" : "=a"(ret) : "a"(103), "b"(ring) : "memory");
+    return ret;
+}
+

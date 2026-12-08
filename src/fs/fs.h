@@ -32,6 +32,9 @@ struct fs_driver {
     int (*chmod)(const char* path, int mode);
     int (*stat)(const char* path, struct fs_stat* st);
     int (*close)(unsigned int offset, void* internal_data, int mode);
+    // Optional readiness probe used by the async I/O (io_uring) layer.
+    // Sets can_read / can_write (1 = ready). NULL means always ready.
+    void (*poll)(const char* path, void* internal_data, int* can_read, int* can_write);
 };
 
 #define MAX_MOUNT_POINTS 8
@@ -77,5 +80,6 @@ int fs_chown(const char* path, int uid, int gid);
 int fs_chmod(const char* path, int mode);
 int fs_get_file_size(const char* path);
 int fs_stat(const char* path, struct fs_stat* st);
+int fs_poll(int fd, int* can_read, int* can_write);
 
 #endif

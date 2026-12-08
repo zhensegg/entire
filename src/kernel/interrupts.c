@@ -162,3 +162,18 @@ void eoi(unsigned char irq) {
     }
     outb(0x20, 0x20);
 }
+
+
+typedef void (*irq_handler_t)(void);
+static irq_handler_t irq_handlers[16];
+
+void irq_register_handler(int irq, irq_handler_t handler) {
+    if (irq >= 0 && irq < 16) irq_handlers[irq] = handler;
+}
+
+void irq_handler_c(unsigned int irq, unsigned int* regs) {
+    (void)regs;
+    if (irq >= 16) return;
+    if (irq_handlers[irq]) irq_handlers[irq]();
+    eoi(irq);
+}

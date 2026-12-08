@@ -11,6 +11,7 @@
 .extern page_fault_handler
 
 .extern timer_handler
+.extern irq_handler_c
 
 # IDT entry structure
 .set IDT_ENTRY_OFFSET_LOW, 0
@@ -124,6 +125,35 @@ EXCSTUB 16 0   # 16 #MF x87 FPU error
 default_interrupt:
     iret
 
+# Generic IRQ stubs (IRQ 2..15 -> vectors 34..47). They push the IRQ number
+# and a pointer to the pusha frame, then call the C dispatcher which invokes a
+# registered handler for that IRQ and EOI's the PIC.
+.macro IRQSTUB num
+irq_stub\num:
+    pusha
+    pushl $\num
+    pushl %esp
+    call irq_handler_c
+    addl $8, %esp
+    popa
+    iret
+.endm
+
+IRQSTUB 2
+IRQSTUB 3
+IRQSTUB 4
+IRQSTUB 5
+IRQSTUB 6
+IRQSTUB 7
+IRQSTUB 8
+IRQSTUB 9
+IRQSTUB 10
+IRQSTUB 11
+IRQSTUB 12
+IRQSTUB 13
+IRQSTUB 14
+IRQSTUB 15
+
 .section .data
 .globl idt
 idt:
@@ -211,6 +241,37 @@ start:
     SETEXC 12
     SETEXC 13
     SETEXC 16
+    
+    # Generic IRQ gates (IRQ 2..15 -> vectors 34..47)
+    .macro SETIRQ n
+    movl $irq_stub\n, %eax
+    movl $idt, %edi
+    movl $(\n + 32) * 8, %ecx
+    addl %ecx, %edi
+    
+    movw %ax, IDT_ENTRY_OFFSET_LOW(%edi)
+    movw $0x08, IDT_ENTRY_SELECTOR(%edi)
+    movb $0, IDT_ENTRY_ZERO(%edi)
+    movb $0x8E, IDT_ENTRY_FLAGS(%edi)
+    
+    shrl $16, %eax
+    movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
+    .endm
+    
+    SETIRQ 2
+    SETIRQ 3
+    SETIRQ 4
+    SETIRQ 5
+    SETIRQ 6
+    SETIRQ 7
+    SETIRQ 8
+    SETIRQ 9
+    SETIRQ 10
+    SETIRQ 11
+    SETIRQ 12
+    SETIRQ 13
+    SETIRQ 14
+    SETIRQ 15
     
     pushl $idt_descriptor
     call load_idt
