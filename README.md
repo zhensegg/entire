@@ -1,69 +1,59 @@
-# Entire
+<p align="center">
+  <img src="assets/logo.png" alt="Zhensegg Entire logo" width="640">
+</p>
 
-32-битное монолитное ядро для архитектуры x86 с поддержкой файловой системы Ext2 и полноценной моделью прав доступа Unix.
+<h1 align="center">Zhensegg Entire</h1>
 
-## Требования для сборки
+<p align="center">
+  A 32-bit x86 operating system built around its own kernel, drivers, and user space.
+</p>
 
-Проект написан на стандартных технологиях, поэтому технически его можно собрать под любую ОС (Linux/Windows WSL), установив кросс-компилятор `i686-elf-gcc` и утилиты `mtools`, `dosfstools`, `qemu`. 
-Однако, в данный момент сборка оптимизирована и протестирована под **macOS** (Apple Silicon / Intel).
+Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
 
-Для macOS необходимо установить следующие пакеты через Homebrew:
-```bash
-brew install i686-elf-gcc i686-elf-binutils
-brew install mtools
-brew install dosfstools
-brew install e2fsprogs
-brew install qemu
-```
+## Inside Entire
 
-## Сборка и запуск
+| Subsystem | What it does |
+| --- | --- |
+| **Kernel and user space** | Multiboot entry, x86 paging, user-mode ELF execution, preemptive scheduling, and an `int 0x80` syscall interface. The shell supports pipelines and background jobs. |
+| **Storage** | Ext2 and FAT32 support reads and writes over ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
+| **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
+| **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
-Для удобства сборки и запуска в macOS используется специальный скрипт `build_macos.sh`. 
+## Boot in QEMU
 
-```bash
-# Полная сборка с нуля:
-./build_macos.sh clean
+The macOS build uses Homebrew. The headless tests also require Python 3.
+
+```sh
+brew install i686-elf-gcc i686-elf-binutils e2fsprogs e2tools mtools qemu
 ./build_macos.sh all
-
-# Запуск в эмуляторе QEMU:
 ./build_macos.sh run
 ```
 
-## Тесты в QEMU
+The build produces `build/kernel.bin` and `build/entire.img`.
 
-Для запуска проверок нужен Python 3.
+## Verify the system
 
-```bash
-./build_macos.sh test      # загрузка ядра и чтение файла с Ext2
-./build_macos.sh alltests  # проверки из пользовательского режима
-./build_macos.sh nettests  # ICMP и обмен по UDP/TCP через uring
-./build_macos.sh filetests # фоновые операции с файлами Ext2 и FAT32
-./build_macos.sh netstress # нагрузка с потерей и перестановкой кадров в QEMU
-```
+The headless QEMU tests use disk snapshots and report failures through their exit status.
 
-Команды запускают QEMU с временным снимком образа и завершаются с ошибкой при провале проверки или по таймауту.
+| Command | What it verifies |
+| --- | --- |
+| `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |
+| `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
+| `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
+| `./build_macos.sh nettests` | An ICMP gateway reply, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
+| `./build_macos.sh netstress` | 128 KiB of TCP traffic in each direction and 256 UDP datagrams, with deterministic packet loss and reordering injected by QEMU filters. |
 
-Сетевые тесты используют TCP- и UDP-порт 15555 на 127.0.0.1. Хост проверяет данные и измеряет длительность ожидания ответа в гостевой ОС.
+The network tests use TCP and UDP port `15555` on host loopback. The file test builds a temporary FAT32 partition with `mformat`.
 
-Режим `netstress` проверяет 128 КиБ TCP в каждом направлении и 256 UDP-датаграмм сериями по 16. Фильтры QEMU теряют по одному сегменту данных TCP в каждом направлении, одну входящую UDP-датаграмму и переставляют по одной паре входящих кадров TCP и UDP.
+## Read the code
 
-Режим `filetests` создаёт временную копию загрузочного образа с разделом FAT32 через `mformat` из пакета mtools.
+- [Boot and kernel architecture](docs/kernel.md)
+- [Memory map](docs/memory_map.md)
+- [System call ABI](docs/syscalls.md)
+- [I/O queues and the disk worker](src/kernel/uring.c)
+- [Ext2](src/fs/ext2/ext2.c) and [FAT32](src/fs/fat32/fat32.c)
+- [Network stack](src/kernel/net) and [e1000 driver](src/drivers/net/e1000.c)
 
-## Утилиты (User Space)
+<sub>Zhensegg Entire is an experimental systems engineering project. QEMU is its primary development and verification target.</sub>
 
-Ядро поддерживает полноценное пользовательское пространство. Доступные утилиты командной строки:
-- `cat`, `echo`, `ls`, `mkdir`, `rm` — базовые файловые операции.
-- `ps` — вывод списка запущенных процессов.
-- `kill <pid>` — завершение процесса по его ID.
-- `sleep <ms>` — задержка (сон) текущего процесса.
-- `useradd`, `groupadd`, `passwd`, `su`, `whoami`, `id` — управление пользователями и группами.
-- `chmod`, `chown`, `umask` — управление правами доступа.
-- `test` — встроенная утилита для автоматического тестирования системы прав доступа.
-
-Поддерживается конвейеризация (например, `ls | cat`) и фоновое исполнение (например, `sleep 5000 &`).
-
-## Документация
-
-- [Архитектура (docs/kernel.md)](docs/kernel.md)
-- [Карта памяти (docs/memory_map.md)](docs/memory_map.md)
-- [Системные вызовы (docs/syscalls.md)](docs/syscalls.md)
+[License](LICENSE)
