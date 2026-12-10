@@ -121,16 +121,23 @@ struct partition_entry {
 
 static int valid_bpb(const unsigned char* sector) {
     memcpy(&bpb, sector, sizeof(bpb));
-    return sector[510] == 0x55 && sector[511] == 0xAA &&
-           bpb.bytes_per_sector == 512 && bpb.sectors_per_cluster &&
-           bpb.reserved_sectors && bpb.fat_count && bpb.fat_size_32 &&
-           bpb.root_cluster >= 2 && !bpb.fat_size_16;
+    if (sector[510] != 0x55 || sector[511] != 0xAA || bpb.bytes_per_sector != 512 ||
+        !bpb.sectors_per_cluster || (bpb.sectors_per_cluster & (bpb.sectors_per_cluster - 1)) ||
+        !bpb.reserved_sectors || !bpb.fat_count || !bpb.fat_size_32 || bpb.fat_size_16 ||
+        bpb.total_sectors_long <= bpb.reserved_sectors ||
+        bpb.fat_size_32 > (bpb.total_sectors_long - bpb.reserved_sectors) / bpb.fat_count)
+        return 0;
+    unsigned int overhead = bpb.reserved_sectors + bpb.fat_count * bpb.fat_size_32;
+    unsigned int clusters = (bpb.total_sectors_long - overhead) / bpb.sectors_per_cluster;
+    return clusters && bpb.root_cluster >= 2 && bpb.root_cluster - 2 < clusters &&
+           (clusters + 1) / 128 < bpb.fat_size_32;
 }
 
 int fat32_init(void) {
     unsigned char sector[512];
     if (ata_read_sector(0, sector) < 0) return -1;
     partition_offset = 0;
+    unsigned int partition_sectors = 0x10000000u;
     if (!valid_bpb(sector)) {
         if (sector[510] != 0x55 || sector[511] != 0xAA) return -1;
         struct partition_entry entries[4];
@@ -139,12 +146,16 @@ int fat32_init(void) {
             if ((entries[i].type == 0x0B || entries[i].type == 0x0C) &&
                 entries[i].lba_first && entries[i].sectors) {
                 partition_offset = entries[i].lba_first;
+                partition_sectors = entries[i].sectors;
                 break;
             }
         }
         if (!partition_offset || ata_read_sector(partition_offset, sector) < 0 ||
             !valid_bpb(sector)) return -1;
     }
+
+    if (bpb.total_sectors_long > partition_sectors || partition_offset >= 0x10000000u ||
+        bpb.total_sectors_long > 0x10000000u - partition_offset) return -1;
 
     fat_start = partition_offset + bpb.reserved_sectors;
     data_start = fat_start + bpb.fat_count * bpb.fat_size_32;

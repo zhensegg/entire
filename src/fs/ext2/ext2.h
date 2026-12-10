@@ -122,7 +122,7 @@ typedef struct {
 #define EXT2_FT_SOCK     6
 #define EXT2_FT_SYMLINK  7
 
-void ext2_init(void);
+int ext2_init(void);
 
 extern struct fs_driver ext2_fs_driver;
 

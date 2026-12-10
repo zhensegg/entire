@@ -124,9 +124,12 @@ void keyboard_handler_main(void) {
                     target->pending_signals |= (1u << 2); // SIGINT: bit N = signal N
                 }
             } else if (character != 0) {
-                key_buffer[key_write_pos] = character;
-                key_write_pos = (key_write_pos + 1) % KEY_BUFFER_SIZE;
-                pushed = 1;
+                int next = (key_write_pos + 1) % KEY_BUFFER_SIZE;
+                if (next != key_read_pos) {
+                    key_buffer[key_write_pos] = character;
+                    key_write_pos = next;
+                    pushed = 1;
+                }
             }
         }
     }

@@ -1,6 +1,7 @@
 #include "fs.h"
 #include "../lib/lib.h"
 #include "fat32/fat32.h"
+#include "ext2/ext2.h"
 #include "../memory/memory.h"
 #include "pipe.h"
 #include "../kernel/task.h"
@@ -145,11 +146,10 @@ static struct fs_driver fat32_fs_driver = {
 };
 
 extern void devfs_init(void);
-extern void ext2_init(void);
 
 void fs_init(void) {
     int fat_mounted = fat32_init() == 0;
-    ext2_init();
+    int ext_mounted = ext2_init() == 0;
     
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) mount_points[i].used = 0;
     
@@ -160,7 +160,7 @@ void fs_init(void) {
         global_fd_table[i].mode = 0;
     }
     
-    fs_mount("/", &ext2_fs_driver);
+    if (ext_mounted) fs_mount("/", &ext2_fs_driver);
     if (fat_mounted) fs_mount("/fat32", &fat32_fs_driver);
     devfs_init();
 }

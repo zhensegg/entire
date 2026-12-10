@@ -15,12 +15,14 @@ static uint32_t blocks_per_group;
 static uint32_t num_groups;
 
 static int ext2_read_block(uint32_t block, uint8_t* buffer) {
+    if (block >= sb.s_blocks_count) return -1;
     uint32_t sectors_per_block = block_size / 512;
     uint32_t lba = block * sectors_per_block;
     return ata_read_sectors(lba, buffer, sectors_per_block);
 }
 
 static int ext2_write_block(uint32_t block, const uint8_t* buffer) {
+    if (block >= sb.s_blocks_count) return -1;
     uint32_t sectors_per_block = block_size / 512;
     uint32_t lba = block * sectors_per_block;
     return ata_write_sectors(lba, buffer, sectors_per_block);
@@ -39,8 +41,11 @@ static int ext2_read_inode(uint32_t inode_num, ext2_inode_t* inode) {
     uint32_t offset_in_block = (index_in_bg * inode_size) % block_size;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
-    ext2_read_block(inode_table_block + block_index, block_buf);
-    
+    if (!block_buf) return -1;
+    if (ext2_read_block(inode_table_block + block_index, block_buf) < 0) {
+        kfree(block_buf);
+        return -1;
+    }
     memcpy(inode, block_buf + offset_in_block, sizeof(ext2_inode_t));
     kfree(block_buf);
     return 0;
@@ -299,17 +304,20 @@ static int ext2_find_in_dir(ext2_inode_t* dir_inode, const char* name, ext2_inod
     if (!(dir_inode->i_mode & EXT2_S_IFDIR)) return -1;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) return -1;
     uint32_t blocks = dir_inode->i_size / block_size + (dir_inode->i_size % block_size ? 1 : 0);
     
     for (uint32_t b = 0; b < blocks; b++) {
         uint32_t pblock = ext2_get_file_block(dir_inode, b);
         if (!pblock) continue;
         
-        ext2_read_block(pblock, block_buf);
+        if (ext2_read_block(pblock, block_buf) < 0) break;
         uint32_t offset = 0;
         
-        while (offset < block_size) {
+        while (block_size - offset >= 8) {
             ext2_dir_entry_t* entry = (ext2_dir_entry_t*)(block_buf + offset);
+            if (entry->rec_len < 8 || entry->rec_len > block_size - offset ||
+                entry->name_len > entry->rec_len - 8) break;
             if (entry->inode != 0 && entry->name_len > 0) {
                 if (strlen(name) == entry->name_len && strncmp(name, entry->name, entry->name_len) == 0) {
                     uint32_t inum = entry->inode;
@@ -318,7 +326,6 @@ static int ext2_find_in_dir(ext2_inode_t* dir_inode, const char* name, ext2_inod
                     return ext2_read_inode(inum, out_inode);
                 }
             }
-            if (entry->rec_len == 0) break;
             offset += entry->rec_len;
         }
     }
@@ -504,7 +511,10 @@ int ext2_read_file(const char* path, char* buf, size_t size, unsigned int offset
             // Sparse file block
             memset(block_buf, 0, block_size);
         } else {
-            ext2_read_block(pblock, block_buf);
+            if (ext2_read_block(pblock, block_buf) < 0) {
+                kfree(block_buf);
+                return bytes_read ? (int)bytes_read : -1;
+            }
         }
         
         uint32_t chunk = block_size - offset_in_block;
@@ -641,38 +651,53 @@ int ext2_is_dir(const char* path) {
     return (inode.i_mode & EXT2_S_IFDIR) ? 1 : 0;
 }
 
-void ext2_init(void) {
-    uint8_t* buf = (uint8_t*)kmalloc(1024);
-    
-    // Superblock is at offset 1024 (LBA 2 for 512-byte sectors)
-    ata_read_sectors(2, buf, 2); 
-    memcpy(&sb, buf, sizeof(ext2_superblock_t));
-    kfree(buf);
-    
-    if (sb.s_magic != EXT2_MAGIC) {
-        vga_print("EXT2: Invalid magic number!\n");
-        return;
-    }
-    
-    block_size = 1024 << sb.s_log_block_size;
+int ext2_init(void) {
+    unsigned char superblock[1024];
+    if (ata_read_sectors(2, superblock, 2) < 0) return -1;
+    memcpy(&sb, superblock, sizeof(sb));
+    if (sb.s_magic != EXT2_MAGIC || sb.s_log_block_size > 2 || sb.s_rev_level > 1 ||
+        (sb.s_feature_incompat & ~2u) || (sb.s_feature_ro_compat & ~3u)) return -1;
+
+    block_size = 1024u << sb.s_log_block_size;
     inodes_per_group = sb.s_inodes_per_group;
     blocks_per_group = sb.s_blocks_per_group;
-    num_groups = sb.s_blocks_count / blocks_per_group;
-    if (sb.s_blocks_count % blocks_per_group != 0) num_groups++;
-    
-    // Read Block Group Descriptor Table
-    // BGDT starts at the block immediately following the Superblock.
-    uint32_t bgdt_block = (block_size == 1024) ? 2 : 1;
-    uint32_t bgdt_sectors = (num_groups * sizeof(ext2_bg_descriptor_t)) / 512 + 1;
-    
-    uint8_t* bgdt_buf = (uint8_t*)kmalloc(bgdt_sectors * 512);
-    ata_read_sectors(bgdt_block * (block_size / 512), bgdt_buf, bgdt_sectors);
-    
-    bgd_table = (ext2_bg_descriptor_t*)kmalloc(num_groups * sizeof(ext2_bg_descriptor_t));
-    memcpy(bgd_table, bgdt_buf, num_groups * sizeof(ext2_bg_descriptor_t));
-    kfree(bgdt_buf);
-    
-    vga_print("EXT2: Initialized successfully.\n");
+    unsigned int inode_size = sb.s_rev_level ? sb.s_inode_size : 128;
+    if (sb.s_first_data_block != (block_size == 1024) ||
+        sb.s_blocks_count <= sb.s_first_data_block ||
+        sb.s_blocks_count > (0x10000000u / (block_size / 512)) ||
+        !blocks_per_group || blocks_per_group > block_size * 8 ||
+        !inodes_per_group || inodes_per_group > block_size * 8 ||
+        inode_size < sizeof(ext2_inode_t) || inode_size > block_size ||
+        (inode_size & (inode_size - 1)) || sb.s_inodes_count < 2) return -1;
+
+    unsigned int data_blocks = sb.s_blocks_count - sb.s_first_data_block;
+    num_groups = (data_blocks - 1) / blocks_per_group + 1;
+    if ((sb.s_inodes_count - 1) / inodes_per_group >= num_groups) return -1;
+
+    unsigned int table_size = num_groups * sizeof(ext2_bg_descriptor_t);
+    unsigned int sectors = (table_size + 511) / 512;
+    unsigned int table_lba = (sb.s_first_data_block + 1) * (block_size / 512);
+    if (table_lba + sectors > sb.s_blocks_count * (block_size / 512)) return -1;
+    ext2_bg_descriptor_t* table = kmalloc(sectors * 512);
+    if (!table) return -1;
+    if (ata_read_sectors(table_lba, (uint8_t*)table, sectors) < 0) {
+        kfree(table);
+        return -1;
+    }
+
+    unsigned int inode_blocks = (inodes_per_group * inode_size + block_size - 1) / block_size;
+    for (unsigned int i = 0; i < num_groups; i++) {
+        const ext2_bg_descriptor_t* group = &table[i];
+        if (!group->bg_block_bitmap || group->bg_block_bitmap >= sb.s_blocks_count ||
+            !group->bg_inode_bitmap || group->bg_inode_bitmap >= sb.s_blocks_count ||
+            !group->bg_inode_table || group->bg_inode_table >= sb.s_blocks_count ||
+            inode_blocks > sb.s_blocks_count - group->bg_inode_table) {
+            kfree(table);
+            return -1;
+        }
+    }
+    bgd_table = table;
+    return 0;
 }
 
 static void ext2_split_path(const char* path, char* parent_path, char* filename) {
