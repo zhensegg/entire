@@ -11,6 +11,8 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
 int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms);
 int sys_uring_free(int ring_id);
 
+void uring_poll(void);
+
 struct task;
 void uring_release_task(const struct task* task);
 

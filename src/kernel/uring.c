@@ -5,9 +5,8 @@
 #include "../fs/fs.h"
 #include "../drivers/pit/pit.h"
 
-// Requests are executed by their owner inside uring_wait, in the owner's
-// address space. A request retains the open file until it completes or is
-// cancelled, independently of the original descriptor number.
+// The idle task runs requests using the owner's page tables. The retained
+// file survives close/reuse of the descriptor until completion or cancellation.
 struct uring_req {
     struct uring_sqe sqe;
     struct fs_file* file; // NULL once the request completes.
@@ -100,10 +99,31 @@ static void run_request(struct uring_req* req) {
     if (result == FS_IO_WOULD_BLOCK) return;
     req->result = result;
 
-    unsigned int flags = irq_save();
     fs_release_file(req->file);
     req->file = NULL;
-    irq_restore(flags);
+}
+
+void uring_poll(void) {
+    for (int i = 0; i < URING_MAX_RINGS; i++) {
+        struct uring* ring = &rings[i];
+        for (unsigned int j = 0; j < URING_MAX_SQES; j++) {
+            // Keep the owner, queue entry and mappings stable during this
+            // nonblocking attempt on the uniprocessor.
+            unsigned int flags = irq_save();
+            if (!ring->owner || j >= ring->count) {
+                irq_restore(flags);
+                break;
+            }
+            if (ring->queue[j].file) {
+                unsigned int saved_cr3;
+                asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
+                asm volatile("mov %0, %%cr3" :: "r"(ring->owner->page_dir) : "memory");
+                run_request(&ring->queue[j]);
+                asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
+            }
+            irq_restore(flags);
+        }
+    }
 }
 
 int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
@@ -120,7 +140,6 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
     for (;;) {
         int completed = 0;
         for (unsigned int i = 0; i < ring->count; i++) {
-            run_request(&ring->queue[i]);
             completed += ring->queue[i].file == NULL;
         }
         if (completed || get_ticks() - start >= timeout_ticks) break;

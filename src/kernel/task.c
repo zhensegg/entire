@@ -20,6 +20,7 @@ static struct task* zombie_list = NULL;
 static void idle_task_entry(void) {
     for (;;) {
         net_update();
+        uring_poll();
         asm volatile("hlt");
     }
 }

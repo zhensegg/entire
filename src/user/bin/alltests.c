@@ -225,10 +225,11 @@ static void test_uring(void) {
         .op = URING_OP_WRITE, .fd = p[1], .buf = buffer, .len = 1, .uarg = 41
     };
     struct uring_cqe cqe;
-    int wrote = uring_submit(ring, &sqe) == 0
-        && uring_wait(ring, &cqe, 1, 100) == 1 && cqe.res == 1 && cqe.uarg == 41;
-    check(wrote && read(p[0], buffer, 1) == 1 && buffer[0] == 'X',
-          "uring/write", "queued write did not reach the pipe");
+    int submitted = uring_submit(ring, &sqe) == 0;
+    check(submitted && read(p[0], buffer, 1) == 1 && buffer[0] == 'X',
+          "uring/write-before-wait", "queued write did not reach the pipe");
+    check(submitted && uring_wait(ring, &cqe, 1, 0) == 1 && cqe.res == 1 && cqe.uarg == 41,
+          "uring/write-completion", "queued write completion was missing");
 
     sqe = (struct uring_sqe){
         .op = URING_OP_READ, .fd = p[0], .buf = buffer, .len = sizeof(buffer), .uarg = 42
@@ -249,6 +250,9 @@ static void test_uring(void) {
     int replacement = open("/dev/null");
     check(replacement == p[0], "uring/reuse-fixture", "descriptor was not reused");
     check(write(p[1], "PING", 4) == 4, "uring/retained", "queued read lost its pipe endpoint");
+    for (int i = 0; i < 10 && *(volatile char*)buffer != 'P'; i++) sleep(10);
+    check(memcmp(buffer, "PING", 4) == 0, "uring/read-before-wait",
+          "queued read did not fill the buffer before waiting");
     check(uring_wait(ring, &cqe, 1, 100) == 1 && cqe.res == 4
               && cqe.fd == (unsigned int)p[0] && cqe.uarg == 42 && memcmp(buffer, "PING", 4) == 0,
           "uring/completion", "queued read did not return data from the original pipe");

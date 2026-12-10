@@ -350,7 +350,7 @@ int fs_open(const char* path) {
 static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
     if (!file || file->mode == 2 || !file->driver->read) return -1;
 
-    int bytes = try_only && file->driver->try_read
+    int bytes = try_only
         ? file->driver->try_read(file->path, buf, size, file->offset)
         : file->driver->read(file->path, buf, size, file->offset);
     extern struct fs_driver pipe_fs_driver;
@@ -361,7 +361,7 @@ static int read_file(struct fs_file* file, char* buf, size_t size, int try_only)
 static int write_file(struct fs_file* file, const char* data, size_t size, int try_only) {
     if (!file || file->mode == 1 || !file->driver->write) return -1;
 
-    int bytes = try_only && file->driver->try_write
+    int bytes = try_only
         ? file->driver->try_write(file->path, data, size, file->offset)
         : file->driver->write(file->path, data, size, file->offset);
     extern struct fs_driver pipe_fs_driver;
@@ -383,13 +383,13 @@ int fs_write(int fd, const char* data, size_t size) {
 }
 
 int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
-    int result = read_file(file, buf, size, 1);
-    return result == FS_IO_WOULD_BLOCK && !file->driver->try_read ? -1 : result;
+    if (!file->driver->try_read) return -1;
+    return read_file(file, buf, size, 1);
 }
 
 int fs_try_write_file(struct fs_file* file, const char* data, size_t size) {
-    int result = write_file(file, data, size, 1);
-    return result == FS_IO_WOULD_BLOCK && !file->driver->try_write ? -1 : result;
+    if (!file->driver->try_write) return -1;
+    return write_file(file, data, size, 1);
 }
 
 int fs_seek(int fd, unsigned int offset) {
