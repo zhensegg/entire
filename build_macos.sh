@@ -19,7 +19,7 @@ case "$1" in
     test)
         make smoketest
         ;;
-    alltests|nettests)
+    alltests|nettests|netstress)
         make "$1"
         ;;
     clean)

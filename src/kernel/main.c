@@ -77,7 +77,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("entire: tasking and timer ready\n");
     
-    int network_suite = has_boot_option(cmdline, "nettests");
+    int network_stress = has_boot_option(cmdline, "netstress");
+    int network_suite = network_stress || has_boot_option(cmdline, "nettests");
     if (net_init() == 0) {
         netfs_init();
         serial_write("entire: /net mounted\n");
@@ -136,7 +137,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = elf_load(network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
+        int pid = elf_load(network_stress ? "/bin/netstress.elf" :
+                           network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {
             status = wait_for_task((unsigned int)pid);

@@ -5,23 +5,27 @@ import subprocess
 import sys
 from contextlib import nullcontext
 
+from net_faults import frame_faults
 from net_test_peer import network_peers
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests"))
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     mode, marker = {
+        "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
         "smoketest": ("test_all", "BOOT_SMOKE_OK"),
         "alltests": ("alltests", "ALLTESTS_EXIT status=0"),
     }[args.test]
 
-    network = "user,id=u0" if args.test == "nettests" else "user,id=u0,restrict=on"
+    stress = args.test == "netstress"
+    network_test = stress or args.test == "nettests"
+    network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
         "qemu-system-i386", "-display", "none", "-no-reboot", "-snapshot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
@@ -30,9 +34,11 @@ def main():
         "-serial", "stdio", "-monitor", "none",
     ]
     try:
-        with network_peers(args.timeout) if args.test == "nettests" else nullcontext():
+        peers = network_peers(args.timeout, stress) if network_test else nullcontext()
+        faults = frame_faults(args.timeout) if stress else nullcontext([])
+        with peers, faults as fault_options:
             result = subprocess.run(
-                command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                command + fault_options, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 timeout=args.timeout,
             )
             sys.stdout.buffer.write(result.stdout)

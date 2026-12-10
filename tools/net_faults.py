@@ -1,0 +1,104 @@
+"""Deterministic Ethernet frame faults on QEMU's guest network path."""
+
+import socket
+import struct
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, closing, ExitStack
+from pathlib import Path
+
+from net_test_peer import receive_exact
+
+
+def perturb_frames(source, target, toward_guest):
+    tcp_frames = udp_frames = 0
+    dropped_tcp = dropped_udp = reordered_tcp = reordered_udp = False
+    held_tcp = held_udp = None
+    while header := receive_exact(source, 4):
+        size = struct.unpack("!I", header)[0]
+        frame = receive_exact(source, size)
+        if len(frame) != size:
+            raise RuntimeError("truncated QEMU network frame")
+        if frame[12:14] == b"\x08\x00":
+            transport = 14 + (frame[14] & 15) * 4
+            if frame[23] == 6 and int.from_bytes(frame[16:18], "big") > (
+                transport - 14 + (frame[transport + 12] >> 4) * 4
+            ):
+                if not toward_guest:
+                    payload_size = int.from_bytes(frame[16:18], "big") - (
+                        transport - 14 + (frame[transport + 12] >> 4) * 4
+                    )
+                    if payload_size > 2 and not dropped_tcp:
+                        dropped_tcp = True
+                        continue
+                    target.sendall(header + frame)
+                    continue
+                tcp_frames += 1
+                if tcp_frames == 2:
+                    dropped_tcp = True
+                    continue
+                if tcp_frames == 4:
+                    held_tcp = header + frame
+                    continue
+                if held_tcp:
+                    target.sendall(header + frame + held_tcp)
+                    held_tcp = None
+                    reordered_tcp = True
+                    continue
+            if toward_guest and frame[23] == 17 and frame[transport + 8:transport + 10] == b"ST":
+                udp_frames += 1
+                if udp_frames == 2:
+                    dropped_udp = True
+                    continue
+                if udp_frames == 3:
+                    held_udp = header + frame
+                    continue
+                if held_udp:
+                    target.sendall(header + frame + held_udp)
+                    held_udp = None
+                    reordered_udp = True
+                    continue
+        target.sendall(header + frame)
+
+    if not toward_guest:
+        if not dropped_tcp:
+            raise RuntimeError("no guest TCP data segment was dropped")
+        print("Dropped 1 outgoing TCP data segment", flush=True)
+        return
+    if not all((dropped_tcp, dropped_udp, reordered_tcp, reordered_udp)):
+        raise RuntimeError("QEMU run did not exercise all configured frame faults")
+    print("Dropped 1 incoming TCP data segment and 1 UDP datagram; reordered 1 pair each", flush=True)
+
+
+def relay(outgoing, incoming, toward_guest):
+    with closing(outgoing.accept()[0]) as source, closing(incoming.accept()[0]) as target:
+        perturb_frames(source, target, toward_guest)
+
+
+@contextmanager
+def frame_faults(timeout):
+    with tempfile.TemporaryDirectory(prefix="entire-net-", dir="/tmp") as directory:
+        with ExitStack() as stack, ThreadPoolExecutor(2) as pool:
+            options = []
+            results = []
+            for direction in ("tx", "rx"):
+                sockets = []
+                for endpoint in ("out", "in"):
+                    name = f"{direction}-{endpoint}"
+                    path = str(Path(directory) / name)
+                    sock = stack.enter_context(socket.socket(socket.AF_UNIX))
+                    sock.bind(path)
+                    sock.listen(1)
+                    sock.settimeout(timeout)
+                    sockets.append(sock)
+                    options += ["-chardev", f"socket,id={name},path={path}"]
+                # Directions are relative to the QEMU backend.
+                options += [
+                    "-object",
+                    f"filter-redirector,id=fault-{direction},netdev=u0,queue={direction},"
+                    f"outdev={direction}-out,indev={direction}-in",
+                ]
+                results.append(pool.submit(relay, *sockets, direction == "tx"))
+            yield options
+            for result in results:
+                result.result()

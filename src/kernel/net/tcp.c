@@ -97,7 +97,7 @@ static int tcp_send_seg(struct tcp_conn* c, unsigned int flags, unsigned int seq
     net_put32(seg + 8, ack);
     seg[12] = 0x50;                    // data offset 5, reserved
     seg[13] = (unsigned char)flags;
-    net_put16(seg + 14, 4096);         // window
+    net_put16(seg + 14, TCP_RX_SIZE - c->rq_len);
     net_put16(seg + 16, 0);            // checksum placeholder
     net_put16(seg + 18, 0);            // urgent
     if (plen) memcpy(seg + 20, payload, plen);
@@ -248,7 +248,9 @@ int tcp_recv(int id, void* data, int len) {
         unsigned int n = c->rq_len;
         if ((unsigned int)len < n) n = (unsigned int)len;
         q_read(c->rq, c->rq_front, TCP_RX_SIZE, 0, n, (unsigned char*)data);
+        unsigned int previous_room = TCP_RX_SIZE - c->rq_len;
         q_drop(c->rq, &c->rq_front, &c->rq_len, TCP_RX_SIZE, n);
+        if (previous_room < TCP_MSS && n > 0) tcp_send_ack(c, 0);
         return (int)n;
     }
     if (c->remote_fin || c->errored) return 0;   // EOF
@@ -386,14 +388,16 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
 
         // ESTAB / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT / LAST_ACK / CLOSING
         if (flags & 0x10) {          // ACK
-            if (seg_ack > c->snd_una) {
-                unsigned int n = seg_ack - c->snd_una;
+            unsigned int advanced = seg_ack - c->snd_una;
+            unsigned int outstanding = c->tx_active ? c->tx_len : 0;
+            if (advanced > 0 && advanced <= outstanding) {
+                unsigned int n = advanced;
                 if (n > c->sq_len) n = c->sq_len;
                 q_drop(c->sq, &c->sq_front, &c->sq_len, TCP_TX_SIZE, n);
                 c->snd_una = seg_ack;
-            }
-            if (c->tx_active && seg_ack >= c->tx_seq + c->tx_len) {
-                c->tx_active = 0;
+                c->tx_seq = seg_ack;
+                c->tx_len -= advanced;
+                if (!c->tx_len) c->tx_active = 0;
                 c->tx_retries = 0;
             }
             if (c->fin_sent == 2 && c->tx_active == 0) {
@@ -404,14 +408,16 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
             }
         }
 
-        if (plen > 0 && seg_seq == c->rcv_nxt) {
-            if (q_push(c->rq, &c->rq_front, &c->rq_len, TCP_RX_SIZE, payload, plen) == 0) {
-                c->rcv_nxt += plen;
-                wakeup_tasks_waiting_for_io(c);
+        if (plen > 0) {
+            unsigned int overlap = c->rcv_nxt - seg_seq;
+            if (overlap < plen) {
+                unsigned int count = plen - overlap;
+                unsigned int room = TCP_RX_SIZE - c->rq_len;
+                if (count > room) count = room;
+                q_push(c->rq, &c->rq_front, &c->rq_len, TCP_RX_SIZE, payload + overlap, count);
+                c->rcv_nxt += count;
+                if (count) wakeup_tasks_waiting_for_io(c);
             }
-            tcp_send_ack(c, 0);
-        } else if (plen > 0) {
-            // Out-of-order: ack current position only (stop-and-wait drops it).
             tcp_send_ack(c, 0);
         }
 
@@ -427,7 +433,7 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
             wakeup_tasks_waiting_for_io(c);
         }
 
-        if (c->state == TCP_ESTAB && !c->tx_active && c->sq_len > 0) {
+        if (!c->tx_active && c->sq_len > 0) {
             tcp_push(c, 0);   // interrupt context: never sleep
         }
         return;
