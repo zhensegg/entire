@@ -545,6 +545,13 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         if (strlen(dev) < output_size) strcpy(output, dev);
     }
     
+    if (driver == &ext2_fs_driver) {
+        unsigned int prefix = strlen(output);
+        int result = FS_CALL(driver, driver->list_dir(rel_path, output + prefix,
+                                                    output_size - prefix, detailed));
+        return result >= 0 || prefix ? 0 : -1;
+    }
+
     if (driver && driver->list_dir) {
         // A kernel task stack is only one page, so a 2KB scratch buffer
         // cannot live on the stack; use the heap instead.

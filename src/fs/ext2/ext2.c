@@ -348,6 +348,14 @@ static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index,
     return data;
 }
 
+static int ext2_inode_mapping_unchanged(uint32_t inode_num, const ext2_inode_t* original) {
+    ext2_inode_t on_disk;
+    return ext2_read_inode(inode_num, &on_disk) == 0 &&
+           on_disk.i_size == original->i_size &&
+           on_disk.i_blocks == original->i_blocks &&
+           memcmp(on_disk.i_block, original->i_block, sizeof(on_disk.i_block)) == 0;
+}
+
 static void ext2_free_block_tree(uint32_t block, int depth, uint32_t* scratch) {
     if (!block) return;
     if (depth) {
@@ -394,88 +402,85 @@ static int ext2_find_in_dir(ext2_inode_t* dir_inode, const char* name, ext2_inod
     return -1;
 }
 
-static int ext2_append_block(ext2_inode_t* inode, uint32_t inode_num) {
-    uint32_t new_block = ext2_allocate_block();
-    if (!new_block) return -1;
-    
-    uint8_t* zero_buf = (uint8_t*)kmalloc(block_size);
-    memset(zero_buf, 0, block_size);
-    ext2_write_block(new_block, zero_buf);
-    kfree(zero_buf);
-    
-    uint32_t block_index = inode->i_size / block_size;
-    if (block_index < 12) {
-        inode->i_block[block_index] = new_block;
-    } else {
-        ext2_free_block(new_block);
-        return -1; // Indirect blocks not supported for simplicity yet
-    }
-    
-    inode->i_size += block_size;
-    inode->i_blocks += block_size / 512;
-    ext2_write_inode_sync(inode_num, inode);
-    return new_block;
+enum ext2_dir_insert_result {
+    EXT2_DIR_INSERT_OK,
+    EXT2_DIR_INSERT_FAILED,
+    EXT2_DIR_INSERT_UNCERTAIN,
+};
+
+static void ext2_fill_dir_entry(ext2_dir_entry_t* entry, uint16_t rec_len,
+                                uint32_t inode_num, const char* name, uint32_t name_len,
+                                uint8_t type) {
+    entry->inode = inode_num;
+    entry->rec_len = rec_len;
+    entry->name_len = name_len;
+    entry->file_type = type;
+    memcpy(entry->name, name, name_len);
 }
 
-static int ext2_add_dir_entry(ext2_inode_t* dir, uint32_t dir_inum, uint32_t inode_num, const char* name, uint8_t type) {
+static enum ext2_dir_insert_result ext2_add_dir_entry(ext2_inode_t* dir, uint32_t dir_inum,
+                                                     uint32_t inode_num, const char* name,
+                                                     uint8_t type) {
     uint32_t name_len = strlen(name);
     uint32_t needed_len = (8 + name_len + 3) & ~3;
-    
-    uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
-    uint32_t blocks = dir->i_size / block_size + (dir->i_size % block_size ? 1 : 0);
-    
+    if ((dir->i_mode & EXT2_S_IFMT) != EXT2_S_IFDIR || dir->i_size % block_size ||
+        !name_len || name_len > 255) return EXT2_DIR_INSERT_FAILED;
+
+    uint8_t* block_buf = kmalloc(block_size);
+    if (!block_buf) return EXT2_DIR_INSERT_FAILED;
+    uint32_t blocks = dir->i_size / block_size;
+    enum ext2_dir_insert_result result = EXT2_DIR_INSERT_FAILED;
+
     for (uint32_t b = 0; b < blocks; b++) {
-        uint32_t pblock = ext2_get_file_block(dir, b);
-        if (!pblock) continue;
-        
-        ext2_read_block(pblock, block_buf);
+        uint32_t pblock = ext2_lookup_file_block(dir, b);
+        if (!pblock || ext2_read_block(pblock, block_buf) < 0) goto done;
         uint32_t offset = 0;
-        
-        while (offset < block_size) {
+
+        while (block_size - offset >= 8) {
             ext2_dir_entry_t* entry = (ext2_dir_entry_t*)(block_buf + offset);
-            uint32_t real_len = 0;
-            if (entry->inode != 0) {
-                real_len = (8 + entry->name_len + 3) & ~3;
+            uint32_t rec_len = entry->rec_len;
+            if (rec_len < 8 || rec_len % 4 || rec_len > block_size - offset ||
+                entry->name_len > rec_len - 8) goto done;
+
+            uint32_t used = entry->inode ? (8 + entry->name_len + 3) & ~3 : 0;
+            if (rec_len - used >= needed_len) {
+                if (used) entry->rec_len = used;
+                ext2_dir_entry_t* new_entry = (ext2_dir_entry_t*)(block_buf + offset + used);
+                ext2_fill_dir_entry(new_entry, rec_len - used, inode_num, name, name_len, type);
+                // Even on an error, the write may have published the entry.
+                result = ext2_write_block(pblock, block_buf) == 0
+                    ? EXT2_DIR_INSERT_OK : EXT2_DIR_INSERT_UNCERTAIN;
+                goto done;
             }
-            
-            if (entry->rec_len - real_len >= needed_len) {
-                uint32_t new_entry_offset = offset + real_len;
-                uint16_t old_rec_len = entry->rec_len;
-                entry->rec_len = real_len;
-                
-                ext2_dir_entry_t* new_entry = (ext2_dir_entry_t*)(block_buf + new_entry_offset);
-                new_entry->inode = inode_num;
-                new_entry->rec_len = old_rec_len - real_len;
-                new_entry->name_len = name_len;
-                new_entry->file_type = type;
-                memcpy(new_entry->name, name, name_len);
-                
-                ext2_write_block(pblock, block_buf);
-                kfree(block_buf);
-                return 0;
-            }
-            
-            if (entry->rec_len == 0) break;
-            offset += entry->rec_len;
+            offset += rec_len;
         }
+        if (offset != block_size) goto done;
     }
-    
-    uint32_t new_pblock = ext2_append_block(dir, dir_inum);
-    if (new_pblock != 0 && new_pblock != (uint32_t)-1) {
-        memset(block_buf, 0, block_size);
-        ext2_dir_entry_t* new_entry = (ext2_dir_entry_t*)block_buf;
-        new_entry->inode = inode_num;
-        new_entry->rec_len = block_size;
-        new_entry->name_len = name_len;
-        new_entry->file_type = type;
-        memcpy(new_entry->name, name, name_len);
-        ext2_write_block(new_pblock, block_buf);
-        kfree(block_buf);
-        return 0;
+
+    if (ext2_lookup_file_block(dir, blocks) != 0) goto done;
+    ext2_inode_t grown = *dir;
+    struct ext2_allocation change = {0};
+    uint32_t pblock = ext2_add_file_block(&grown, blocks, &change);
+    memset(block_buf, 0, block_size);
+    ext2_fill_dir_entry((ext2_dir_entry_t*)block_buf, block_size, inode_num, name, name_len, type);
+    if (!pblock || ext2_write_block(pblock, block_buf) < 0) {
+        ext2_discard_allocation(&change);
+        goto done;
     }
-    
+
+    grown.i_size += block_size;
+    if (ext2_write_inode_sync(dir_inum, &grown) == 0) {
+        *dir = grown;
+        result = EXT2_DIR_INSERT_OK;
+    } else if (ext2_inode_mapping_unchanged(dir_inum, dir)) {
+        ext2_discard_allocation(&change);
+    } else {
+        result = EXT2_DIR_INSERT_UNCERTAIN;
+    }
+
+done:
     kfree(block_buf);
-    return -1;
+    return result;
 }
 
 static int ext2_resolve_path(const char* path, ext2_inode_t* out_inode, uint32_t* out_inode_num) {
@@ -664,11 +669,7 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
     if (inode.i_size != original.i_size || allocations) {
         result = ext2_write_inode_sync(inode_num, &inode);
         if (result < 0 && allocations) {
-            ext2_inode_t on_disk;
-            rollback = ext2_read_inode(inode_num, &on_disk) == 0 &&
-                       on_disk.i_size == original.i_size &&
-                       on_disk.i_blocks == original.i_blocks &&
-                       memcmp(on_disk.i_block, original.i_block, sizeof(original.i_block)) == 0;
+            rollback = ext2_inode_mapping_unchanged(inode_num, &original);
         }
     }
     while (allocations) {
@@ -696,10 +697,11 @@ int ext2_list_dir(const char* path, char* output, unsigned int output_size, int 
     output[0] = '\0';
     
     for (uint32_t b = 0; b < blocks; b++) {
-        uint32_t pblock = ext2_get_file_block(&dir_inode, b);
-        if (!pblock) continue;
-        
-        ext2_read_block(pblock, block_buf);
+        uint32_t pblock = ext2_lookup_file_block(&dir_inode, b);
+        if (!pblock || ext2_read_block(pblock, block_buf) < 0) {
+            kfree(block_buf);
+            return -1;
+        }
         uint32_t offset = 0;
         
         while (block_size - offset >= 8) {
@@ -715,7 +717,10 @@ int ext2_list_dir(const char* path, char* output, unsigned int output_size, int 
                 int length;
                 if (detailed) {
                     ext2_inode_t child;
-                    ext2_read_inode(entry->inode, &child);
+                    if (ext2_read_inode(entry->inode, &child) < 0) {
+                        kfree(block_buf);
+                        return -1;
+                    }
                     const char* prefix = (child.i_mode & EXT2_S_IFDIR) ? "/" : "";
                     length = sprintf(line, "2026-01-01 00:00  %u  %s%s\n",
                                      child.i_size, prefix, name);
@@ -881,14 +886,15 @@ int ext2_create_file(const char* path) {
     new_inode.i_links_count = 1;
     new_inode.i_blocks = 0;
     
-    ext2_write_inode_sync(new_inum, &new_inode);
-    
-    if (ext2_add_dir_entry(&parent_inode, parent_inum, new_inum, filename, EXT2_FT_REG_FILE) < 0) {
+    if (ext2_write_inode_sync(new_inum, &new_inode) < 0) {
         ext2_free_inode(new_inum);
         return -1;
     }
-    
-    return 0;
+
+    enum ext2_dir_insert_result result =
+        ext2_add_dir_entry(&parent_inode, parent_inum, new_inum, filename, EXT2_FT_REG_FILE);
+    if (result == EXT2_DIR_INSERT_FAILED) ext2_free_inode(new_inum);
+    return result == EXT2_DIR_INSERT_OK ? 0 : -1;
 }
 
 int ext2_create_dir(const char* path) {
@@ -932,9 +938,12 @@ int ext2_create_dir(const char* path) {
     new_inode.i_size = block_size;
     new_inode.i_blocks = block_size / 512;
     
-    ext2_write_inode_sync(new_inum, &new_inode);
-    
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) {
+        ext2_free_block(block);
+        ext2_free_inode(new_inum);
+        return -1;
+    }
     memset(block_buf, 0, block_size);
     
     ext2_dir_entry_t* dot = (ext2_dir_entry_t*)block_buf;
@@ -952,10 +961,25 @@ int ext2_create_dir(const char* path) {
     dotdot->name[0] = '.';
     dotdot->name[1] = '.';
     
-    ext2_write_block(block, block_buf);
+    int block_result = ext2_write_block(block, block_buf);
     kfree(block_buf);
-    
-    if (ext2_add_dir_entry(&parent_inode, parent_inum, new_inum, filename, EXT2_FT_DIR) < 0) {
+
+    if (block_result < 0 || ext2_write_inode_sync(new_inum, &new_inode) < 0) {
+        ext2_free_block(block);
+        ext2_free_inode(new_inum);
+        return -1;
+    }
+
+    enum ext2_dir_insert_result result =
+        ext2_add_dir_entry(&parent_inode, parent_inum, new_inum, filename, EXT2_FT_DIR);
+    if (result == EXT2_DIR_INSERT_FAILED) {
+        ext2_inode_t cleared = {0};
+        if (ext2_write_inode_sync(new_inum, &cleared) == 0) {
+            ext2_free_block(block);
+            ext2_free_inode(new_inum);
+        }
+    }
+    if (result != EXT2_DIR_INSERT_OK) {
         return -1;
     }
     

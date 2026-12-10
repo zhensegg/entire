@@ -93,6 +93,75 @@ static void test_dirs(void) {
           "dir/cwd-back-to-root", cwd);
 }
 
+static void large_dir_path(char path[256], unsigned int index) {
+    const char prefix[] = "/t_large_dir/";
+    memcpy(path, prefix, sizeof(prefix) - 1);
+    char* name = path + sizeof(prefix) - 1;
+    name[0] = '0' + index / 100;
+    name[1] = '0' + index / 10 % 10;
+    name[2] = '0' + index % 10;
+    memset(name + 3, 'x', 60);
+    name[63] = '\0';
+}
+
+static void test_large_ext2_dir(void) {
+    // A 63-byte name takes a 72-byte record, so this needs 15 blocks.
+    enum { ENTRY_COUNT = 205 };
+    const char* dir = "/t_large_dir";
+    char path[256];
+    struct fs_stat st;
+    static char listing[16384];
+
+    check(mkdir(dir) == 0, "ext2/large-dir-mkdir", "mkdir failed");
+    int created = 0;
+    for (; created < ENTRY_COUNT; created++) {
+        large_dir_path(path, created);
+        if (create_file(path) < 0) break;
+    }
+    check(created == ENTRY_COUNT && stat(dir, &st) == 0 && st.size >= 15 * 1024,
+          "ext2/large-dir-growth", "directory failed to grow into indirect blocks");
+    if (created != ENTRY_COUNT) return;
+
+    int listed = listdir(dir, listing, sizeof(listing), 0) == 0;
+    int found = 0;
+    for (; found < ENTRY_COUNT; found++) {
+        large_dir_path(path, found);
+        if (stat(path, &st) < 0) break;
+    }
+    check(found == ENTRY_COUNT, "ext2/large-dir-lookup", "an entry was lost after directory growth");
+    const char* name = path + sizeof("/t_large_dir/") - 1;
+    const char dots[] = "/. /.. ";
+    const char* line = listing + sizeof(dots) - 1;
+    listed = listed && strncmp(listing, dots, sizeof(dots) - 1) == 0;
+    for (int i = 0; listed && i < ENTRY_COUNT; i++) {
+        large_dir_path(path, i);
+        size_t len = strlen(name);
+        listed = strncmp(line, name, len) == 0 && line[len] == ' ';
+        if (listed) line += len + 1;
+    }
+    check(listed && *line == '\0', "ext2/large-dir-list", "listing missed directory entries");
+
+    large_dir_path(path, ENTRY_COUNT - 2);
+    int fd = open(path);
+    int wrote = fd >= 0 && write(fd, "ok", 2) == 2;
+    if (fd >= 0) close(fd);
+    fd = open(path);
+    char content[2];
+    check(wrote && fd >= 0 && read(fd, content, sizeof(content)) == sizeof(content) &&
+          memcmp(content, "ok", sizeof(content)) == 0,
+          "ext2/large-dir-open", "could not read back a file in an indirect directory block");
+    if (fd >= 0) close(fd);
+    check(unlink(path) == 0 && stat(path, &st) < 0,
+          "ext2/large-dir-unlink", "could not remove an indirect directory entry");
+    path[strlen(path) - 1] = 'y';
+    struct fs_stat parent;
+    check(stat(dir, &parent) == 0 && create_file(path) == 0 && stat(path, &st) == 0 &&
+          stat(dir, &st) == 0 && st.size == parent.size,
+          "ext2/large-dir-reuse", "did not reuse the free slot in an indirect block");
+    large_dir_path(path, ENTRY_COUNT - 1);
+    check(stat(path, &st) == 0, "ext2/large-dir-neighbor", "neighbor disappeared after slot reuse");
+}
+
 // ---- T4: fork/exec/wait with exit status ------------------------------
 static volatile int child_status_result = -1000;
 
@@ -337,6 +406,7 @@ int main(int argc, char** argv) {
     test_identity();
     test_file_io();
     test_dirs();
+    test_large_ext2_dir();
     test_exec_status();
     test_pipes();
     test_uring();
