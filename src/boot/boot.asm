@@ -86,11 +86,20 @@ tss_flush:
     popa
 .endm
 
+# Keep the interrupted frame in the callee-saved EBP and align the
+# stack for the normal i386 C ABI before pushing the call arguments.
+.macro PREPARE_CALL nargs
+    movl %esp, %ebp
+    andl $-16, %esp
+    subl $((16 - 4 * \nargs) & 15), %esp
+.endm
+
 syscall_interrupt:
     ENTER_KERNEL
-    pushl %esp
+    PREPARE_CALL 1
+    pushl %ebp
     call syscall_handler
-    addl $4, %esp
+    movl %ebp, %esp
     RESTORE_REGS
     iret
 
@@ -103,7 +112,8 @@ timer_interrupt:
 schedule_interrupt:
     ENTER_KERNEL
 schedule:
-    pushl %esp
+    PREPARE_CALL 1
+    pushl %ebp
     call timer_handler
     movl %eax, %esp
     RESTORE_REGS
@@ -111,19 +121,22 @@ schedule:
 
 keyboard_interrupt:
     ENTER_KERNEL
+    PREPARE_CALL 0
     call keyboard_handler_main
+    movl %ebp, %esp
     RESTORE_REGS
     iret
 
 page_fault_interrupt:
     ENTER_KERNEL
-    leal SAVED_REGS_SIZE(%esp), %edx
+    PREPARE_CALL 3
+    leal SAVED_REGS_SIZE(%ebp), %edx
     pushl 4(%edx)
     movl %cr2, %eax
     pushl %eax
     pushl (%edx)
     call page_fault_handler
-    addl $12, %esp
+    movl %ebp, %esp
     RESTORE_REGS
     addl $4, %esp
     iret
@@ -138,11 +151,12 @@ exc_\num:
     pushl $0
 .endif
     ENTER_KERNEL
-    leal SAVED_REGS_SIZE(%esp), %eax
+    PREPARE_CALL 2
+    leal SAVED_REGS_SIZE(%ebp), %eax
     pushl %eax
     pushl $\num
     call exception_handler_c
-    addl $8, %esp
+    movl %ebp, %esp
     RESTORE_REGS
     addl $4, %esp
     iret
@@ -168,10 +182,11 @@ default_interrupt:
 .macro IRQSTUB num
 irq_stub\num:
     ENTER_KERNEL
-    pushl %esp
+    PREPARE_CALL 2
+    pushl %ebp
     pushl $\num
     call irq_handler_c
-    addl $8, %esp
+    movl %ebp, %esp
     RESTORE_REGS
     iret
 .endm
@@ -332,10 +347,11 @@ start:
     
     call remap_pic
     
+    subl $8, %esp
     pushl multiboot_info
     pushl multiboot_magic
     call OSmain
-    addl $8, %esp
+    addl $16, %esp
     
     jmp .
 

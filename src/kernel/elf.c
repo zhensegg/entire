@@ -63,7 +63,29 @@ static int read_segments(int fd, const Elf32_Ehdr* header, const Elf32_Phdr* phd
     return 0;
 }
 
+static unsigned int write_entry_frame(unsigned int esp, unsigned int argc, char** argv) {
+    char** stack_argv = (char**)(esp & ~3u) - argc - 1;
+    memcpy(stack_argv, argv, argc * sizeof(char*));
+    stack_argv[argc] = NULL;
+
+    // _start is a C function. Align the argument area as a normal caller
+    // would, then place the dummy return address immediately below it.
+    unsigned int call_sp = ((unsigned int)stack_argv - 2 * sizeof(unsigned int)) & ~15u;
+    unsigned int* frame = (unsigned int*)call_sp - 1;
+    frame[0] = 0;
+    frame[1] = argc;
+    frame[2] = (unsigned int)stack_argv;
+    return (unsigned int)frame;
+}
+
 int elf_load(const char* filename) {
+    // The load syscall can receive a path from the caller's user address space.
+    char load_path[FS_PATH_MAX];
+    size_t path_len = strnlen(filename, sizeof(load_path));
+    if (path_len == sizeof(load_path)) return -1;
+    memcpy(load_path, filename, path_len + 1);
+    filename = load_path;
+
     int fd = fs_open(filename);
     if (fd < 0) {
         vga_print("ELF: Failed to open file.\n");
@@ -139,7 +161,7 @@ int elf_load(const char* filename) {
     // window must be non-preemptible.
     fs_lock_disk();
     unsigned int irq_flags = irq_save();
-    asm volatile("mov %0, %%cr3" :: "r"(new_pd));
+    asm volatile("mov %0, %%cr3" :: "r"(new_pd) : "memory");
     
     if (read_segments(fd, &ehdr, phdrs) < 0) {
         asm volatile("mov %0, %%cr3" :: "r"(current_pd) : "memory");
@@ -151,37 +173,11 @@ int elf_load(const char* filename) {
         return -1;
     }
 
-    unsigned int user_stack_top = USER_STACK_TOP;
-    
-    unsigned int esp = user_stack_top;
-    
-    // Set up argc and argv for elf_load
-    int argc = 1;
-    char* argv[2];
-    
-    int filename_len = strlen(filename) + 1;
-    esp -= filename_len;
-    strcpy((char*)esp, filename);
-    argv[0] = (char*)esp;
-    argv[1] = NULL;
-    
-    esp &= ~3;
-    
-    esp -= 2 * sizeof(char*);
-    unsigned int argv_ptr = esp;
-    ((char**)esp)[0] = argv[0];
-    ((char**)esp)[1] = argv[1];
-    
-    esp -= 4;
-    *(unsigned int*)esp = argv_ptr;
-    
-    esp -= 4;
-    *(unsigned int*)esp = argc;
-    
-    esp -= 4;
-    *(unsigned int*)esp = 0;
-    
-    asm volatile("mov %0, %%cr3" :: "r"(current_pd));
+    char* arg0 = (char*)(USER_STACK_TOP - path_len - 1);
+    memcpy(arg0, load_path, path_len + 1);
+    unsigned int esp = write_entry_frame((unsigned int)arg0, 1, &arg0);
+
+    asm volatile("mov %0, %%cr3" :: "r"(current_pd) : "memory");
     fs_unlock_disk();
     irq_restore(irq_flags);
     
@@ -303,9 +299,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     uring_release_task(current_task);
     current_task->page_dir = new_pd;
 
-    unsigned int user_stack_top = USER_STACK_TOP;
-    
-    unsigned int esp = user_stack_top;
+    unsigned int esp = USER_STACK_TOP;
     
     // Parse arguments from temp_args (which contains the full command string)
     int argc = 0;
@@ -340,30 +334,8 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
         strcpy((char*)esp, exec_path);
         argv[argc++] = (char*)esp;
     }
-    argv[argc] = NULL;
-    
-    // Align stack
-    esp &= ~3;
-    
-    // Push argv array
-    esp -= (argc + 1) * sizeof(char*);
-    unsigned int argv_ptr = esp;
-    for (int i = 0; i <= argc; i++) {
-        ((char**)esp)[i] = argv[i];
-    }
-    
-    // Push argv
-    esp -= 4;
-    *(unsigned int*)esp = argv_ptr;
-    
-    // Push argc
-    esp -= 4;
-    *(unsigned int*)esp = argc;
-    
-    // Push dummy return address
-    esp -= 4;
-    *(unsigned int*)esp = 0;
-    
+    esp = write_entry_frame(esp, argc, argv);
+
     current_task->heap_start = heap_start;
     current_task->heap_end = heap_start;
     destroy_address_space(old_pd);

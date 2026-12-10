@@ -137,7 +137,9 @@ static void copy_page(void* dest, const void* src) {
     asm volatile("rep movsl" : "+D"(dest), "+S"(src), "+c"(words) :: "memory");
 }
 
-unsigned int* clone_address_space(const unsigned int* current_pd) {
+unsigned int* clone_address_space(const unsigned int* current_pd,
+                                  const volatile unsigned int* pending_signals) {
+    if (*pending_signals) return NULL;
     unsigned int* new_pd = create_address_space();
     if (!new_pd) return NULL;
 
@@ -145,25 +147,25 @@ unsigned int* clone_address_space(const unsigned int* current_pd) {
         if (current_pd[i] & PAGE_PRESENT) {
             const unsigned int* parent_pt = (const unsigned int*)(current_pd[i] & ~0xFFF);
             unsigned int* new_pt = pmm_alloc_page();
-            if (!new_pt) {
-                destroy_address_space(new_pd);
-                return NULL;
-            }
+            if (!new_pt) goto discard;
             new_pd[i] = ((unsigned int)new_pt) | (current_pd[i] & 0xFFF);
 
             for (int j = 0; j < 1024; j++) {
                 if (!(parent_pt[j] & PAGE_PRESENT)) continue;
+                // A task can receive a terminating signal while preempted here.
+                if (*pending_signals) goto discard;
                 void* page = pmm_alloc_page();
-                if (!page) {
-                    destroy_address_space(new_pd);
-                    return NULL;
-                }
+                if (!page) goto discard;
                 new_pt[j] = (unsigned int)page | (parent_pt[j] & 0xFFF);
                 copy_page(page, (const void*)(parent_pt[j] & ~0xFFF));
             }
         }
     }
     return new_pd;
+
+discard:
+    destroy_address_space(new_pd);
+    return NULL;
 }
 
 void destroy_address_space(unsigned int* pd) {

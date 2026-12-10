@@ -226,7 +226,9 @@ struct task* create_task(void (*entry_point)(void)) {
     fs_init_task_files(new_task, NULL);
     new_task->name[0] = '\0';
     new_task->kernel_stack = (unsigned int)stack + KERNEL_STACK_SIZE;
-    new_task->esp = start_frame(new_task->kernel_stack, (unsigned int)entry_point, 0);
+    // Leave the zeroed return-address slot expected at entry to a C function.
+    new_task->esp = start_frame(new_task->kernel_stack - sizeof(unsigned int),
+                               (unsigned int)entry_point, 0);
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -614,7 +616,7 @@ int task_fork(const struct registers* regs, int foreground) {
     asm volatile("sti" ::: "memory");
     struct task* child = kmalloc(sizeof(*child));
     void* stack = child ? allocate_kernel_stack() : NULL;
-    unsigned int* new_pd = stack ? clone_address_space(parent->page_dir) : NULL;
+    unsigned int* new_pd = stack ? clone_address_space(parent->page_dir, &parent->pending_signals) : NULL;
     asm volatile("cli" ::: "memory");
     if (!new_pd || termination_signal(parent)) {
         asm volatile("sti" ::: "memory");

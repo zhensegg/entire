@@ -347,6 +347,32 @@ static int set_test_break(unsigned int address) {
     return result;
 }
 
+static void test_load_user_path(void) {
+    const char expected[] = "/bin/echo_args.elf\n";
+    int runner = fork();
+    if (runner == 0) {
+        int output[2];
+        if (pipe(output) < 0 || dup2(output[1], 1) < 0) exit(1);
+        close(output[1]);
+
+        unsigned int base = set_test_break(0);
+        if (set_test_break(base + PAGE_SIZE) < 0) exit(2);
+        char* path = (char*)base;
+        strcpy(path, "/bin/echo_args.elf");
+        int pid;
+        asm volatile("int $0x80" : "=a"(pid) : "0"(4), "b"(path) : "memory");
+        set_test_break(base);
+        close(1);
+        if (pid < 0 || wait(pid) != 0) exit(3);
+
+        char actual[sizeof(expected)];
+        int size = read(output[0], actual, sizeof(actual));
+        exit(size == sizeof(expected) - 1 && memcmp(actual, expected, size) == 0 ? 0 : 4);
+    }
+    check(runner > 0 && wait(runner) == 0, "exec/load-user-path",
+          "loading a child lost the filename from the caller's heap");
+}
+
 static void test_memory_isolation(void) {
     int pid = fork();
     if (pid == 0) {
@@ -475,6 +501,13 @@ static int sse_matches(unsigned int control, unsigned int value) {
     return actual_control == control && actual_value == value;
 }
 
+static unsigned int __attribute__((target("sse"))) sse_raise_masked_invalid(void) {
+    unsigned int status;
+    asm volatile("xorps %%xmm0, %%xmm0; divss %%xmm0, %%xmm0; stmxcsr %0"
+                 : "=m"(status) :: "xmm0");
+    return status;
+}
+
 static void test_sse_context(void) {
     if (!cpu_has_sse()) return;
 
@@ -492,6 +525,17 @@ static void test_sse_context(void) {
     check(status == 0 && sse_matches(0x3f80, 0x3f800000), "cpu/sse-context",
           "fork, switching tasks or exec did not preserve or reset XMM0 and MXCSR");
     sse_set(0x1f80, 0);
+
+    pid = fork();
+    if (pid == 0) {
+        if (sse_raise_masked_invalid() != 0x1f81) exit(1);
+        sleep(30);
+        unsigned int status;
+        asm volatile("stmxcsr %0" : "=m"(status));
+        exit(status == 0x1f81 ? 0 : 2);
+    }
+    check(pid > 0 && wait(pid) == 0 && sse_matches(0x1f80, 0), "cpu/sse-status",
+          "the SIMD exception status was lost or changed the parent's state");
 }
 
 static void test_cpu_context(void) {
@@ -815,6 +859,7 @@ int main(int argc, char** argv) {
     test_dirs();
     test_large_ext2_dir();
     test_exec_status();
+    test_load_user_path();
     test_pipes();
     test_pipe_short_io();
     test_pipe_records();
