@@ -4,6 +4,8 @@
 #include "../drivers/vga/vga.h"
 
 enum {
+    DIVIDE_ERROR_VECTOR = 0,
+    X87_EXCEPTION_VECTOR = 16,
     SIMD_EXCEPTION_VECTOR = 19,
     SIGFPE = 8,
     SIGSEGV = 11
@@ -56,8 +58,9 @@ void exception_handler_c(unsigned int vector, unsigned int frame_ptr) {
     
     if ((f->cs & 3) == 3 && current_task && current_task->page_dir) {
         serial_write(" -> terminating user process\n");
-        if (vector == SIMD_EXCEPTION_VECTOR) {
-            vga_print("\n\033[91m[SIGFPE] SIMD floating-point exception in user process.\033[0m\n");
+        if (vector == DIVIDE_ERROR_VECTOR || vector == X87_EXCEPTION_VECTOR ||
+            vector == SIMD_EXCEPTION_VECTOR) {
+            vga_print("\n\033[91m[SIGFPE] Arithmetic exception in user process.\033[0m\n");
             destroy_current_process(128 + SIGFPE);
         }
         vga_print("\n\033[91m[SIGSEGV] CPU exception in user process, terminating it.\033[0m\n");

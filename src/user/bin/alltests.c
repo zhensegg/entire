@@ -5,6 +5,8 @@
 static int passed = 0;
 static int failed = 0;
 
+enum { WAIT_SIGFPE = 128 + 8 };
+
 static void ok(const char* name) {
     passed++;
     print("[PASS] ");
@@ -538,7 +540,22 @@ static void test_sse_context(void) {
           "the SIMD exception status was lost or changed the parent's state");
 }
 
+static void test_divide_error(unsigned int high, unsigned int divisor, const char* name) {
+    int pid = fork();
+    if (pid == 0) {
+        unsigned int low = 1;
+        // Execute DIV directly so the test does not rely on undefined C arithmetic.
+        asm volatile("divl %%ecx" : "+a"(low), "+d"(high) : "c"(divisor) : "cc");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == WAIT_SIGFPE, name,
+          "the integer divide exception did not terminate the child with SIGFPE");
+}
+
 static void test_cpu_context(void) {
+    test_divide_error(0, 0, "cpu/divide-by-zero");
+    test_divide_error(1, 1, "cpu/divide-overflow");
+
     int restored;
     int pid = fork_with_null_segments(&restored);
     if (pid == 0) exit(restored ? 0 : 1);
@@ -575,8 +592,8 @@ static void test_cpu_context(void) {
         asm volatile("fwait");
         exit(1);
     }
-    check(pid > 0 && wait(pid) == 139 && x87_initial(), "cpu/x87-exception",
-          "a pending x87 exception was lost or reached another process");
+    check(pid > 0 && wait(pid) == WAIT_SIGFPE && x87_initial(), "cpu/x87-exception",
+          "the pending x87 exception was lost, misclassified or changed the parent's state");
     test_sse_context();
 }
 
