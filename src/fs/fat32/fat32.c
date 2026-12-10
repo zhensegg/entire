@@ -41,9 +41,18 @@ int strcmp_ignore_case(const char* s1, const char* s2) {
     return *s1 - *s2;
 }
 
-static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_name, struct fat32_dir_entry* out_entry, unsigned int* out_sector, unsigned int* out_index) {
+struct fat32_lfn_location {
+    unsigned int sector;
+    unsigned int index;
+};
+#define FAT32_LFN_MAX 20
+
+static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_name, struct fat32_dir_entry* out_entry, unsigned int* out_sector, unsigned int* out_index,
+                                  struct fat32_lfn_location* locations, unsigned int* location_count) {
     char lfn_buf[256];
     int lfn_active = 0;
+    unsigned int expected_order = 0;
+    unsigned int recorded = 0;
     unsigned char expected_checksum = 0;
     unsigned char sector[512];
     
@@ -67,10 +76,19 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
                     struct fat32_lfn_entry* lfn = (struct fat32_lfn_entry*)&dir[j];
                     if (lfn->order & 0x40) {
                         for(int k=0; k<256; k++) lfn_buf[k] = 0;
-                        lfn_active = 1;
+                        expected_order = lfn->order & 0x3f;
+                        lfn_active = expected_order > 0 && expected_order <= FAT32_LFN_MAX;
+                        recorded = 0;
                         expected_checksum = lfn->checksum;
                     }
-                    if (lfn_active && lfn->checksum == expected_checksum) {
+                    if (lfn_active && expected_order && (lfn->order & 0x3f) == expected_order &&
+                        lfn->checksum == expected_checksum) {
+                        expected_order--;
+                        if (locations) {
+                            locations[recorded++] = (struct fat32_lfn_location){
+                                first_sector_of_cluster + i, j
+                            };
+                        }
                         int index = (lfn->order & 0x3F) - 1;
                         int offset = index * 13;
                         if (offset >= 0 && offset < 242) {
@@ -78,6 +96,8 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
                             lfn_buf[offset+5] = lfn->name2[0] & 0xFF; lfn_buf[offset+6] = lfn->name2[1] & 0xFF; lfn_buf[offset+7] = lfn->name2[2] & 0xFF; lfn_buf[offset+8] = lfn->name2[3] & 0xFF; lfn_buf[offset+9] = lfn->name2[4] & 0xFF; lfn_buf[offset+10]= lfn->name2[5] & 0xFF;
                             lfn_buf[offset+11]= lfn->name3[0] & 0xFF; lfn_buf[offset+12]= lfn->name3[1] & 0xFF;
                         }
+                    } else {
+                        lfn_active = 0;
                     }
                     continue;
                 }
@@ -86,7 +106,9 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
 
                 int is_match = 0;
                 
-                if (lfn_active && fat32_lfn_checksum((unsigned char*)dir[j].name) == expected_checksum) {
+                int valid_lfn = lfn_active && !expected_order &&
+                    fat32_lfn_checksum((unsigned char*)dir[j].name) == expected_checksum;
+                if (valid_lfn) {
                     strcpy(name, lfn_buf);
                     if (strcmp_ignore_case(name, target_name) == 0) is_match = 1;
                 }
@@ -100,6 +122,7 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
                     if (out_entry) *out_entry = dir[j];
                     if (out_sector) *out_sector = first_sector_of_cluster + i;
                     if (out_index) *out_index = j;
+                    if (location_count) *location_count = valid_lfn ? recorded : 0;
                     return 0;
                 }
             }
@@ -222,8 +245,6 @@ static unsigned int fat32_allocate_cluster(unsigned int previous_cluster) {
     unsigned int new_cluster = fat32_find_free_cluster();
     if (new_cluster == 0) return 0;
     
-    // Mark new cluster as End Of Chain (EOC).
-    if (fat32_write_fat_entry(new_cluster, 0x0FFFFFFF) < 0) return 0;
     
 
     unsigned char zero_sector[512];
@@ -235,6 +256,7 @@ static unsigned int fat32_allocate_cluster(unsigned int previous_cluster) {
     }
     
 
+    if (fat32_write_fat_entry(new_cluster, 0x0FFFFFFF) < 0) return 0;
     if (previous_cluster != 0) {
         if (fat32_write_fat_entry(previous_cluster, new_cluster) < 0) return 0;
     }
@@ -246,7 +268,7 @@ static void fat32_free_chain(unsigned int start_cluster) {
     unsigned int cluster = start_cluster;
     while (cluster >= 2 && cluster < 0x0FFFFFF8) {
         unsigned int next = fat32_get_next_cluster(cluster);
-        fat32_write_fat_entry(cluster, 0x00000000);
+        if (next == FAT_CHAIN_ERROR || fat32_write_fat_entry(cluster, 0) < 0) return;
         cluster = next;
     }
 }
@@ -332,7 +354,7 @@ unsigned int fat32_find_dir_cluster(const char* abs_path, unsigned int* parent_c
         
         // Search for the directory 'token' in current_cluster.
         struct fat32_dir_entry entry;
-        if (fat32_find_entry_in_dir(current_cluster, token, &entry, NULL, NULL) == 0) {
+        if (fat32_find_entry_in_dir(current_cluster, token, &entry, NULL, NULL, NULL, NULL) == 0) {
             if (entry.attributes & FAT_ATTR_DIRECTORY) {
                 unsigned int next_cluster = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
                 if (next_cluster == 0) next_cluster = root_cluster;
@@ -390,7 +412,7 @@ int fat32_is_dir(const char* path) {
     if (dir_cluster == 0xFFFFFFFF) return 0;
     
     struct fat32_dir_entry entry;
-    if (fat32_find_entry_in_dir(dir_cluster, filename, &entry, NULL, NULL) == 0) {
+    if (fat32_find_entry_in_dir(dir_cluster, filename, &entry, NULL, NULL, NULL, NULL) == 0) {
         return (entry.attributes & FAT_ATTR_DIRECTORY) ? 1 : 0;
     }
     return 0;
@@ -402,7 +424,7 @@ int fat32_read_file_ex(const char* filename, unsigned char* buffer, size_t size,
     if (cluster == 0xFFFFFFFF) return -1;
     
     struct fat32_dir_entry entry;
-    if (fat32_find_entry_in_dir(cluster, target_name, &entry, NULL, NULL) == 0) {
+    if (fat32_find_entry_in_dir(cluster, target_name, &entry, NULL, NULL, NULL, NULL) == 0) {
         if (entry.attributes & FAT_ATTR_DIRECTORY) return -1;
         
         unsigned int file_cluster = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
@@ -452,7 +474,7 @@ int fat32_get_file_size(const char* filename) {
     if (cluster == 0xFFFFFFFF) return -1;
     
     struct fat32_dir_entry entry;
-    if (fat32_find_entry_in_dir(cluster, target_name, &entry, NULL, NULL) == 0) {
+    if (fat32_find_entry_in_dir(cluster, target_name, &entry, NULL, NULL, NULL, NULL) == 0) {
         if (entry.attributes & FAT_ATTR_DIRECTORY) return -1;
         return entry.size;
     }
@@ -537,7 +559,7 @@ int fat32_create_file(const char* filename, unsigned char attr) {
     
     // Check if it already exists.
     struct fat32_dir_entry existing;
-    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL) == 0) {
+    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL, NULL, NULL) == 0) {
         return -1; // File already exists.
     }
 
@@ -550,7 +572,7 @@ int fat32_create_file(const char* filename, unsigned char attr) {
     
     // To ensure uniqueness, we should technically check if formatted_name exists.
     // If it does, we append ~1, ~2. For now, we use a simple ~1 collision resolution.
-    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL) == 0) {
+    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL, NULL, NULL) == 0) {
         // This is a simplification. A robust implementation would iterate ~1 to ~9.
     }
     memcpy(main_entry.name, formatted_name, 11);
@@ -643,7 +665,7 @@ int fat32_write_file_ex(const char* filename, const unsigned char* buffer,
 
     struct fat32_dir_entry entry;
     unsigned int entry_sector, entry_index;
-    if (fat32_find_entry_in_dir(folder, name, &entry, &entry_sector, &entry_index) < 0 ||
+    if (fat32_find_entry_in_dir(folder, name, &entry, &entry_sector, &entry_index, NULL, NULL) < 0 ||
         (entry.attributes & FAT_ATTR_DIRECTORY)) return -1;
 
     unsigned int first = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
@@ -660,12 +682,17 @@ int fat32_write_file_ex(const char* filename, const unsigned char* buffer,
     if (current == FAT_CHAIN_ERROR) return -1;
 
     unsigned int written = 0;
+    unsigned int added = 0, old_tail = 0;
     unsigned char sector[512];
     while (written < size) {
         if (current == FAT_CHAIN_ERROR) break;
         if (current < 2 || current >= 0x0FFFFFF8) {
             current = fat32_allocate_cluster(previous);
             if (!current) break;
+            if (!added) {
+                added = current;
+                old_tail = previous;
+            }
             if (!first) first = current;
         }
 
@@ -696,7 +723,16 @@ int fat32_write_file_ex(const char* filename, const unsigned char* buffer,
         updated->cluster_high = first >> 16;
         updated->cluster_low = first & 0xFFFF;
         if (written && offset + written > entry.size) updated->size = offset + written;
-        if (ata_write_sector(entry_sector, sector) < 0) return -1;
+        if (ata_write_sector(entry_sector, sector) < 0) {
+            // A failed flush can still leave the directory entry updated.
+            // Reclaim the tail only after confirming the old entry is visible.
+            if (added && ata_read_sector(entry_sector, sector) == 0 &&
+                updated->size == entry.size && updated->cluster_high == entry.cluster_high &&
+                updated->cluster_low == entry.cluster_low &&
+                (!old_tail || fat32_write_fat_entry(old_tail, 0x0FFFFFFF) == 0))
+                fat32_free_chain(added);
+            return -1;
+        }
     }
     return written ? (int)written : -1;
 }
@@ -705,28 +741,34 @@ int fat32_delete_file(const char* filename) {
     char target_name[256];
     unsigned int cluster = fat32_find_dir_cluster(filename, NULL, target_name);
     if (cluster == 0xFFFFFFFF) return -1;
-    
+
     struct fat32_dir_entry entry;
-    unsigned int sector_idx, entry_idx;
-    if (fat32_find_entry_in_dir(cluster, target_name, &entry, &sector_idx, &entry_idx) == 0) {
-        unsigned int file_cluster = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
-        if (file_cluster != 0) {
-            fat32_free_chain(file_cluster);
-        }
-        
-        unsigned char sector[512];
-        ata_read_sector(sector_idx, sector);
-        struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
-        dir[entry_idx].name[0] = (char)0xE5; // Mark as deleted.
-        ata_write_sector(sector_idx, sector);
-        
-        // We also should delete associated LFN entries, but for read-only LFN
-        // we can just delete the 8.3 entry. The LFN entries will be orphaned,
-        // which is not ideal but works for now.
-           
-        return 0;
+    struct fat32_lfn_location locations[FAT32_LFN_MAX];
+    unsigned int sector_idx, entry_idx, count;
+    if (fat32_find_entry_in_dir(cluster, target_name, &entry, &sector_idx,
+                               &entry_idx, locations, &count) < 0) return -1;
+
+    unsigned char sector[512];
+    if (ata_read_sector(sector_idx, sector) < 0) return -1;
+    struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
+    dir[entry_idx].name[0] = (char)0xe5;
+    while (count && locations[count - 1].sector == sector_idx)
+        dir[locations[--count].index].name[0] = (char)0xe5;
+    if (ata_write_sector(sector_idx, sector) < 0) return -1;
+
+    // The short entry is gone before we release clusters or remove an LFN
+    // stored in preceding directory sectors.
+    unsigned int first = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
+    fat32_free_chain(first);
+    while (count) {
+        sector_idx = locations[count - 1].sector;
+        if (ata_read_sector(sector_idx, sector) < 0) return -1;
+        do {
+            dir[locations[--count].index].name[0] = (char)0xe5;
+        } while (count && locations[count - 1].sector == sector_idx);
+        if (ata_write_sector(sector_idx, sector) < 0) return -1;
     }
-    return -1;
+    return 0;
 }
 
 int fat32_list_dir(const char* path, char* output, unsigned int output_size, int detailed) {

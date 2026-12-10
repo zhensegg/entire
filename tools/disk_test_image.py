@@ -9,6 +9,18 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def check_disk_image(image, fat_partition, fat_offset):
+    with open(image, "rb") as source, fat_partition.open("wb") as target:
+        source.seek(fat_offset)
+        shutil.copyfileobj(source, target)
+    for command in (["e2fsck", "-fn", image], ["fsck.fat", "-n", str(fat_partition)]):
+        result = subprocess.run(command, capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError(f"{command[0]} reported filesystem errors:\n"
+                               f"{result.stdout}{result.stderr}")
+    print("EXT2_AND_FAT32_FSCK_OK", flush=True)
+
+
 @contextmanager
 def disk_test_image(image, write_faults=False):
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
@@ -41,6 +53,11 @@ def disk_test_image(image, write_faults=False):
             fault_sectors.append(int(block_number) * 2 + int(inode_offset, 16) // 512)
             subprocess.run(["mcopy", "-i", str(fat), str(fixture), "::fault.bin"], check=True)
             subprocess.run(["mcopy", "-i", str(fat), str(small), "::size.bin"], check=True)
+            neighbor = Path(work) / "neighbor"
+            neighbor.write_bytes(bytes((i * 13 + (i >> 8)) % 251 for i in range(4099)))
+            subprocess.run(["debugfs", "-w", "-R", f"write {neighbor} /neighbor.bin", str(boot)],
+                           check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["mcopy", "-i", str(fat), str(neighbor), "::neighbor.bin"], check=True)
             chain = subprocess.check_output(["mshowfat", "-i", str(fat), "::fault.bin"], text=True)
             first = int(re.search(r"<(\d+)", chain).group(1))
             # The fixture occupies consecutive clusters in the freshly formatted image.
@@ -69,6 +86,10 @@ def disk_test_image(image, write_faults=False):
                 'iotype = "write"\nerrno = "5"\nimmediately = "on"\n'
                 for sector in fault_sectors
             ))
-            yield ["-drive", f"file=blkdebug:{config}:{boot},format=raw,if=ide,werror=report"]
+            yield (
+                ["-drive", f"file=blkdebug:{config}:{boot},format=raw,if=ide,werror=report"],
+                ["-hda", str(boot)],
+                lambda: check_disk_image(str(boot), fat, offset),
+            )
         else:
-            yield ["-hda", str(boot)]
+            yield (["-hda", str(boot)], None, None)

@@ -146,9 +146,19 @@ static void ext2_free_block(uint32_t block) {
     uint32_t bit_index = (block - sb.s_first_data_block) % blocks_per_group;
     unsigned int irq_flags = irq_save();
     uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
-    ext2_read_block(bgd_table[bg_index].bg_block_bitmap, bitmap);
+    if (!bitmap || ext2_read_block(bgd_table[bg_index].bg_block_bitmap, bitmap) < 0 ||
+        !(bitmap[bit_index / 8] & (1u << (bit_index % 8)))) {
+        if (bitmap) kfree(bitmap);
+        irq_restore(irq_flags);
+        return;
+    }
     bitmap[bit_index / 8] &= ~(1 << (bit_index % 8));
-    ext2_write_block(bgd_table[bg_index].bg_block_bitmap, bitmap);
+    int result = ext2_write_block(bgd_table[bg_index].bg_block_bitmap, bitmap);
+    if (result < 0) {
+        kfree(bitmap);
+        irq_restore(irq_flags);
+        return;
+    }
     kfree(bitmap);
     bgd_table[bg_index].bg_free_blocks_count++;
     sb.s_free_blocks_count++;
@@ -257,11 +267,43 @@ static uint32_t ext2_get_file_block(ext2_inode_t* inode, uint32_t file_block) {
     return block == 0xffffffffu ? 0 : block;
 }
 
-static uint32_t ext2_attach_block(ext2_inode_t* inode, uint32_t* slot,
-                                   const uint32_t* path, int depth, uint32_t* scratch) {
+// Each new path changes at most one pointer in a pre-existing table.
+// Remember that link so rollback can detach it before freeing new storage.
+struct ext2_allocation {
+    struct ext2_allocation* next;
+    uint32_t blocks[3];
+    unsigned int count;
+    uint32_t table;
+    uint32_t index;
+    uint32_t previous;
+};
+
+static uint32_t ext2_record_block(struct ext2_allocation* change) {
+    uint32_t block = ext2_allocate_block();
+    if (block) change->blocks[change->count++] = block;
+    return block;
+}
+
+static void ext2_discard_allocation(struct ext2_allocation* change) {
+    if (change->table) {
+        uint32_t* entries = kmalloc(block_size);
+        if (!entries) return;
+        int result = ext2_read_block(change->table, (uint8_t*)entries);
+        if (result == 0 && entries[change->index] != change->previous) {
+            entries[change->index] = change->previous;
+            result = ext2_write_block(change->table, (uint8_t*)entries);
+        }
+        kfree(entries);
+        // Keep the blocks allocated if their pointer might still be visible.
+        if (result < 0) return;
+    }
+    while (change->count) ext2_free_block(change->blocks[--change->count]);
+}
+
+static uint32_t ext2_attach_block(uint32_t* slot, const uint32_t* path, int depth,
+                                  uint32_t* scratch, struct ext2_allocation* change) {
     if (!depth) {
-        *slot = ext2_allocate_block();
-        if (*slot) inode->i_blocks += block_size / 512;
+        *slot = ext2_record_block(change);
         return *slot;
     }
 
@@ -269,36 +311,40 @@ static uint32_t ext2_attach_block(ext2_inode_t* inode, uint32_t* slot,
     if (table) {
         if (ext2_read_block(table, (uint8_t*)scratch) < 0) return 0;
     } else {
-        table = ext2_allocate_block();
+        table = ext2_record_block(change);
         if (!table) return 0;
         memset(scratch, 0, block_size);
     }
     uint32_t previous = scratch[*path];
-    uint32_t data = ext2_attach_block(inode, &scratch[*path], path + 1,
-                                      depth - 1, scratch + block_size / sizeof(*scratch));
-    if (!data) {
-        if (!*slot) ext2_free_block(table);
-        return 0;
+    uint32_t data = ext2_attach_block(&scratch[*path], path + 1, depth - 1,
+                                     scratch + block_size / sizeof(*scratch), change);
+    if (!data) return 0;
+    if (!*slot || scratch[*path] != previous) {
+        if (*slot) {
+            change->table = table;
+            change->index = *path;
+            change->previous = previous;
+        }
+        if (ext2_write_block(table, (uint8_t*)scratch) < 0) return 0;
     }
-    if ((!*slot || scratch[*path] != previous) &&
-        ext2_write_block(table, (uint8_t*)scratch) < 0) return 0;
-    if (!*slot) {
-        *slot = table;
-        inode->i_blocks += block_size / 512;
-    }
+    *slot = table;
     return data;
 }
 
-static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index) {
+static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index,
+                                    struct ext2_allocation* change) {
     uint32_t path[3];
     int depth = ext2_block_path(index, path);
     if (depth < 0) return 0;
     uint32_t* scratch = depth ? kmalloc(depth * block_size) : NULL;
     if (depth && !scratch) return 0;
     uint32_t root = inode->i_block[path[0]];
-    uint32_t data = ext2_attach_block(inode, &root, path + 1, depth, scratch);
-    inode->i_block[path[0]] = root;
+    uint32_t data = ext2_attach_block(&root, path + 1, depth, scratch, change);
     if (scratch) kfree(scratch);
+    if (data) {
+        inode->i_block[path[0]] = root;
+        inode->i_blocks += change->count * (block_size / 512);
+    }
     return data;
 }
 
@@ -306,7 +352,7 @@ static void ext2_free_block_tree(uint32_t block, int depth, uint32_t* scratch) {
     if (!block) return;
     if (depth) {
         unsigned int count = block_size / sizeof(*scratch);
-        ext2_read_block(block, (uint8_t*)scratch);
+        if (ext2_read_block(block, (uint8_t*)scratch) < 0) return;
         for (unsigned int i = 0; i < count; i++) {
             ext2_free_block_tree(scratch[i], depth - 1, scratch + count);
         }
@@ -563,18 +609,27 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
     if (!block_buf) return -1;
     uint32_t bytes_written = 0;
-    uint32_t old_size = inode.i_size;
-    uint32_t old_blocks = inode.i_blocks;
+    ext2_inode_t original = inode;
+    struct ext2_allocation* allocations = NULL;
     
     while (bytes_written < size) {
         uint32_t current_offset = offset + bytes_written;
         uint32_t block_index = current_offset / block_size;
         uint32_t offset_in_block = current_offset % block_size;
         
+        struct ext2_allocation* change = NULL;
+        ext2_inode_t before_block = inode;
         uint32_t pblock = ext2_lookup_file_block(&inode, block_index);
         if (pblock == 0) {
-            pblock = ext2_add_file_block(&inode, block_index);
-            if (!pblock) break;
+            change = kmalloc(sizeof(*change));
+            if (!change) break;
+            memset(change, 0, sizeof(*change));
+            pblock = ext2_add_file_block(&inode, block_index, change);
+            if (!pblock) {
+                ext2_discard_allocation(change);
+                kfree(change);
+                break;
+            }
             memset(block_buf, 0, block_size);
         } else {
             if (ext2_read_block(pblock, block_buf) < 0) break;
@@ -584,7 +639,18 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
         if (chunk > size - bytes_written) chunk = size - bytes_written;
         
         memcpy(block_buf + offset_in_block, data + bytes_written, chunk);
-        if (ext2_write_block(pblock, block_buf) < 0) break;
+        if (ext2_write_block(pblock, block_buf) < 0) {
+            if (change) {
+                ext2_discard_allocation(change);
+                kfree(change);
+                inode = before_block;
+            }
+            break;
+        }
+        if (change) {
+            change->next = allocations;
+            allocations = change;
+        }
         
         bytes_written += chunk;
     }
@@ -593,8 +659,25 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
         inode.i_size = offset + bytes_written;
     }
     kfree(block_buf);
-    if ((inode.i_size != old_size || inode.i_blocks != old_blocks) &&
-        ext2_write_inode_sync(inode_num, &inode) < 0) return -1;
+    int result = 0;
+    int rollback = 0;
+    if (inode.i_size != original.i_size || allocations) {
+        result = ext2_write_inode_sync(inode_num, &inode);
+        if (result < 0 && allocations) {
+            ext2_inode_t on_disk;
+            rollback = ext2_read_inode(inode_num, &on_disk) == 0 &&
+                       on_disk.i_size == original.i_size &&
+                       on_disk.i_blocks == original.i_blocks &&
+                       memcmp(on_disk.i_block, original.i_block, sizeof(original.i_block)) == 0;
+        }
+    }
+    while (allocations) {
+        struct ext2_allocation* change = allocations;
+        allocations = change->next;
+        if (rollback) ext2_discard_allocation(change);
+        kfree(change);
+    }
+    if (result < 0) return -1;
     return bytes_written || !size ? (int)bytes_written : -1;
 }
 
@@ -738,25 +821,27 @@ static void ext2_split_path(const char* path, char* parent_path, char* filename)
 static int ext2_remove_dir_entry(ext2_inode_t* dir, uint32_t dir_inum, const char* name) {
     (void)dir_inum;
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) return -1;
     uint32_t blocks = dir->i_size / block_size + (dir->i_size % block_size ? 1 : 0);
     for (uint32_t b = 0; b < blocks; b++) {
         uint32_t pblock = ext2_get_file_block(dir, b);
         if (!pblock) continue;
         
-        ext2_read_block(pblock, block_buf);
+        if (ext2_read_block(pblock, block_buf) < 0) break;
         uint32_t offset = 0;
         
-        while (offset < block_size) {
+        while (block_size - offset >= 8) {
             ext2_dir_entry_t* entry = (ext2_dir_entry_t*)(block_buf + offset);
+            if (entry->rec_len < 8 || entry->rec_len > block_size - offset ||
+                entry->name_len > entry->rec_len - 8) break;
             if (entry->inode != 0 && entry->name_len > 0) {
                 if (strlen(name) == entry->name_len && strncmp(name, entry->name, entry->name_len) == 0) {
                     entry->inode = 0;
-                    ext2_write_block(pblock, block_buf);
+                    int result = ext2_write_block(pblock, block_buf);
                     kfree(block_buf);
-                    return 0;
+                    return result;
                 }
             }
-            if (entry->rec_len == 0) break;
             offset += entry->rec_len;
         }
     }
@@ -907,20 +992,22 @@ int ext2_delete_file(const char* path) {
     int depth = target_inode.i_block[13] ? 2 : (target_inode.i_block[12] ? 1 : 0);
     uint32_t* scratch = depth ? kmalloc(depth * block_size) : NULL;
     if (depth && !scratch) return -1;
+    if (ext2_remove_dir_entry(&parent_inode, parent_inum, filename) < 0) {
+        if (scratch) kfree(scratch);
+        return -1;
+    }
+
+    ext2_inode_t cleared;
+    memset(&cleared, 0, sizeof(cleared));
+    if (ext2_write_inode_sync(target_inum, &cleared) < 0) {
+        if (scratch) kfree(scratch);
+        return -1;
+    }
     for (int i = 0; i < 12; i++) ext2_free_block_tree(target_inode.i_block[i], 0, NULL);
     ext2_free_block_tree(target_inode.i_block[12], 1, scratch);
     ext2_free_block_tree(target_inode.i_block[13], 2, scratch);
     if (scratch) kfree(scratch);
-    memset(target_inode.i_block, 0, sizeof(target_inode.i_block));
-    
-    target_inode.i_size = 0;
-    target_inode.i_blocks = 0;
-    target_inode.i_links_count = 0;
-    target_inode.i_dtime = 1;
-    ext2_write_inode_sync(target_inum, &target_inode);
     ext2_free_inode(target_inum);
-    
-    ext2_remove_dir_entry(&parent_inode, parent_inum, filename);
     return 0;
 }
 int ext2_close(unsigned int offset, void* internal_data, int mode) { 

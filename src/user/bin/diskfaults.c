@@ -38,7 +38,7 @@ static int check_failure(const char* path) {
 
 static int check_size_error(const char* path) {
     int fd = open(path);
-    char bytes[17];
+    char bytes[2048];
     memset(bytes, 'Z', sizeof(bytes));
     if (fd < 0 || write(fd, bytes, sizeof(bytes)) != -1) return -1;
     close(fd);

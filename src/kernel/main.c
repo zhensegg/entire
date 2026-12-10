@@ -77,6 +77,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("entire: tasking and timer ready\n");
     
+    int disk_remount = has_boot_option(cmdline, "diskremount");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
     int file_suite = has_boot_option(cmdline, "filetests");
     int network_stress = has_boot_option(cmdline, "netstress");
@@ -130,8 +131,9 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (disk_faults || file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
-        serial_write(disk_faults ? "entire: disk fault tests\n" :
+    if (disk_remount || disk_faults || file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
+        serial_write(disk_remount ? "entire: disk remount tests\n" :
+                     disk_faults ? "entire: disk fault tests\n" :
                      file_suite ? "entire: file tests\n" :
                      network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
@@ -141,7 +143,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = elf_load(disk_faults ? "/bin/diskfaults.elf" :
+        int pid = elf_load(disk_remount ? "/bin/diskremount.elf" :
+                           disk_faults ? "/bin/diskfaults.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
