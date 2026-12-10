@@ -96,7 +96,8 @@ static void run_request(struct uring_req* req) {
     const struct uring_sqe* sqe = &req->sqe;
     int result = 0;
     if (sqe->len) {
-        if (!validate_user_buffer(sqe->buf, sqe->len, sqe->op == URING_OP_READ)) {
+        if (!validate_user_buffer(sqe->buf, sqe->len, sqe->op == URING_OP_READ) ||
+            (sqe->op == URING_OP_READ && !prepare_user_write(sqe->buf, sqe->len))) {
             result = -1;
         } else if (sqe->op == URING_OP_READ) {
             result = fs_try_read_file(req->file, sqe->buf, sqe->len);
@@ -125,7 +126,7 @@ void uring_poll(void) {
             if (ring->queue[j].file && !fs_file_is_disk(ring->queue[j].file)) {
                 unsigned int saved_cr3;
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
-                asm volatile("mov %0, %%cr3" :: "r"(ring->owner->page_dir) : "memory");
+                asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(ring->owner->page_dir)) : "memory");
                 run_request(&ring->queue[j]);
                 asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
             }
@@ -152,8 +153,9 @@ static int copy_disk_buffer(char* buffer, char* user, unsigned int size, int to_
         }
         unsigned int saved_cr3;
         asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
-        asm volatile("mov %0, %%cr3" :: "r"(disk_ring->owner->page_dir) : "memory");
+        asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(disk_ring->owner->page_dir)) : "memory");
         int valid = validate_user_buffer(user + offset, chunk, to_user);
+        if (valid && to_user) valid = prepare_user_write(user + offset, chunk);
         if (valid) {
             if (to_user) memcpy(user + offset, buffer + offset, chunk);
             else memcpy(buffer + offset, user + offset, chunk);
@@ -267,6 +269,10 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
     }
 
     unsigned int flags = irq_save();
+    if (!prepare_user_write(cqes, (unsigned int)max * sizeof(*cqes))) {
+        irq_restore(flags);
+        return -1;
+    }
     unsigned int remaining = 0;
     int copied = 0;
     for (unsigned int i = 0; i < ring->count; i++) {

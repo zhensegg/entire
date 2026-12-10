@@ -6,10 +6,7 @@
 #include "pipe.h"
 #include "../kernel/task.h"
 
-#define MAX_OPEN_FILES 16
-
 struct fs_file {
-    int used;
     int refcount;
     char path[FS_PATH_MAX];
     unsigned int offset;
@@ -18,7 +15,6 @@ struct fs_file {
     int mode; // 0 = read/write, 1 = read-only, 2 = write-only
 };
 
-static struct fs_file global_fd_table[MAX_OPEN_FILES];
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
 
 static struct fs_driver fat32_fs_driver;
@@ -153,13 +149,6 @@ void fs_init(void) {
     
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) mount_points[i].used = 0;
     
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        global_fd_table[i].used = 0;
-        global_fd_table[i].refcount = 0;
-        global_fd_table[i].internal_data = 0;
-        global_fd_table[i].mode = 0;
-    }
-    
     if (ext_mounted) fs_mount("/", &ext2_fs_driver);
     if (fat_mounted) fs_mount("/fat32", &fat32_fs_driver);
     devfs_init();
@@ -171,23 +160,16 @@ int fs_pipe(int fd_array[2]) {
     pipe_t* p = (pipe_t*)kmalloc(sizeof(pipe_t));
     if (!p) return -1;
     
-    // All four slot allocations plus table updates form one critical section,
-    // so concurrent pipe() calls cannot interleave and corrupt the tables.
-    unsigned int irq_flags = irq_save();
-    
-    int g_r = -1, g_w = -1;
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        if (!global_fd_table[i].used) {
-            if (g_r == -1) g_r = i;
-            else if (g_w == -1) { g_w = i; break; }
-        }
-    }
-    if (g_r == -1 || g_w == -1) {
-        irq_restore(irq_flags);
+    struct fs_file* reader = kmalloc(sizeof(*reader));
+    struct fs_file* writer = kmalloc(sizeof(*writer));
+    if (!reader || !writer) {
+        kfree(reader);
+        kfree(writer);
         kfree(p);
         return -1;
     }
-    
+
+    unsigned int irq_flags = irq_save();
     int l_r = -1, l_w = -1;
     for (int i = 0; i < FS_FD_LIMIT; i++) {
         if (!current_task->fd_table[i]) {
@@ -197,35 +179,20 @@ int fs_pipe(int fd_array[2]) {
     }
     if (l_r == -1 || l_w == -1) {
         irq_restore(irq_flags);
+        kfree(reader);
+        kfree(writer);
         kfree(p);
         return -1;
     }
-    
-    p->read_pos = 0;
-    p->write_pos = 0;
-    p->bytes_available = 0;
-    p->readers = 1;
-    p->writers = 1;
-    
-    global_fd_table[g_r].used = 1;
-    global_fd_table[g_r].refcount = 1;
-    global_fd_table[g_r].offset = (unsigned int)p;
-    global_fd_table[g_r].driver = &pipe_fs_driver;
-    global_fd_table[g_r].internal_data = p;
-    global_fd_table[g_r].mode = 1; // read-only
-    strcpy(global_fd_table[g_r].path, "pipe");
-    
-    global_fd_table[g_w].used = 1;
-    global_fd_table[g_w].refcount = 1;
-    global_fd_table[g_w].offset = (unsigned int)p;
-    global_fd_table[g_w].driver = &pipe_fs_driver;
-    global_fd_table[g_w].internal_data = p;
-    global_fd_table[g_w].mode = 2; // write-only
-    strcpy(global_fd_table[g_w].path, "pipe");
-    
-    current_task->fd_table[l_r] = &global_fd_table[g_r];
-    current_task->fd_table[l_w] = &global_fd_table[g_w];
-    
+
+    *p = (pipe_t){ .readers = 1, .writers = 1 };
+    *reader = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
+                               .driver = &pipe_fs_driver, .internal_data = p, .mode = 1 };
+    *writer = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
+                               .driver = &pipe_fs_driver, .internal_data = p, .mode = 2 };
+    current_task->fd_table[l_r] = reader;
+    current_task->fd_table[l_w] = writer;
+
     irq_restore(irq_flags);
     
     fd_array[0] = l_r;
@@ -321,45 +288,18 @@ int fs_open(const char* path) {
     int open_err = driver->open ? FS_CALL(driver, driver->open(rel_path)) : 0;
     if (open_err < 0) return open_err;
     
-    // Slot allocation in both tables must be atomic, otherwise two
-    // concurrently opening tasks can grab the same descriptor slot.
+    struct fs_file* file = kmalloc(sizeof(*file));
+    if (!file) return -1;
+    *file = (struct fs_file){ .refcount = 1, .driver = driver };
+    strcpy(file->path, rel_path);
+
     unsigned int irq_flags = irq_save();
-    int l_fd = -1;
-    for (int i = 0; i < FS_FD_LIMIT; i++) {
-        if (!current_task->fd_table[i]) {
-            l_fd = i;
-            break;
-        }
-    }
-    if (l_fd == -1) {
+    int l_fd = 0;
+    while (l_fd < FS_FD_LIMIT && current_task->fd_table[l_fd]) l_fd++;
+    if (l_fd == FS_FD_LIMIT ||
+        (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0)) {
         irq_restore(irq_flags);
-        return -1;
-    }
-    
-    int g_fd = -1;
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        if (!global_fd_table[i].used) {
-            g_fd = i;
-            break;
-        }
-    }
-    if (g_fd == -1) {
-        irq_restore(irq_flags);
-        return -1;
-    }
-    
-    global_fd_table[g_fd].used = 1;
-    global_fd_table[g_fd].refcount = 1;
-    strcpy(global_fd_table[g_fd].path, rel_path);
-    global_fd_table[g_fd].offset = 0;
-    global_fd_table[g_fd].driver = driver;
-    global_fd_table[g_fd].internal_data = 0;
-    global_fd_table[g_fd].mode = 0;
-    
-    struct fs_file* file = &global_fd_table[g_fd];
-    if (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0) {
-        file->used = 0;
-        irq_restore(irq_flags);
+        kfree(file);
         return -1;
     }
     current_task->fd_table[l_fd] = file;
@@ -446,7 +386,7 @@ static void put_file(struct fs_file* file) {
     if (file->driver->close) {
         file->driver->close(file->offset, file->internal_data, file->mode);
     }
-    file->used = 0;
+    kfree(file);
 }
 
 void fs_release_file(struct fs_file* file) {
@@ -460,12 +400,14 @@ static int close_task_fd(struct task* task, int fd) {
 
     unsigned int flags = irq_save();
     struct fs_file* file = task->fd_table[fd];
-    if (file) {
-        task->fd_table[fd] = NULL;
-        put_file(file);
+    if (!file) {
+        irq_restore(flags);
+        return -1;
     }
+    task->fd_table[fd] = NULL;
+    put_file(file);
     irq_restore(flags);
-    return file ? 0 : -1;
+    return 0;
 }
 
 void fs_init_task_files(struct task* task, const struct task* parent) {

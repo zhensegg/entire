@@ -126,7 +126,7 @@ void tasking_init(void) {
     main_task->id = 0;
     main_task->esp = 0; // Value assigned during the first context switch interrupt.
     main_task->kernel_stack = 0; // Ring 0 execution bypasses initial kernel stack requirement.
-    main_task->page_dir = NULL; // Maintain kernel identity map without switching the page directory.
+    main_task->page_dir = NULL; // Maintain kernel direct map without switching the page directory.
     main_task->state = TASK_RUNNING;
     main_task->sleep_ticks = 0;
     main_task->waiting_for_pid = 0;
@@ -162,7 +162,7 @@ void tasking_init(void) {
     if (worker) strcpy(worker->name, "uring-disk");
 }
 
-// Every process shares the kernel identity map. Reserve the guard frame
+// Every process shares the kernel direct map. Reserve the guard frame
 // while the stack exists, so neither the PMM nor the heap can use it.
 static void* allocate_kernel_stack(void) {
     void* guard = pmm_alloc_pages(KERNEL_STACK_PAGES + 1);
@@ -176,7 +176,7 @@ static void free_kernel_stack(unsigned int top) {
     unsigned int base = top - KERNEL_STACK_SIZE;
     unsigned int guard = base - PAGE_SIZE;
     // The guard's page table is shared and was allocated at boot.
-    vmm_map_page(guard, guard, PAGE_PRESENT | PAGE_WRITE);
+    vmm_map_page(guard, pmm_physical((void*)guard), PAGE_PRESENT | PAGE_WRITE);
     asm volatile("invlpg (%0)" :: "r"(guard) : "memory");
     for (unsigned int page = guard; page < top; page += PAGE_SIZE)
         pmm_free_page((void*)page);
@@ -507,7 +507,7 @@ unsigned int timer_handler(unsigned int esp) {
     unsigned int current_pd;
     asm volatile("mov %%cr3, %0" : "=r"(current_pd));
     
-    unsigned int target_pd = current_task->page_dir ? (unsigned int)current_task->page_dir : (unsigned int)kernel_page_dir;
+    unsigned int target_pd = pmm_physical(current_task->page_dir ? current_task->page_dir : kernel_page_dir);
     
     if (current_pd != target_pd) {
         asm volatile("mov %0, %%cr3" :: "r"(target_pd));
@@ -538,7 +538,7 @@ void yield(void) {
 void destroy_current_process(int status) {
     asm volatile("cli" ::: "memory");
     task_exit_common(current_task, status);
-    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir) : "memory");
+    asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(kernel_page_dir)) : "memory");
     asm volatile("int $129" ::: "memory");
     for (;;) asm volatile("hlt");
 }
@@ -598,9 +598,8 @@ int task_fork(const struct registers* regs, int foreground) {
         return -1;
     }
 
-    // The parent has one thread. Pause asynchronous writes into its
-    // address space and defer termination until the private clone is freed
-    // or published. The timer may otherwise preempt the whole copy.
+    // Pause asynchronous writes and defer termination while we share the
+    // parent's pages with the child. Keep the table walk preemptible.
     parent->fork_in_progress = 1;
     asm volatile("sti" ::: "memory");
     struct task* child = kmalloc(sizeof(*child));

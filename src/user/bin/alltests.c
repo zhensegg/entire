@@ -1,6 +1,7 @@
 #include "../../lib/lib.h"
 #include "../../lib/process.h"
 #include "../../memory/paging.h"
+#include "../../abi/system.h"
 
 static int passed = 0;
 static int failed = 0;
@@ -66,6 +67,28 @@ static void test_file_io(void) {
 
     check(unlink(p) == 0, "file/unlink", "unlink failed");
     check(open(p) < 0, "file/gone", "file still openable after unlink");
+}
+
+static void test_system_open_files(void) {
+    int files[10];
+    int count = 0;
+    for (; count < 10; count++) {
+        files[count] = open("/message.txt");
+        if (files[count] < 0) break;
+    }
+    int child = count == 10 ? fork() : -1;
+    if (child == 0) {
+        for (int i = 0; i < count; i++) close(files[i]);
+        for (int i = 0; i < count; i++) {
+            char byte;
+            int fd = open("/message.txt");
+            if (fd < 0 || read(fd, &byte, 1) != 1 || byte != 'H') exit(1);
+        }
+        exit(0);
+    }
+    int status = child > 0 ? wait(child) : -1;
+    for (int i = 0; i < count; i++) close(files[i]);
+    check(status == 0, "file/system-open-files", "two processes could not hold 20 independent files");
 }
 
 // ---- T3: directories and cwd -----------------------------------------
@@ -433,13 +456,37 @@ static void test_large_fork(void) {
     unsigned int base = set_test_break(0);
     volatile unsigned char* heap = (volatile unsigned char*)base;
     if (set_test_break(base + SIZE) != (int)(base + SIZE)) {
-        fail("fork/large-copy", "could not allocate the test heap");
+        fail("fork/cow-isolation", "could not allocate the test heap");
         return;
     }
 
     for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) heap[i] = i / PAGE_SIZE;
+    int ends[2];
+    if (pipe(ends) < 0) {
+        set_test_break(base);
+        fail("fork/cow-isolation", "could not create the completion pipe");
+        return;
+    }
     int pid = fork();
     if (pid == 0) {
+        close(ends[1]);
+        int fd = open("/message.txt");
+        char* dst = (char*)base + PAGE_SIZE - 1;
+        if (fd < 0 || read(fd, dst, 2) != 2 || memcmp(dst, "He", 2) != 0) exit(1);
+        close(fd);
+
+        int ring = uring_create(1);
+        struct uring_sqe sqe = { .op = URING_OP_READ, .fd = ends[0], .buf = dst + PAGE_SIZE, .len = 2 };
+        struct uring_cqe result;
+        if (ring < 0 || uring_submit(ring, &sqe) < 0 ||
+            uring_wait(ring, &result, 1, 2000) != 1 || result.res != 2 ||
+            memcmp(dst + PAGE_SIZE, "io", 2) != 0) exit(2);
+        uring_free(ring);
+        close(ends[0]);
+        if (heap[PAGE_SIZE - 1] != 'H' || heap[PAGE_SIZE] != 'e' ||
+            heap[2 * PAGE_SIZE - 1] != 'i' || heap[2 * PAGE_SIZE] != 'o') exit(3);
+        heap[PAGE_SIZE] = 1;
+        heap[2 * PAGE_SIZE] = 2;
         for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) {
             if (heap[i] != (unsigned char)(i / PAGE_SIZE)) exit(1);
             heap[i] ^= 0xff;
@@ -447,12 +494,16 @@ static void test_large_fork(void) {
         exit(0);
     }
 
-    int copied = pid > 0 && wait(pid) == 0;
+    close(ends[0]);
+    int sent = pid > 0 && write(ends[1], "io", 2) == 2;
+    close(ends[1]);
+    int isolated = pid > 0 && wait(pid) == 0 && sent &&
+                   heap[PAGE_SIZE - 1] == 0 && heap[2 * PAGE_SIZE - 1] == 0;
     for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) {
-        if (heap[i] != (unsigned char)(i / PAGE_SIZE)) copied = 0;
+        if (heap[i] != (unsigned char)(i / PAGE_SIZE)) isolated = 0;
     }
     set_test_break(base);
-    check(copied, "fork/large-copy", "child lost pages or modified the parent's copy");
+    check(isolated, "fork/cow-isolation", "user, read or uring writes modified shared pages");
 }
 
 static int fork_with_null_segments(int* context_ok) {
@@ -681,22 +732,55 @@ static void test_orphan_memory(unsigned int base, unsigned int peak) {
 }
 
 static void test_memory_pressure(void) {
-    enum { CHUNK = 4 * 1024 * 1024, MAX_GROWTH = 256 * 1024 * 1024 };
+    enum { CHUNK = 4 * 1024 * 1024, HEADROOM = 1024 * 1024 };
+    struct system_info info;
+    if (get_system_info(&info) < 0) {
+        fail("memory/info", "could not query RAM");
+        return;
+    }
     unsigned int base = set_test_break(0);
     unsigned int end = base;
-    while (end - base < MAX_GROWTH && set_test_break(end + CHUNK) != -1) {
+    while (end - base < info.memory_total_kib * 1024 && set_test_break(end + CHUNK) != -1) {
         end += CHUNK;
         *(volatile char*)(end - 1) = 'x';
     }
 
-    check(end > base && end - base < MAX_GROWTH && set_test_break(0) == (int)end &&
+    check(end > base && end - base < info.memory_total_kib * 1024 && set_test_break(0) == (int)end &&
           *(volatile char*)(end - 1) == 'x',
           "memory/oom-brk", "out-of-memory growth changed the break or existing memory");
+    if (info.memory_total_kib > USER_IMAGE_BASE / 1024 + CHUNK / 1024) {
+        check(end - base + 2 * CHUNK >= info.memory_total_kib * 1024,
+              "memory/above-128m", "could not allocate the reported upper RAM");
+    }
 
-    int pid = fork();
+    int pid = -1;
+    if (end > base && set_test_break(end - HEADROOM) == (int)(end - HEADROOM)) pid = fork();
+    if (pid == 0) {
+        *(volatile char*)base = 'c';
+        exec("/bin/echo.elf", "echo cow");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 0 && *(volatile char*)base == 0,
+          "fork/cow-under-pressure", "fork needed a full second heap or failed to isolate a write");
+
+    pid = fork();
+    if (pid == 0) {
+        int fd = open("/message.txt");
+        unsigned int filled = set_test_break(0);
+        while (set_test_break(filled + PAGE_SIZE) != -1) filled += PAGE_SIZE;
+        if (fd < 0 || read(fd, (void*)base, 1) != -1) exit(1);
+        *(volatile char*)base = 'c';
+        exit(2);
+    }
+    check(pid > 0 && wait(pid) == 139 && *(volatile char*)base == 0,
+          "fork/cow-oom", "a failed copy corrupted the parent or failed to contain the fault");
+
+    unsigned int filled = set_test_break(0);
+    while (set_test_break(filled + PAGE_SIZE) != -1) filled += PAGE_SIZE;
+    pid = fork();
     if (pid == 0) exit(0);
     if (pid > 0) wait(pid);
-    check(pid == -1, "memory/oom-fork", "fork did not report memory exhaustion");
+    check(pid == -1, "memory/oom-fork", "fork succeeded without room for task metadata");
 
     int recovered = set_test_break(base) == (int)base &&
                     set_test_break(end) == (int)end &&
@@ -884,6 +968,7 @@ int main(int argc, char** argv) {
 
     test_identity();
     test_file_io();
+    test_system_open_files();
     test_dirs();
     test_large_ext2_dir();
     test_exec_status();

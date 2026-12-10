@@ -21,14 +21,13 @@ void paging_init(void) {
         kernel_page_dir[i] = 0x02; 
     }
     
-    // Identity map the first 128MB of memory to preserve kernel execution
-    // 128MB equals 32768 pages
-    for (unsigned int addr = 0; addr < USER_IMAGE_BASE; addr += PAGE_SIZE) {
+    // Build both direct-map ranges before enabling allocations above 128 MiB.
+    for (unsigned int addr = 0; addr < memory_get_total(); addr += PAGE_SIZE) {
         if (addr == (unsigned int)&boot_stack_guard) continue;
         unsigned int flags = PAGE_PRESENT;
         if (addr < (unsigned int)&kernel_readonly_start ||
             addr >= (unsigned int)&kernel_readonly_end) flags |= PAGE_WRITE;
-        if (vmm_map_page_ex(kernel_page_dir, addr, addr, flags) < 0) {
+        if (vmm_map_page_ex(kernel_page_dir, (unsigned int)pmm_address(addr), addr, flags) < 0) {
             vga_print("PANIC: Could not map kernel memory!\n");
             for (;;) asm volatile("cli; hlt");
         }
@@ -40,14 +39,14 @@ void paging_init(void) {
         "mov %%cr0, %%eax\n"
         "or $0x80010000, %%eax\n"
         "mov %%eax, %%cr0\n"
-        :: "r"(kernel_page_dir) : "eax", "memory"
+        :: "r"(pmm_physical(kernel_page_dir)) : "eax", "memory"
     );
     
     vga_print("Paging enabled.\n");
 }
 
 static unsigned int kernel_page_flags(unsigned int address) {
-    unsigned int* table = (unsigned int*)(kernel_page_dir[address >> 22] & ~0xfffu);
+    unsigned int* table = pmm_address(kernel_page_dir[address >> 22] & ~0xfffu);
     return table[(address >> 12) & 1023] & 0xfffu;
 }
 
@@ -80,10 +79,10 @@ int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int
             irq_restore(irq_flags);
             return -1;
         }
-        page_dir[pd_index] = (unsigned int)new_pt | PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER);
+        page_dir[pd_index] = pmm_physical(new_pt) | PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER);
     }
     
-    unsigned int* pt = (unsigned int*)(page_dir[pd_index] & ~0xFFF);
+    unsigned int* pt = pmm_address(page_dir[pd_index] & ~0xFFF);
     pt[pt_index] = (phys_addr & ~0xFFF) | flags;
     irq_restore(irq_flags);
     return 0;
@@ -91,9 +90,9 @@ int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int
 
 void vmm_free_user_page(unsigned int* pd, unsigned int address) {
     unsigned int index = address >> 22;
-    unsigned int* table = (unsigned int*)(pd[index] & ~0xfffu);
+    unsigned int* table = pmm_address(pd[index] & ~0xfffu);
     unsigned int* entry = &table[(address >> 12) & 1023];
-    void* page = (void*)(*entry & ~0xfffu);
+    void* page = pmm_address(*entry & ~0xfffu);
     *entry = 0;
     asm volatile("invlpg (%0)" :: "r"(address) : "memory");
     pmm_free_page(page);
@@ -117,14 +116,12 @@ unsigned int* create_address_space(void) {
         new_pd[i] = 0x02; // Not present, R/W, supervisor
     }
     
-    // Copy kernel PDEs (first 128MB = 32 PDEs)
-    for (int i = 0; i < 32; i++) {
+    for (unsigned int i = 0; i < USER_IMAGE_BASE >> 22; i++) {
         new_pd[i] = kernel_page_dir[i];
     }
     
-    // Share the framebuffer and NIC windows into every address space so kernel
-    // console output (which runs on the process's CR3) can draw.
-    for (unsigned int i = FB_PDE_START; i < DEVICE_PDE_END; i++) {
+    // Share high RAM, the framebuffer and NIC windows with every process.
+    for (unsigned int i = HIGH_RAM_BASE >> 22; i < DEVICE_PDE_END; i++) {
         if (kernel_page_dir[i] & PAGE_PRESENT) new_pd[i] = kernel_page_dir[i] & ~PAGE_USER;
     }
     
@@ -137,44 +134,76 @@ static void copy_page(void* dest, const void* src) {
     asm volatile("rep movsl" : "+D"(dest), "+S"(src), "+c"(words) :: "memory");
 }
 
-unsigned int* clone_address_space(const unsigned int* current_pd,
+unsigned int* clone_address_space(unsigned int* current_pd,
                                   const volatile unsigned int* pending_signals) {
     if (*pending_signals) return NULL;
     unsigned int* new_pd = create_address_space();
     if (!new_pd) return NULL;
 
     for (unsigned int i = USER_IMAGE_BASE >> 22; i < USER_STACK_TOP >> 22; i++) {
-        if (current_pd[i] & PAGE_PRESENT) {
-            const unsigned int* parent_pt = (const unsigned int*)(current_pd[i] & ~0xFFF);
-            unsigned int* new_pt = pmm_alloc_page();
-            if (!new_pt) goto discard;
-            new_pd[i] = ((unsigned int)new_pt) | (current_pd[i] & 0xFFF);
+        if (!(current_pd[i] & PAGE_PRESENT)) continue;
+        if (*pending_signals) goto discard;
+        unsigned int* parent_pt = pmm_address(current_pd[i] & ~0xfffu);
+        unsigned int* new_pt = pmm_alloc_page();
+        if (!new_pt) goto discard;
+        new_pd[i] = pmm_physical(new_pt) | (current_pd[i] & 0xfffu);
 
-            for (int j = 0; j < 1024; j++) {
-                if (!(parent_pt[j] & PAGE_PRESENT)) continue;
-                // A task can receive a terminating signal while preempted here.
-                if (*pending_signals) goto discard;
-                void* page = pmm_alloc_page();
-                if (!page) goto discard;
-                new_pt[j] = (unsigned int)page | (parent_pt[j] & 0xFFF);
-                copy_page(page, (const void*)(parent_pt[j] & ~0xFFF));
+        for (unsigned int j = 0; j < 1024; j++) {
+            unsigned int entry = parent_pt[j];
+            if (!(entry & PAGE_PRESENT)) continue;
+            pmm_retain_page(pmm_address(entry & ~0xfffu));
+            if (entry & PAGE_WRITE) {
+                entry = (entry & ~PAGE_WRITE) | PAGE_COW;
+                parent_pt[j] = entry;
+                unsigned int address = (i << 22) | (j << 12);
+                asm volatile("invlpg (%0)" :: "r"(address) : "memory");
             }
+            new_pt[j] = entry;
         }
     }
     return new_pd;
 
 discard:
+    // Any parent entries converted before failure can become writable again
+    // on demand. Dropping the child here releases all of its references.
     destroy_address_space(new_pd);
     return NULL;
 }
 
+int vmm_resolve_cow(unsigned int* pd, unsigned int address) {
+    unsigned int flags = irq_save();
+    unsigned int pde = pd[address >> 22];
+    int result = -1;
+    if ((pde & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) goto done;
+    unsigned int* pt = pmm_address(pde & ~0xfffu);
+    unsigned int* entry = &pt[(address >> 12) & 1023];
+    if ((*entry & (PAGE_PRESENT | PAGE_USER | PAGE_COW)) !=
+        (PAGE_PRESENT | PAGE_USER | PAGE_COW)) goto done;
+
+    void* original = pmm_address(*entry & ~0xfffu);
+    if (pmm_page_is_shared(original)) {
+        void* page = pmm_alloc_page();
+        if (!page) goto done;
+        copy_page(page, original);
+        *entry = pmm_physical(page) | (*entry & 0xfffu);
+        pmm_free_page(original);
+    }
+    *entry = (*entry & ~PAGE_COW) | PAGE_WRITE;
+    asm volatile("invlpg (%0)" :: "r"(address) : "memory");
+    result = 0;
+
+done:
+    irq_restore(flags);
+    return result;
+}
+
 void destroy_address_space(unsigned int* pd) {
     if (!pd) return;
-    for (unsigned int i = USER_IMAGE_BASE >> 22; i < 1024; i++) {
-        if (pde_is_device_shared(i) || !(pd[i] & PAGE_PRESENT)) continue;
-        unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
+    for (unsigned int i = USER_IMAGE_BASE >> 22; i < USER_STACK_TOP >> 22; i++) {
+        if (!(pd[i] & PAGE_PRESENT)) continue;
+        unsigned int* pt = pmm_address(pd[i] & ~0xFFF);
         for (int j = 0; j < 1024; j++) {
-            if (pt[j] & PAGE_PRESENT) pmm_free_page((void*)(pt[j] & ~0xFFF));
+            if (pt[j] & PAGE_PRESENT) pmm_free_page(pmm_address(pt[j] & ~0xFFF));
         }
         pmm_free_page(pt);
     }
@@ -187,7 +216,7 @@ void vmm_unmap_page(unsigned int virt_addr) {
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
     
     if (kernel_page_dir[pd_index] & PAGE_PRESENT) {
-        unsigned int* pt = (unsigned int*)(kernel_page_dir[pd_index] & ~0xFFF);
+        unsigned int* pt = pmm_address(kernel_page_dir[pd_index] & ~0xFFF);
         pt[pt_index] = 0;
         // Invalidate Translation Lookaside Buffer
         asm volatile("invlpg (%0)" :: "r"(virt_addr) : "memory");
@@ -210,6 +239,8 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
     // Error code bit 2 (U/S) set means the fault originates from ring 3:
     // terminate only the offending process instead of the whole system.
     if ((error_code & 0x4) && current_task && current_task->page_dir) {
+        if ((error_code & 0xf) == 0x7 &&
+            vmm_resolve_cow(current_task->page_dir, faulting_address) == 0) return;
         serial_write("\nPAGE FAULT in user process! pid=");
         serial_print_dec(current_task->id);
         serial_write(" addr=0x");

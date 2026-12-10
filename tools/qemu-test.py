@@ -13,7 +13,7 @@ from net_faults import frame_faults
 from net_test_peer import network_peers
 
 
-def boot(command, mode, marker, disk_options, timeout):
+def boot(command, mode, marker, disk_options, timeout, extra_markers=()):
     result = subprocess.run(
         command + ["-append", mode] + disk_options, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=timeout,
@@ -21,8 +21,11 @@ def boot(command, mode, marker, disk_options, timeout):
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.buffer.flush()
     # isa-debug-exit encodes success (0x10) as (0x10 << 1) | 1.
-    if result.returncode != 33 or marker.encode() not in result.stdout.splitlines():
-        raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}, expected {marker}")
+    lines = result.stdout.splitlines()
+    missing = [expected for expected in (marker, *extra_markers) if expected.encode() not in lines]
+    if result.returncode != 33 or missing:
+        detail = f", missing {', '.join(missing)}" if missing else ""
+        raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}{detail}")
 
 
 def tty_test(command, image, timeout):
@@ -75,6 +78,7 @@ def main():
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
     mode, marker = {
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
@@ -90,7 +94,7 @@ def main():
     network_test = stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-i386", "-display", "none", "-no-reboot",
+        "qemu-system-i386", "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-device", "e1000,netdev=u0", "-netdev", network,
         "-kernel", args.kernel,
@@ -107,8 +111,9 @@ def main():
                 if disk_faults or args.test == "filetests" else nullcontext((["-hda", args.image], None, None)))
         if not disk_faults:
             command.append("-snapshot")
+        upper_ram = ("[PASS] memory/above-128m",) if args.test == "alltests" and args.memory >= 160 else ()
         with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
-            boot(command, mode, marker, disk_options + fault_options, args.timeout)
+            boot(command, mode, marker, disk_options + fault_options, args.timeout, upper_ram)
             if remount:
                 check_disk()
                 boot(command, "diskremount", marker, remount, args.timeout)

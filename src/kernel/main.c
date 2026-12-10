@@ -61,7 +61,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     asm volatile("sti" ::: "memory");
     memory_init(mbi);
     paging_init();
-    gdt_install_double_fault_handler((unsigned int)kernel_page_dir);
+    gdt_install_double_fault_handler(pmm_physical(kernel_page_dir));
     serial_write("entire: paging enabled\n");
     if (fb_init()) {
         vga_enable_framebuffer();

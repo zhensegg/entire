@@ -176,7 +176,7 @@ int e1000_init(void) {
     reg_write(REG_CTRL, CTRL_SLU | (1u << 6) | 0x1);   // link up
     reg_write(REG_CTRL, CTRL_SLU | 0x1);       // full duplex, link up
 
-    // Allocate RX/TX rings and buffers (identity-mapped DMA memory).
+    // Allocate RX/TX rings and buffers (DMA memory).
     rx_ring = (struct rx_desc*)pmm_alloc_page();
     tx_ring = (struct tx_desc*)pmm_alloc_page();
     if (!rx_ring || !tx_ring) {
@@ -186,18 +186,18 @@ int e1000_init(void) {
     for (int i = 0; i < E1000_RX_DESC_COUNT; i++) {
         rx_buffers[i] = (unsigned int)pmm_alloc_page();
         if (!rx_buffers[i]) return -1;
-        rx_ring[i].addr = rx_buffers[i];
+        rx_ring[i].addr = pmm_physical((void*)rx_buffers[i]);
         rx_ring[i].status = 0;
     }
     for (int i = 0; i < E1000_TX_DESC_COUNT; i++) {
         tx_buffers[i] = (unsigned int)pmm_alloc_page();
         if (!tx_buffers[i]) return -1;
-        tx_ring[i].addr = tx_buffers[i];
+        tx_ring[i].addr = pmm_physical((void*)tx_buffers[i]);
         tx_ring[i].status = 0;
     }
 
     // RX ring config
-    reg_write(REG_RDBAL, (unsigned int)rx_ring);
+    reg_write(REG_RDBAL, pmm_physical(rx_ring));
     reg_write(REG_RDBAH, 0);
     reg_write(REG_RDLEN, E1000_RX_DESC_COUNT * 16);
     reg_write(REG_RDH, 0);
@@ -205,7 +205,7 @@ int e1000_init(void) {
     reg_write(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
     // TX ring config
-    reg_write(REG_TDBAL, (unsigned int)tx_ring);
+    reg_write(REG_TDBAL, pmm_physical(tx_ring));
     reg_write(REG_TDBAH, 0);
     reg_write(REG_TDLEN, E1000_TX_DESC_COUNT * 16);
     reg_write(REG_TDH, 0);
@@ -250,7 +250,7 @@ void e1000_poll(void) {
         // Accept only whole frames and drop overlong ones.
         if ((d->status & RX_DESC_EOP) && len > 0 && len <= E1000_RING_BUFSIZE) {
             extern int net_queue_rx(const unsigned char* data, unsigned int len);
-            if (net_queue_rx((const unsigned char*)(unsigned int)(d->addr >> 0), len) == 0) {
+            if (net_queue_rx((const unsigned char*)rx_buffers[rx_next], len) == 0) {
                 taken++;
             }
         }

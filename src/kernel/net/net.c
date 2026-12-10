@@ -378,7 +378,7 @@ static unsigned int last_tick = 0;
 void net_update(void) {
     if (!net_enabled) return;
     unsigned int now = get_ticks();
-    if (now - last_tick >= 50) {   // every 500ms
+    if (now != last_tick) {
         last_tick = now;
         extern void tcp_tick(unsigned int now);
         unsigned int flags = irq_save();

@@ -4,6 +4,7 @@
 #include "kernel.h"
 
 int validate_user_buffer(const void* ptr, unsigned int size, int writable);
+int prepare_user_write(void* ptr, unsigned int size);
 
 // Software-saved registers followed by the hardware interrupt frame.
 // The final two fields are present only when entering from ring 3.

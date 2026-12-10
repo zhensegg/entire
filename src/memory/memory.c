@@ -2,10 +2,11 @@
 #include "paging.h"
 #include "../kernel/kernel.h"
 
-#define PAGE_SIZE 4096
-#define MAX_BITMAP_SIZE (128 * 1024 * 1024 / PAGE_SIZE / 32) // Maximum of 128MB supported for bitmap size
+#define MAX_PAGES (PHYS_RAM_LIMIT / PAGE_SIZE)
+#define MAX_BITMAP_SIZE (MAX_PAGES / 32)
 
 static unsigned int bitmap[MAX_BITMAP_SIZE];
+static unsigned int references[MAX_PAGES];
 static size_t total_memory = 16 * 1024 * 1024; // Default size is 16MB
 static size_t used_memory = 0;
 static size_t bitmap_size = (16 * 1024 * 1024) / PAGE_SIZE;
@@ -27,13 +28,13 @@ static void memory_reserve_range(unsigned int start, unsigned int end) {
 
 void memory_init(struct multiboot_info* mbi) {
     if (mbi && (mbi->flags & 1)) {
-        // mbi->mem_upper is in KB and starts at 1MB
-        total_memory = (mbi->mem_upper * 1024) + (1024 * 1024);
+        // Multiboot reports contiguous upper memory in KiB from 1 MiB.
+        unsigned int upper_kib = mbi->mem_upper;
+        if (upper_kib > PHYS_RAM_LIMIT / 1024 - 1024)
+            upper_kib = PHYS_RAM_LIMIT / 1024 - 1024;
+        total_memory = (upper_kib + 1024) * 1024;
     }
     bitmap_size = total_memory / PAGE_SIZE;
-    if (bitmap_size > MAX_BITMAP_SIZE * 32) {
-        bitmap_size = MAX_BITMAP_SIZE * 32;
-    }
     total_memory = bitmap_size * PAGE_SIZE;
 
     for (size_t i = 0; i < MAX_BITMAP_SIZE; i++) {
@@ -44,11 +45,7 @@ void memory_init(struct multiboot_info* mbi) {
     unsigned int end_addr = (unsigned int)&kernel_end;
     end_addr = (end_addr + 0xFFF) & ~0xFFF;
     
-    for (unsigned int addr = 0; addr < end_addr; addr += PAGE_SIZE) {
-        unsigned int page = addr / PAGE_SIZE;
-        bitmap[page / 32] |= (1u << (page % 32));
-        used_memory += PAGE_SIZE;
-    }
+    memory_reserve_range(0, end_addr - 1);
 
     // Reserve the multiboot structures: without this the allocator hands
     // their pages out and zeroes/overwrites them during early boot, which
@@ -85,11 +82,12 @@ void* pmm_alloc_page(void) {
         return NULL;
     }
     bitmap[first_free_word] |= 1u << bit;
+    references[page] = 1;
     used_memory += PAGE_SIZE;
     irq_restore(flags);
 
     // The frame is private as soon as its bit is set.
-    void* ptr = (void*)(page * PAGE_SIZE);
+    void* ptr = pmm_address(page * PAGE_SIZE);
     clear_pages(ptr, 1);
     return ptr;
 }
@@ -101,16 +99,18 @@ void* pmm_alloc_pages(unsigned int count) {
     unsigned int start = 0;
     unsigned int run = 0;
     for (size_t i = first_free_word * 32; i < bitmap_size; i++) {
+        if (i == USER_IMAGE_BASE / PAGE_SIZE) run = 0;
         if ((bitmap[i / 32] & (1u << (i % 32))) == 0) {
             if (run == 0) start = i;
             run++;
             if (run == count) {
                 for (unsigned int p = start; p < start + count; p++) {
                     bitmap[p / 32] |= (1u << (p % 32));
+                    references[p] = 1;
                     used_memory += PAGE_SIZE;
                 }
                 irq_restore(flags);
-                void* ptr = (void*)(start * PAGE_SIZE);
+                void* ptr = pmm_address(start * PAGE_SIZE);
                 clear_pages(ptr, count);
                 return ptr;
             }
@@ -123,7 +123,7 @@ void* pmm_alloc_pages(unsigned int count) {
 }
 
 void pmm_free_page(void* ptr) {
-    unsigned int addr = (unsigned int)ptr;
+    unsigned int addr = pmm_physical(ptr);
     if (addr % PAGE_SIZE != 0 || addr < (unsigned int)&kernel_end) return;
     
     unsigned int page = addr / PAGE_SIZE;
@@ -131,13 +131,24 @@ void pmm_free_page(void* ptr) {
         unsigned int flags = irq_save();
         size_t word = page / 32;
         size_t bit = page % 32;
-        if (bitmap[word] & (1u << bit)) {
+        if (references[page] && --references[page] == 0) {
             bitmap[word] &= ~(1u << bit);
             used_memory -= PAGE_SIZE;
             if (word < first_free_word) first_free_word = word;
         }
         irq_restore(flags);
     }
+}
+
+void pmm_retain_page(void* ptr) {
+    unsigned int flags = irq_save();
+    references[pmm_physical(ptr) / PAGE_SIZE]++;
+    irq_restore(flags);
+}
+
+int pmm_page_is_shared(void* ptr) {
+    // Callers hold interrupts disabled until the mapping has been updated.
+    return references[pmm_physical(ptr) / PAGE_SIZE] > 1;
 }
 
 struct block_header {
@@ -186,13 +197,14 @@ void* kmalloc(size_t size) {
         size_t total_size = size + sizeof(struct block_header);
         size_t pages_needed = (total_size + PAGE_SIZE - 1) / PAGE_SIZE;
         
-        // Allocate contiguous physical pages; relies on identity mapping
+        // Allocate contiguous physical pages in a single direct-map range.
         // Implements a simple loop to find N contiguous bits in the bitmap
         
         unsigned int start_page = 0;
         unsigned int count = 0;
         
         for (size_t i = first_free_word * 32; i < bitmap_size; i++) {
+            if (i == USER_IMAGE_BASE / PAGE_SIZE) count = 0;
             size_t word = i / 32;
             size_t bit = i % 32;
             if ((bitmap[word] & (1u << bit)) == 0) {
@@ -208,13 +220,9 @@ void* kmalloc(size_t size) {
             for (size_t i = start_page; i < start_page + pages_needed; i++) {
                 bitmap[i / 32] |= (1u << (i % 32));
                 used_memory += PAGE_SIZE;
-                unsigned int phys = i * PAGE_SIZE;
-                // Ensure it's mapped in the kernel page directory if it's beyond 16MB
-                if (phys >= 0x01000000) {
-                    vmm_map_page(phys, phys, PAGE_PRESENT | PAGE_WRITE);
-                }
+                references[i] = 1;
             }
-            struct block_header* new_block = (struct block_header*)(start_page * PAGE_SIZE);
+            struct block_header* new_block = pmm_address(start_page * PAGE_SIZE);
             new_block->size = (pages_needed * PAGE_SIZE) - sizeof(struct block_header);
             new_block->is_free = 0;
             new_block->next = NULL;

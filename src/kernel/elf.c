@@ -23,7 +23,7 @@ static int prepare_pages(unsigned int* pd, unsigned int start, unsigned int end)
         }
         void* page = pmm_alloc_page();
         if (!page) return -1;
-        if (vmm_map_page_ex(pd, addr, (unsigned int)page, PAGE_PRESENT | PAGE_USER | PAGE_WRITE) < 0) {
+        if (vmm_map_page_ex(pd, addr, pmm_physical(page), PAGE_PRESENT | PAGE_USER | PAGE_WRITE) < 0) {
             pmm_free_page(page);
             return -1;
         }
@@ -161,7 +161,7 @@ int elf_load(const char* filename) {
     // window must be non-preemptible.
     fs_lock_disk();
     unsigned int irq_flags = irq_save();
-    asm volatile("mov %0, %%cr3" :: "r"(new_pd) : "memory");
+    asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(new_pd)) : "memory");
     
     if (read_segments(fd, &ehdr, phdrs) < 0) {
         asm volatile("mov %0, %%cr3" :: "r"(current_pd) : "memory");
@@ -285,9 +285,9 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     fs_lock_disk();
     unsigned int irq_flags = irq_save();
     
-    asm volatile("mov %0, %%cr3" :: "r"(new_pd) : "memory");
+    asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(new_pd)) : "memory");
     if (read_segments(fd, &ehdr, phdrs) < 0) {
-        asm volatile("mov %0, %%cr3" :: "r"(old_pd) : "memory");
+        asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(old_pd)) : "memory");
         fs_unlock_disk();
         irq_restore(irq_flags);
         destroy_address_space(new_pd);

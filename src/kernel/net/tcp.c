@@ -4,13 +4,12 @@
 #include "../../drivers/pit/pit.h"
 #include "../../lib/lib.h"
 
-// Simplified TCP (RFC 793 flavour) built around stop-and-wait transmission:
-// at most one segment is in flight per connection, retransmitted on a fixed
-// 500ms timeout. It is fully capable of passing SLIRP-mediated HTTP/echo
-// traffic, which is what the /net filesystem exercises.
-
-#define TCP_MSS 1460
-#define TCP_RTO_TICKS 50          // 500ms at 100Hz
+#define TCP_MSS 1460u
+#define TCP_DEFAULT_PEER_MSS 536u
+#define TCP_RTO_INITIAL PIT_TICKS_PER_SECOND
+#define TCP_RTO_MIN (PIT_TICKS_PER_SECOND / 5)
+#define TCP_RTO_MAX (4 * PIT_TICKS_PER_SECOND)
+#define TCP_RELEASE_TIMEOUT (30 * PIT_TICKS_PER_SECOND)
 
 struct tcp_conn {
     int in_use;
@@ -21,8 +20,16 @@ struct tcp_conn {
     unsigned int peer_ip;
     unsigned int peer_port;
     unsigned int iss;
-    unsigned int irs;
-    unsigned int snd_una;
+    unsigned int snd_una;     // first unacknowledged byte
+    unsigned int snd_nxt;     // one past the highest sequence number sent
+    unsigned int tx_cursor;   // may rewind on retransmission
+    unsigned int snd_wnd;
+    unsigned int wnd_seq;
+    unsigned int wnd_ack;
+    unsigned int mss;
+    unsigned int cwnd;
+    unsigned int ssthresh;
+    unsigned int cwnd_acked;
     unsigned int rcv_nxt;
 
     // send queue: unsent + unacked bytes; byte seq S lives at queue offset S - snd_una
@@ -30,12 +37,14 @@ struct tcp_conn {
     unsigned int sq_front;
     unsigned int sq_len;
 
-    // in-flight segment (SYN or data; FIN is tracked separately)
-    int tx_active;
-    unsigned int tx_seq;
-    unsigned int tx_len;
     unsigned int tx_sent_tick;
-    int tx_retries;
+    unsigned int tx_retries;
+    unsigned int rto;
+    unsigned int srtt;        // 8 times the smoothed RTT, in ticks
+    unsigned int rttvar;      // 4 times the smoothed RTT variation
+    unsigned int rtt_end;
+    unsigned int rtt_start;
+    int rtt_pending;
 
     // receive queue (byte stream)
     unsigned char rq[TCP_RX_SIZE];
@@ -89,20 +98,26 @@ static void q_read(const unsigned char* q, unsigned int front, unsigned int size
 static int tcp_send_seg(struct tcp_conn* c, unsigned int flags, unsigned int seq,
                         unsigned int ack, const unsigned char* payload, unsigned int plen,
                         int can_sleep) {
-    if (plen > TCP_MSS + 1) return -1;
-    unsigned char seg[1508];
+    if (plen > TCP_MSS) return -1;
+    unsigned char seg[20 + TCP_MSS];
+    unsigned int header_len = (flags & 0x02) ? 24 : 20;
     net_put16(seg + 0, (unsigned short)c->local_port);
     net_put16(seg + 2, (unsigned short)c->peer_port);
     net_put32(seg + 4, seq);
     net_put32(seg + 8, ack);
-    seg[12] = 0x50;                    // data offset 5, reserved
+    seg[12] = (unsigned char)((header_len / 4) << 4);
     seg[13] = (unsigned char)flags;
     net_put16(seg + 14, TCP_RX_SIZE - c->rq_len);
     net_put16(seg + 16, 0);            // checksum placeholder
     net_put16(seg + 18, 0);            // urgent
-    if (plen) memcpy(seg + 20, payload, plen);
+    if (header_len == 24) {
+        seg[20] = 2;  // Maximum Segment Size option
+        seg[21] = 4;
+        net_put16(seg + 22, TCP_MSS);
+    }
+    if (plen) memcpy(seg + header_len, payload, plen);
 
-    unsigned int seglen = 20 + plen;
+    unsigned int seglen = header_len + plen;
     unsigned char pseudo[12];
     net_put32(pseudo + 0, net_ip);
     net_put32(pseudo + 4, c->peer_ip);
@@ -119,36 +134,95 @@ static int tcp_send_seg(struct tcp_conn* c, unsigned int flags, unsigned int seq
     return (int)plen;
 }
 
-static void tcp_start_tx(struct tcp_conn* c, unsigned int seq, unsigned int len) {
-    c->tx_active = 1;
-    c->tx_seq = seq;
-    c->tx_len = len;
-    c->tx_sent_tick = get_ticks();
-    c->tx_retries = 0;
+static unsigned int minimum(unsigned int a, unsigned int b) {
+    return a < b ? a : b;
 }
 
-// Send queued data / FIN. When called from interrupt context can_sleep must
-// be 0; segments that would require ARP resolution are simply left queued.
-static void tcp_push(struct tcp_conn* c, int can_sleep) {
-    while (c->in_use && (c->state == TCP_ESTAB || c->state == TCP_CLOSE_WAIT) && !c->tx_active && c->sq_len > 0) {
-        unsigned int n = c->sq_len > TCP_MSS ? TCP_MSS : c->sq_len;
-        unsigned char tmp[TCP_MSS];
-        q_read(c->sq, c->sq_front, TCP_TX_SIZE, 0, n, tmp);
-        if (tcp_send_seg(c, 0x18, c->snd_una, c->rcv_nxt, tmp, n, can_sleep) < 0) return;
-        tcp_start_tx(c, c->snd_una, n);
+static int seq_before(unsigned int a, unsigned int b) {
+    return (int)(a - b) < 0;
+}
+
+static void tcp_record_tx(struct tcp_conn* c, unsigned int end) {
+    if (c->snd_nxt == c->snd_una) {
+        c->tx_sent_tick = get_ticks();
+        c->rtt_start = c->tx_sent_tick;
+        c->rtt_end = end;
+        c->rtt_pending = 1;
     }
-    if (c->in_use && !c->tx_active && c->sq_len == 0 && c->fin_sent == 1) {
-        if (tcp_send_seg(c, 0x11, c->snd_una, c->rcv_nxt, NULL, 0, can_sleep) < 0) return;
-        tcp_start_tx(c, c->snd_una, 1);
+    c->tx_cursor = end;
+    if (seq_before(c->snd_nxt, end)) c->snd_nxt = end;
+}
+
+static void tcp_sample_rtt(struct tcp_conn* c, unsigned int now) {
+    unsigned int sample = now - c->rtt_start;
+    if (!sample) sample = 1;
+    if (!c->srtt) {
+        c->srtt = sample * 8;
+        c->rttvar = sample * 2;
+    } else {
+        int error = (int)sample - (int)(c->srtt / 8);
+        c->srtt += error;
+        if (error < 0) error = -error;
+        c->rttvar = c->rttvar - c->rttvar / 4 + error;
+    }
+    unsigned int rto = c->srtt / 8 + c->rttvar;
+    c->rto = minimum(TCP_RTO_MAX, rto < TCP_RTO_MIN ? TCP_RTO_MIN : rto);
+    c->rtt_pending = 0;
+}
+
+static void tcp_init_window(struct tcp_conn* c, const unsigned char* seg, unsigned int hdr) {
+    c->mss = TCP_DEFAULT_PEER_MSS;
+    for (unsigned int offset = 20; offset < hdr;) {
+        unsigned int option = seg[offset++];
+        if (!option) break;
+        if (option == 1) continue;
+        if (offset >= hdr || seg[offset] < 2 || seg[offset] - 1u > hdr - offset) break;
+        if (option == 2 && seg[offset] == 4) {
+            unsigned int offered = net_get16(seg + offset + 1);
+            if (offered) c->mss = minimum(TCP_MSS, offered);
+            break;
+        }
+        offset += seg[offset] - 1;
+    }
+    c->snd_wnd = net_get16(seg + 14);
+    c->wnd_seq = net_get32(seg + 4);
+    c->wnd_ack = c->snd_una;
+    c->cwnd = minimum(TCP_TX_SIZE, 4 * c->mss);
+    c->ssthresh = TCP_TX_SIZE;
+    c->cwnd_acked = 0;
+}
+
+static int tcp_can_send_data(const struct tcp_conn* c) {
+    return c->state == TCP_ESTAB || c->state == TCP_CLOSE_WAIT;
+}
+
+static int tcp_send_data(struct tcp_conn* c, unsigned int offset, unsigned int n) {
+    unsigned char tmp[TCP_MSS];
+    q_read(c->sq, c->sq_front, TCP_TX_SIZE, offset, n, tmp);
+    return tcp_send_seg(c, 0x18, c->snd_una + offset, c->rcv_nxt, tmp, n, 0);
+}
+
+// Fill the smaller of the advertised window and the congestion window.
+static void tcp_push(struct tcp_conn* c) {
+    if (!c->in_use || !tcp_can_send_data(c)) return;
+    unsigned int limit = minimum(c->sq_len, minimum(c->snd_wnd, c->cwnd));
+    unsigned int offset = c->tx_cursor - c->snd_una;
+    while (offset < limit) {
+        unsigned int n = minimum(c->mss, limit - offset);
+        if (tcp_send_data(c, offset, n) < 0) return;
+        offset += n;
+        tcp_record_tx(c, c->snd_una + offset);
+    }
+    if (!c->sq_len && c->fin_sent == 1) {
+        if (tcp_send_seg(c, 0x11, c->snd_nxt, c->rcv_nxt, NULL, 0, 0) < 0) return;
+        tcp_record_tx(c, c->snd_nxt + 1);
         c->fin_sent = 2;
-        if (c->state == TCP_ESTAB) c->state = TCP_FIN_WAIT_1;
-        else if (c->state == TCP_CLOSE_WAIT) c->state = TCP_LAST_ACK;
-        else if (c->state == TCP_FIN_WAIT_2) c->state = TCP_CLOSING;
+        c->state = c->state == TCP_ESTAB ? TCP_FIN_WAIT_1 : TCP_LAST_ACK;
     }
 }
 
-static void tcp_send_ack(struct tcp_conn* c, int can_sleep) {
-    tcp_send_seg(c, 0x10, c->snd_una, c->rcv_nxt, NULL, 0, can_sleep);
+static void tcp_send_ack(struct tcp_conn* c) {
+    tcp_send_seg(c, 0x10, c->snd_nxt, c->rcv_nxt, NULL, 0, 0);
 }
 
 // ---- public socket API ----
@@ -167,13 +241,17 @@ int tcp_open(int* id) {
             c->sq_len = 0;
             c->rq_front = 0;
             c->rq_len = 0;
-            c->tx_active = 0;
+            c->tx_retries = 0;
+            c->tx_sent_tick = get_ticks();
+            c->rto = TCP_RTO_INITIAL;
+            c->srtt = c->rttvar = 0;
+            c->rtt_pending = 0;
             c->fin_sent = 0;
             c->remote_fin = 0;
             c->errored = 0;
             tcp_rand = tcp_rand * 1103515245u + 12345u;
             c->iss = (tcp_rand ^ (unsigned int)(i + 1) * 0x9E3779B9u) & 0x7FFFFFFF;
-            c->snd_una = c->iss;
+            c->snd_una = c->snd_nxt = c->tx_cursor = c->iss;
             c->rcv_nxt = 0;
             *id = i;
             return 0;
@@ -197,12 +275,12 @@ static int connect_peer(int id, unsigned int ip, unsigned int port, int blocking
     if (!c || c->state != TCP_FREE || c->errored) return -1;
     c->peer_ip = ip;
     c->peer_port = port;
-    c->snd_una = c->iss;
+    c->snd_una = c->snd_nxt = c->tx_cursor = c->iss;
     c->rcv_nxt = 0;
     int result = tcp_send_seg(c, 0x02, c->iss, 0, NULL, 0, blocking);
     if (result < 0) return result;
     c->state = TCP_SYN_SENT;
-    tcp_start_tx(c, c->iss, 1);
+    tcp_record_tx(c, c->iss + 1);
     return 0;
 }
 
@@ -221,18 +299,16 @@ int tcp_state(int id) {
 
 int tcp_send(int id, const void* data, int len) {
     struct tcp_conn* c = tcp_find(id);
-    if (!c) return -1;
-    if (c->state != TCP_ESTAB && c->state != TCP_CLOSE_WAIT) return -1;
-    if (len < 0) return -1;
+    if (!c || !tcp_can_send_data(c) || c->fin_sent || len < 0) return -1;
     if (q_push(c->sq, &c->sq_front, &c->sq_len, TCP_TX_SIZE,
                (const unsigned char*)data, (unsigned int)len) < 0) return -1;
-    tcp_push(c, 0);
+    tcp_push(c);
     return len;
 }
 
 int tcp_try_send(int id, const void* data, int len) {
     struct tcp_conn* c = tcp_find(id);
-    if (!c || c->errored || c->fin_sent) return -1;
+    if (!c || c->errored || c->fin_sent || len < 0) return -1;
     if (c->state == TCP_SYN_SENT || c->state == TCP_SYN_RCVD) return FS_IO_WOULD_BLOCK;
     if (c->state != TCP_ESTAB && c->state != TCP_CLOSE_WAIT) return -1;
     unsigned int room = TCP_TX_SIZE - c->sq_len;
@@ -243,14 +319,14 @@ int tcp_try_send(int id, const void* data, int len) {
 
 int tcp_recv(int id, void* data, int len) {
     struct tcp_conn* c = tcp_find(id);
-    if (!c) return -1;
+    if (!c || len < 0) return -1;
     if (c->rq_len > 0) {
         unsigned int n = c->rq_len;
         if ((unsigned int)len < n) n = (unsigned int)len;
         q_read(c->rq, c->rq_front, TCP_RX_SIZE, 0, n, (unsigned char*)data);
         unsigned int previous_room = TCP_RX_SIZE - c->rq_len;
         q_drop(c->rq, &c->rq_front, &c->rq_len, TCP_RX_SIZE, n);
-        if (previous_room < TCP_MSS && n > 0) tcp_send_ack(c, 0);
+        if (previous_room < TCP_MSS && n > 0) tcp_send_ack(c);
         return (int)n;
     }
     if (c->remote_fin || c->errored) return 0;   // EOF
@@ -270,7 +346,7 @@ int tcp_close(int id) {
         case TCP_ESTAB:
         case TCP_CLOSE_WAIT:
             c->fin_sent = 1;
-            tcp_push(c, 0);
+            tcp_push(c);
             break;
         case TCP_FIN_WAIT_1:
         case TCP_FIN_WAIT_2:
@@ -313,10 +389,50 @@ void* tcp_sleep_obj(int id) {
 static void tcp_free(struct tcp_conn* c) {
     if (!c->in_use) return;
     c->state = TCP_FREE;
-    c->tx_active = 0;
     c->errored = 1;
     if (c->released) c->in_use = 0;
     wakeup_tasks_waiting_for_io(c);
+}
+
+static int tcp_acknowledge(struct tcp_conn* c, unsigned int seq, unsigned int ack,
+                           unsigned int window) {
+    unsigned int advanced = ack - c->snd_una;
+    if (advanced > c->snd_nxt - c->snd_una) return 0;
+    if (seq_before(c->wnd_seq, seq) ||
+        (c->wnd_seq == seq && !seq_before(ack, c->wnd_ack))) {
+        if (!c->snd_wnd && window && !advanced && c->snd_una != c->snd_nxt) {
+            // The peer may have rejected our probe while its window was closed.
+            c->tx_cursor = c->snd_una;
+            c->tx_sent_tick = get_ticks();
+            c->tx_retries = 0;
+            c->rtt_pending = 0;
+        }
+        c->snd_wnd = window;
+        c->wnd_seq = seq;
+        c->wnd_ack = ack;
+    }
+    if (!advanced) return 0;
+
+    unsigned int now = get_ticks();
+    if (c->rtt_pending && !seq_before(ack, c->rtt_end)) tcp_sample_rtt(c, now);
+    c->tx_sent_tick = now;
+    c->tx_retries = 0;
+    if (seq_before(c->tx_cursor, ack)) c->tx_cursor = ack;
+    c->snd_una = ack;
+
+    unsigned int bytes = minimum(advanced, c->sq_len);
+    q_drop(c->sq, &c->sq_front, &c->sq_len, TCP_TX_SIZE, bytes);
+    if (c->cwnd < c->ssthresh) {
+        c->cwnd = minimum(TCP_TX_SIZE, c->cwnd + minimum(bytes, c->mss));
+    } else if (c->cwnd < TCP_TX_SIZE) {
+        c->cwnd_acked += bytes;
+        if (c->cwnd_acked >= c->cwnd) {
+            c->cwnd_acked -= c->cwnd;
+            c->cwnd = minimum(TCP_TX_SIZE, c->cwnd + c->mss);
+        }
+    }
+
+    return c->fin_sent == 2 && ack == c->snd_nxt;
 }
 
 void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
@@ -345,70 +461,51 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
             if (flags & 0x02) {      // SYN -> accept onto this conn
                 c->peer_ip = src_ip;
                 c->peer_port = net_get16(seg);
-                c->irs = seg_seq;
                 c->rcv_nxt = seg_seq + 1;
                 c->state = TCP_SYN_RCVD;
                 tcp_rand = tcp_rand * 69069u + 1u;
                 c->iss = (tcp_rand ^ ((unsigned int)i << 20)) & 0x7FFFFFFF;
-                c->snd_una = c->iss;
-                if (tcp_send_seg(c, 0x12, c->iss, c->rcv_nxt, NULL, 0, 0) < 0) return;
-                tcp_start_tx(c, c->iss, 1);
+                c->snd_una = c->snd_nxt = c->tx_cursor = c->iss;
+                tcp_init_window(c, seg, hdr);
+                tcp_send_seg(c, 0x12, c->iss, c->rcv_nxt, NULL, 0, 0);
+                tcp_record_tx(c, c->iss + 1);
                 return;
             }
             continue;
         }
 
         if (c->state == TCP_SYN_RCVD) {
-            if ((flags & 0x10) && (seg_ack == c->iss + 1)) {
-                c->snd_una = seg_ack;
-                c->tx_active = 0;
-                c->state = TCP_ESTAB;
-                tcp_send_ack(c, 0);
-            }
-            continue;
-        }
-
-        if (c->state == TCP_SYN_SENT) {
-            if ((flags & 0x02) && (seg_ack == c->iss + 1)) {
-                c->irs = seg_seq;
+            if (!(flags & 0x10) || seg_ack != c->iss + 1 || seg_seq != c->rcv_nxt) return;
+            tcp_acknowledge(c, seg_seq, seg_ack, net_get16(seg + 14));
+            c->state = TCP_ESTAB;
+        } else if (c->state == TCP_SYN_SENT) {
+            if ((flags & 0x12) == 0x12 && seg_ack == c->iss + 1) {
                 c->rcv_nxt = seg_seq + 1;
-                c->snd_una = seg_ack;
-                c->tx_active = 0;
+                tcp_init_window(c, seg, hdr);
+                tcp_acknowledge(c, seg_seq, seg_ack, net_get16(seg + 14));
                 c->state = TCP_ESTAB;
-                if (plen && seg_seq == c->rcv_nxt - 1) {
-                    if (q_push(c->rq, &c->rq_front, &c->rq_len, TCP_RX_SIZE, payload, plen) == 0) {
-                        c->rcv_nxt += plen;
-                        wakeup_tasks_waiting_for_io(c);
-                    }
+                if (plen && q_push(c->rq, &c->rq_front, &c->rq_len,
+                                   TCP_RX_SIZE, payload, plen) == 0) {
+                    c->rcv_nxt += plen;
+                    wakeup_tasks_waiting_for_io(c);
                 }
-                tcp_send_ack(c, 0);
+                tcp_send_ack(c);
             }
             return;
-        }
-
-        // ESTAB / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT / LAST_ACK / CLOSING
-        if (flags & 0x10) {          // ACK
-            unsigned int advanced = seg_ack - c->snd_una;
-            unsigned int outstanding = c->tx_active ? c->tx_len : 0;
-            if (advanced > 0 && advanced <= outstanding) {
-                unsigned int n = advanced;
-                if (n > c->sq_len) n = c->sq_len;
-                q_drop(c->sq, &c->sq_front, &c->sq_len, TCP_TX_SIZE, n);
-                c->snd_una = seg_ack;
-                c->tx_seq = seg_ack;
-                c->tx_len -= advanced;
-                if (!c->tx_len) c->tx_active = 0;
-                c->tx_retries = 0;
-            }
-            if (c->fin_sent == 2 && c->tx_active == 0) {
-                c->fin_sent = 3;
-                if (c->state == TCP_FIN_WAIT_1) c->state = TCP_FIN_WAIT_2;
-                else if (c->state == TCP_LAST_ACK) { tcp_free(c); return; }
-                else if (c->state == TCP_CLOSING) { tcp_free(c); return; }
+        } else if (!(flags & 0x10) || (flags & 0x02) ||
+                   seq_before(c->snd_nxt, seg_ack)) {
+            tcp_send_ack(c);
+            return;
+        } else if (tcp_acknowledge(c, seg_seq, seg_ack, net_get16(seg + 14))) {
+            c->fin_sent = 3;
+            if (c->state == TCP_FIN_WAIT_1) c->state = TCP_FIN_WAIT_2;
+            else if (c->state == TCP_LAST_ACK || c->state == TCP_CLOSING) {
+                tcp_free(c);
+                return;
             }
         }
 
-        if (plen > 0) {
+        if (plen > 0 && !c->remote_fin) {
             unsigned int overlap = c->rcv_nxt - seg_seq;
             if (overlap < plen) {
                 unsigned int count = plen - overlap;
@@ -418,65 +515,85 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
                 c->rcv_nxt += count;
                 if (count) wakeup_tasks_waiting_for_io(c);
             }
-            tcp_send_ack(c, 0);
+            tcp_send_ack(c);
         }
 
-        if ((flags & 0x01) && seg_seq + plen == c->rcv_nxt) {   // FIN
+        if ((flags & 0x01) && !c->remote_fin && seg_seq + plen == c->rcv_nxt) {   // FIN
             c->rcv_nxt += 1;
             c->remote_fin = 1;
-            tcp_send_ack(c, 0);
+            tcp_send_ack(c);
             if (c->state == TCP_ESTAB) c->state = TCP_CLOSE_WAIT;
-            else if (c->state == TCP_FIN_WAIT_1 || c->state == TCP_FIN_WAIT_2) {
+            else if (c->state == TCP_FIN_WAIT_1) c->state = TCP_CLOSING;
+            else if (c->state == TCP_FIN_WAIT_2) {
                 tcp_free(c);
                 return;
             }
             wakeup_tasks_waiting_for_io(c);
+        } else if (flags & 0x01) {
+            tcp_send_ack(c);
         }
 
-        if (!c->tx_active && c->sq_len > 0) {
-            tcp_push(c, 0);   // interrupt context: never sleep
-        }
+        tcp_push(c);
         return;
     }
 }
 
-// ---- periodic retransmission (interrupt context; nosleep) ----
+// Runs with interrupts disabled. Retransmit from the oldest unacknowledged
+// byte, keeping snd_nxt as the upper bound for cumulative ACKs.
 void tcp_tick(unsigned int now) {
     for (int i = 0; i < MAX_TCP_CONN; i++) {
         struct tcp_conn* c = &conns[i];
-        if (c->in_use && c->released && now - c->release_tick >= 10 * TCP_RTO_TICKS) tcp_free(c);
-        if (c->in_use && !c->tx_active && (c->sq_len || c->fin_sent == 1)) tcp_push(c, 0);
-        if (!c->in_use || !c->tx_active) continue;
-        if (now - c->tx_sent_tick < TCP_RTO_TICKS) continue;
-        if (c->tx_retries >= 4) {
-            c->errored = 1;
+        if (!c->in_use) continue;
+        if (c->released && now - c->release_tick >= TCP_RELEASE_TIMEOUT) {
             tcp_free(c);
             continue;
         }
-        unsigned int flags = 0x10;
-        if (c->state == TCP_SYN_SENT) flags = 0x02;
-        else if (c->state == TCP_SYN_RCVD) flags = 0x12;
-        else if (c->fin_sent == 2) flags = 0x11;
-        else flags = 0x18;
-        unsigned char tmp[TCP_MSS];
-        unsigned char* payload = NULL;
-        unsigned int plen = 0;
-        if (c->state == TCP_ESTAB || c->state == TCP_FIN_WAIT_1 ||
-            c->state == TCP_FIN_WAIT_2 || c->state == TCP_LAST_ACK ||
-            c->state == TCP_CLOSING) {
-            unsigned long off = (unsigned long)c->tx_seq - (unsigned long)c->snd_una;
-            if (flags == 0x18 && off < (unsigned long)c->sq_len) {
-                q_read(c->sq, c->sq_front, TCP_TX_SIZE, (unsigned int)off, c->tx_len, tmp);
-                payload = tmp;
-                plen = c->tx_len;
-            } else if (c->fin_sent == 2) {
-                plen = 0;
-            } else {
-                continue;   // data disappeared; skip (will be resent on demand)
+        if (c->state == TCP_FREE) continue;
+        if (c->snd_una == c->snd_nxt) {
+            tcp_push(c);
+            if (c->snd_una == c->snd_nxt && c->sq_len && !c->snd_wnd &&
+                now - c->tx_sent_tick >= c->rto && tcp_send_data(c, 0, 1) >= 0) {
+                tcp_record_tx(c, c->snd_una + 1);
+                c->rtt_pending = 0;
             }
+            continue;
         }
-        if (tcp_send_seg(c, flags, c->tx_seq, c->rcv_nxt, payload, plen, 0) < 0) continue;
+        if (now - c->tx_sent_tick < c->rto) {
+            tcp_push(c);
+            continue;
+        }
+        // A live peer may advertise a closed window indefinitely. Keep
+        // probing its window while the application still holds the socket.
+        int persist = !c->snd_wnd && (c->sq_len || c->fin_sent == 2);
+        if (!persist && c->tx_retries >= 4) {
+            tcp_free(c);
+            continue;
+        }
+
+        int result;
+        if (c->state == TCP_SYN_SENT)
+            result = tcp_send_seg(c, 0x02, c->snd_una, 0, NULL, 0, 0);
+        else if (c->state == TCP_SYN_RCVD)
+            result = tcp_send_seg(c, 0x12, c->snd_una, c->rcv_nxt, NULL, 0, 0);
+        else if (c->fin_sent == 2)
+            result = tcp_send_seg(c, 0x11, c->snd_una, c->rcv_nxt, NULL, 0, 0);
+        else if (c->sq_len) {
+            unsigned int limit = persist ? 1 : minimum(c->mss, c->snd_wnd);
+            unsigned int n = minimum(limit, c->snd_nxt - c->snd_una);
+            result = tcp_send_data(c, 0, n);
+            if (result >= 0) {
+                unsigned int half_flight = (c->snd_nxt - c->snd_una) / 2;
+                c->ssthresh = half_flight > 2 * c->mss ? half_flight : 2 * c->mss;
+                c->cwnd = c->mss;
+                c->cwnd_acked = 0;
+                c->tx_cursor = c->snd_una + n;
+            }
+        } else continue;
+        if (result < 0) continue;
+
         c->tx_sent_tick = now;
-        c->tx_retries++;
+        c->rtt_pending = 0;  // Karn: do not time retransmitted data.
+        c->rto = minimum(TCP_RTO_MAX, c->rto * 2);
+        if (!persist) c->tx_retries++;
     }
 }

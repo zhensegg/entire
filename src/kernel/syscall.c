@@ -19,15 +19,14 @@ extern struct task* current_task;
 static unsigned int* active_page_directory(void) {
     unsigned int pd;
     asm volatile("mov %%cr3, %0" : "=r"(pd));
-    return (unsigned int*)pd;
+    return pmm_address(pd);
 }
 
-static int user_page_accessible(const unsigned int* pd, unsigned int address,
-                                unsigned int required) {
+static unsigned int user_page_flags(const unsigned int* pd, unsigned int address) {
     unsigned int pde = pd[address >> 22];
-    if ((pde & required) != required) return 0;
-    const unsigned int* table = (const unsigned int*)(pde & ~0xfffu);
-    return (table[(address >> 12) & 1023] & required) == required;
+    if ((pde & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
+    const unsigned int* table = pmm_address(pde & ~0xfffu);
+    return table[(address >> 12) & 1023] & 0xfffu;
 }
 
 int validate_user_buffer(const void* ptr, unsigned int size, int writable) {
@@ -35,14 +34,34 @@ int validate_user_buffer(const void* ptr, unsigned int size, int writable) {
     if (addr < USER_IMAGE_BASE || addr >= USER_STACK_TOP || size > USER_STACK_TOP - addr)
         return 0;
 
-    unsigned int required = PAGE_PRESENT | PAGE_USER | (writable ? PAGE_WRITE : 0);
     const unsigned int* pd = active_page_directory();
     unsigned int page = addr & ~(PAGE_SIZE - 1);
     unsigned int last = size ? addr + size - 1 : addr;
     for (; page <= last; page += PAGE_SIZE) {
-        if (!user_page_accessible(pd, page, required)) return 0;
+        unsigned int flags = user_page_flags(pd, page);
+        if ((flags & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER) ||
+            (writable && !(flags & (PAGE_WRITE | PAGE_COW)))) return 0;
     }
     return 1;
+}
+
+// Requires a validated destination and uses the active CR3, which also
+// covers uring workers temporarily operating in a different address space.
+int prepare_user_write(void* ptr, unsigned int size) {
+    unsigned int* pd = active_page_directory();
+    unsigned int addr = (unsigned int)ptr;
+    if (!size) return 1;
+    for (unsigned int page = addr & ~(PAGE_SIZE - 1); page < addr + size; page += PAGE_SIZE) {
+        if ((user_page_flags(pd, page) & PAGE_COW) && vmm_resolve_cow(pd, page) < 0) return 0;
+    }
+    return 1;
+}
+
+static int syscall_user_write(struct registers* regs, void* ptr, unsigned int size) {
+    if (!validate_user_buffer(ptr, size, 1)) destroy_current_process(139);
+    if (prepare_user_write(ptr, size)) return 1;
+    regs->eax = -1;
+    return 0;
 }
 
 static int validate_user_ptr(const void* ptr, unsigned int size) {
@@ -55,7 +74,8 @@ static int validate_user_string(const char* str) {
 
     const unsigned int* pd = active_page_directory();
     while (addr < USER_STACK_TOP) {
-        if (!user_page_accessible(pd, addr, PAGE_PRESENT | PAGE_USER)) return 0;
+        if ((user_page_flags(pd, addr) & (PAGE_PRESENT | PAGE_USER)) !=
+            (PAGE_PRESENT | PAGE_USER)) return 0;
         unsigned int next_page = (addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
         for (; addr < next_page; addr++) {
             if (*(const char*)addr == '\0') return 1;
@@ -73,7 +93,7 @@ static unsigned int set_heap_break(unsigned int requested) {
     unsigned int new_top = (requested + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
     for (unsigned int address = old_top; address < new_top; address += PAGE_SIZE) {
         void* page = pmm_alloc_page();
-        if (!page || vmm_map_page_ex(pd, address, (unsigned int)page,
+        if (!page || vmm_map_page_ex(pd, address, pmm_physical(page),
                                     PAGE_PRESENT | PAGE_USER | PAGE_WRITE) < 0) {
             if (page) pmm_free_page(page);
             while (address > old_top) {
@@ -112,11 +132,7 @@ void syscall_handler(struct registers* regs) {
             destroy_current_process((int)arg1);
             break;
         case 3:
-            if (!validate_user_buffer((void*)arg2, arg3, 1)) {
-                vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
-                destroy_current_process(139);
-                break;
-            }
+            if (!syscall_user_write(regs, (void*)arg2, arg3)) break;
             regs->eax = fs_read(arg1, (char*)arg2, arg3);
             break;
         case 4:
@@ -160,10 +176,8 @@ void syscall_handler(struct registers* regs) {
             regs->eax = fs_create_dir((const char*)arg1);
             break;
         case 11:
-            if (!validate_user_string((const char*)arg1) || !validate_user_buffer((void*)arg2, arg3, 1)) {
-                destroy_current_process(139);
-                break;
-            }
+            if (!validate_user_string((const char*)arg1)) destroy_current_process(139);
+            if (!syscall_user_write(regs, (void*)arg2, arg3)) break;
             regs->eax = fs_list((const char*)arg1, (char*)arg2, arg3, arg4);
             break;
         case 12:
@@ -182,10 +196,7 @@ void syscall_handler(struct registers* regs) {
             break;
         case 14:
             {
-                if (!validate_user_buffer((void*)arg1, arg2, 1)) {
-                    destroy_current_process(139);
-                    break;
-                }
+                if (!syscall_user_write(regs, (void*)arg1, arg2)) break;
                 const char* cwd = fs_get_cwd();
                 int len = 0;
                 while (cwd[len] != '\0') len++;
@@ -205,10 +216,7 @@ void syscall_handler(struct registers* regs) {
             regs->eax = fs_create_file((const char*)arg1);
             break;
         case 16:
-            if (!validate_user_buffer((void*)arg1, 6 * sizeof(int), 1)) {
-                destroy_current_process(139);
-                break;
-            }
+            if (!syscall_user_write(regs, (void*)arg1, 6 * sizeof(int))) break;
             {
                 int* time_arr = (int*)arg1;
                 rtc_getDate(&time_arr[2], &time_arr[1], &time_arr[0]); 
@@ -217,10 +225,7 @@ void syscall_handler(struct registers* regs) {
             regs->eax = 0;
             break;
         case 17:
-            if (!validate_user_buffer((void*)arg1, 2 * sizeof(int), 1)) {
-                destroy_current_process(139);
-                break;
-            }
+            if (!syscall_user_write(regs, (void*)arg1, 2 * sizeof(int))) break;
             regs->eax = fs_pipe((int*)arg1);
             break;
         case 18:
@@ -253,7 +258,8 @@ void syscall_handler(struct registers* regs) {
         case 24: // sys_get_processes
             // Bound max_count first: an unchecked arg2 * 40 could overflow
             // and bypass the buffer validation below.
-            if (arg2 == 0 || arg2 > 0xffffffffu / 40 || !validate_user_buffer((void*)arg1, arg2 * 40, 1)) { // 40 bytes per process_info struct (4+4+32)
+            if (arg2 == 0 || arg2 > 0xffffffffu / 40 || !validate_user_buffer((void*)arg1, arg2 * 40, 1) ||
+                !prepare_user_write((void*)arg1, arg2 * 40)) { // 40 bytes per process_info struct (4+4+32)
                 regs->eax = -1;
                 break;
             }
@@ -303,10 +309,8 @@ void syscall_handler(struct registers* regs) {
             current_task->umask = arg1 & 0777;
             break;
         case 32: // sys_stat
-            if (!validate_user_string((const char*)arg1) || !validate_user_buffer((void*)arg2, sizeof(struct fs_stat), 1)) {
-                destroy_current_process(139);
-                break;
-            }
+            if (!validate_user_string((const char*)arg1)) destroy_current_process(139);
+            if (!syscall_user_write(regs, (void*)arg2, sizeof(struct fs_stat))) break;
             regs->eax = fs_stat((const char*)arg1, (struct fs_stat*)arg2);
             break;
         case 33: // sys_geteuid
@@ -317,7 +321,7 @@ void syscall_handler(struct registers* regs) {
             break;
         case 35: { // system information
             struct system_info* info = (struct system_info*)arg1;
-            if (!validate_user_buffer(info, sizeof(*info), 1)) {
+            if (!validate_user_buffer(info, sizeof(*info), 1) || !prepare_user_write(info, sizeof(*info))) {
                 regs->eax = -1;
                 break;
             }

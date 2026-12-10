@@ -3,6 +3,7 @@
 import socket
 import struct
 import tempfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, closing, ExitStack
 from pathlib import Path
@@ -14,6 +15,9 @@ def perturb_frames(source, target, toward_guest):
     tcp_frames = udp_frames = 0
     dropped_tcp = dropped_udp = reordered_tcp = reordered_udp = False
     held_tcp = held_udp = None
+    lost_sequence = None
+    parallel_send = False
+    retry_times = []
     while header := receive_exact(source, 4):
         size = struct.unpack("!I", header)[0]
         frame = receive_exact(source, size)
@@ -28,9 +32,16 @@ def perturb_frames(source, target, toward_guest):
                     payload_size = int.from_bytes(frame[16:18], "big") - (
                         transport - 14 + (frame[transport + 12] >> 4) * 4
                     )
-                    if payload_size > 2 and not dropped_tcp:
+                    sequence = frame[transport + 4:transport + 8]
+                    if payload_size > 2 and lost_sequence is None:
+                        lost_sequence = sequence
+                    if sequence == lost_sequence and len(retry_times) < 3:
+                        retry_times.append(time.monotonic())
+                        if len(retry_times) < 3:
+                            continue
                         dropped_tcp = True
-                        continue
+                    elif lost_sequence is not None and len(retry_times) == 1:
+                        parallel_send = True
                     target.sendall(header + frame)
                     continue
                 tcp_frames += 1
@@ -61,9 +72,11 @@ def perturb_frames(source, target, toward_guest):
         target.sendall(header + frame)
 
     if not toward_guest:
-        if not dropped_tcp:
-            raise RuntimeError("no guest TCP data segment was dropped")
-        print("Dropped 1 outgoing TCP data segment", flush=True)
+        if not dropped_tcp or not parallel_send:
+            raise RuntimeError("expected multiple TCP segments in flight and two retries")
+        first, second, third = retry_times
+        print(f"Observed multiple segments in flight and TCP retries after "
+              f"{second - first:.3f}s and {third - second:.3f}s", flush=True)
         return
     if not all((dropped_tcp, dropped_udp, reordered_tcp, reordered_udp)):
         raise RuntimeError("QEMU run did not exercise all configured frame faults")
