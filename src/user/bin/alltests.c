@@ -5,7 +5,10 @@
 static int passed = 0;
 static int failed = 0;
 
-enum { WAIT_SIGFPE = 128 + 8 };
+enum {
+    WAIT_SIGILL = 128 + 4,
+    WAIT_SIGFPE = 128 + 8
+};
 
 static void ok(const char* name) {
     passed++;
@@ -556,8 +559,16 @@ static void test_cpu_context(void) {
     test_divide_error(0, 0, "cpu/divide-by-zero");
     test_divide_error(1, 1, "cpu/divide-overflow");
 
+    int pid = fork();
+    if (pid == 0) {
+        asm volatile("ud2");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == WAIT_SIGILL, "cpu/invalid-opcode",
+          "UD2 did not terminate the child with SIGILL");
+
     int restored;
-    int pid = fork_with_null_segments(&restored);
+    pid = fork_with_null_segments(&restored);
     if (pid == 0) exit(restored ? 0 : 1);
     int status = pid > 0 ? wait(pid) : -1;
     check(restored && status == 0, "cpu/segments-df", "fork did not restore both user frames");
