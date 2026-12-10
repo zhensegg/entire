@@ -74,6 +74,7 @@ int elf_load(const char* filename) {
     // directly, which is only valid while new_pd is loaded. A timer tick
     // would reschedule and restore another CR3 underneath us, so this
     // window must be non-preemptible.
+    fs_lock_disk();
     unsigned int irq_flags = irq_save();
     asm volatile("mov %0, %%cr3" :: "r"(new_pd));
     
@@ -135,6 +136,7 @@ int elf_load(const char* filename) {
     *(unsigned int*)esp = 0;
     
     asm volatile("mov %0, %%cr3" :: "r"(current_pd));
+    fs_unlock_disk();
     irq_restore(irq_flags);
     
     kfree(phdrs);
@@ -229,6 +231,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     // Everything below dereferences user virtual addresses or frees the
     // old address space; a reschedule mid-way would switch CR3 under us.
     // Run the whole replacement non-preemptibly.
+    fs_lock_disk();
     unsigned int irq_flags = irq_save();
     
     uring_release_task(current_task);
@@ -346,6 +349,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     }
     pmm_free_page((void*)old_pd);
     
+    fs_unlock_disk();
     irq_restore(irq_flags);
     
     kfree(phdrs);

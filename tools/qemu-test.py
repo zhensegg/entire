@@ -5,18 +5,20 @@ import subprocess
 import sys
 from contextlib import nullcontext
 
+from disk_test_image import disk_test_image
 from net_faults import frame_faults
 from net_test_peer import network_peers
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress"))
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     mode, marker = {
+        "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
         "smoketest": ("test_all", "BOOT_SMOKE_OK"),
@@ -30,15 +32,16 @@ def main():
         "qemu-system-i386", "-display", "none", "-no-reboot", "-snapshot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-device", "e1000,netdev=u0", "-netdev", network,
-        "-kernel", args.kernel, "-hda", args.image, "-append", mode,
+        "-kernel", args.kernel, "-append", mode,
         "-serial", "stdio", "-monitor", "none",
     ]
     try:
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
-        with peers, faults as fault_options:
+        disk = disk_test_image(args.image) if args.test == "filetests" else nullcontext(args.image)
+        with disk as image, peers, faults as fault_options:
             result = subprocess.run(
-                command + fault_options, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                command + ["-hda", image] + fault_options, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 timeout=args.timeout,
             )
             sys.stdout.buffer.write(result.stdout)

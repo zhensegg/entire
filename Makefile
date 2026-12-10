@@ -31,7 +31,7 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
 
-.PHONY: all clean run check debug smoketest alltests nettests netstress
+.PHONY: all clean run check debug smoketest alltests nettests netstress filetests
 
 all: $(IMAGE)
 
@@ -90,7 +90,7 @@ run: $(IMAGE)
 		-kernel $(KERNEL) -hda $(IMAGE)
 
 # Boot checks run against snapshots so they cannot modify the disk image.
-smoketest alltests nettests netstress: $(IMAGE)
+smoketest alltests nettests netstress filetests: $(IMAGE)
 	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 debug: $(IMAGE)

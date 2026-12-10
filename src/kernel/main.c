@@ -77,6 +77,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("entire: tasking and timer ready\n");
     
+    int file_suite = has_boot_option(cmdline, "filetests");
     int network_stress = has_boot_option(cmdline, "netstress");
     int network_suite = network_stress || has_boot_option(cmdline, "nettests");
     if (net_init() == 0) {
@@ -128,8 +129,9 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (network_suite || has_boot_option(cmdline, "alltests")) {
-        serial_write(network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
+    if (file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
+        serial_write(file_suite ? "entire: file tests\n" :
+                     network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
         if (sfd < 0 || fs_dup2(sfd, 1) < 0 || fs_dup2(sfd, 2) < 0) {
             serial_write("ALLTESTS_EXIT status=-1 (serial setup failed)\n");
@@ -137,7 +139,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = elf_load(network_stress ? "/bin/netstress.elf" :
+        int pid = elf_load(file_suite ? "/bin/filetests.elf" :
+                           network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {

@@ -2,15 +2,18 @@
 #include "kernel.h"
 #include "syscall.h"
 #include "task.h"
+#include "../lib/lib.h"
 #include "../fs/fs.h"
 #include "../drivers/pit/pit.h"
 
-// The idle task runs requests using the owner's page tables. The retained
-// file survives close/reuse of the descriptor until completion or cancellation.
+// The idle task handles nonblocking devices. A dedicated worker runs disk
+// operations using a bounce buffer and the owner's credentials. Both retain
+// the open file independently of the original descriptor.
 struct uring_req {
     struct uring_sqe sqe;
     struct fs_file* file; // NULL once the request completes.
     int result;
+    int running;
 };
 
 struct uring {
@@ -21,6 +24,9 @@ struct uring {
 };
 
 static struct uring rings[URING_MAX_RINGS];
+static struct uring* disk_ring;
+static char disk_buffer[PAGE_SIZE];
+
 
 static struct uring* owned_ring(int id) {
     if (id < 0 || id >= URING_MAX_RINGS || rings[id].owner != current_task) return NULL;
@@ -29,8 +35,9 @@ static struct uring* owned_ring(int id) {
 
 static void reset_ring(struct uring* ring) {
     unsigned int flags = irq_save();
+    if (disk_ring == ring) disk_ring = NULL;
     for (unsigned int i = 0; i < ring->count; i++) {
-        if (ring->queue[i].file) fs_release_file(ring->queue[i].file);
+        if (ring->queue[i].file && !ring->queue[i].running) fs_release_file(ring->queue[i].file);
     }
 
     ring->count = 0;
@@ -78,6 +85,7 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     struct uring_req* req = &ring->queue[ring->count++];
     req->sqe = (struct uring_sqe){ .op = op, .fd = fd, .buf = user_buf, .len = len, .uarg = uarg };
     req->file = file;
+    req->running = 0;
     irq_restore(flags);
     return 0;
 }
@@ -114,7 +122,7 @@ void uring_poll(void) {
                 irq_restore(flags);
                 break;
             }
-            if (ring->queue[j].file) {
+            if (ring->queue[j].file && !fs_file_is_disk(ring->queue[j].file)) {
                 unsigned int saved_cr3;
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
                 asm volatile("mov %0, %%cr3" :: "r"(ring->owner->page_dir) : "memory");
@@ -123,6 +131,86 @@ void uring_poll(void) {
             }
             irq_restore(flags);
         }
+    }
+}
+
+// Copy between the worker's bounce buffer and the owner's address space
+// while the caller holds interrupts disabled.
+static int copy_disk_buffer(const struct task* owner, void* user, unsigned int size, int to_user) {
+    if (!size) return 0;
+    unsigned int saved_cr3;
+    asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
+    asm volatile("mov %0, %%cr3" :: "r"(owner->page_dir) : "memory");
+    int valid = validate_user_buffer(user, size, to_user);
+    if (valid) {
+        if (to_user) memcpy(user, disk_buffer, size);
+        else memcpy(disk_buffer, user, size);
+    }
+    asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
+    return valid ? 0 : -1;
+}
+
+static struct uring_req* next_disk_request(void) {
+    static unsigned int start;
+    for (unsigned int i = 0; i < URING_MAX_RINGS; i++) {
+        unsigned int index = (start + i) % URING_MAX_RINGS;
+        struct uring* ring = &rings[index];
+        for (unsigned int j = 0; j < ring->count; j++) {
+            struct uring_req* req = &ring->queue[j];
+            if (req->file && fs_file_is_disk(req->file)) {
+                start = (index + 1) % URING_MAX_RINGS;
+                disk_ring = ring;
+                return req;
+            }
+        }
+    }
+    return NULL;
+}
+
+void uring_disk_worker(void) {
+    for (;;) {
+        unsigned int flags = irq_save();
+        struct uring_req* req = next_disk_request();
+        if (!req) {
+            irq_restore(flags);
+            sleep(10);
+            continue;
+        }
+
+        req->running = 1;
+        struct uring_sqe sqe = req->sqe;
+        struct fs_file* file = req->file;
+        unsigned int size = sqe.len > sizeof(disk_buffer) ? sizeof(disk_buffer) : sqe.len;
+        current_task->euid = disk_ring->owner->euid;
+        current_task->egid = disk_ring->owner->egid;
+        int result = sqe.op == URING_OP_WRITE
+            ? copy_disk_buffer(disk_ring->owner, sqe.buf, size, 0) : 0;
+        irq_restore(flags);
+
+        if (result == 0 && size) {
+            result = sqe.op == URING_OP_WRITE
+                ? fs_disk_write_file(file, disk_buffer, size)
+                : fs_disk_read_file(file, disk_buffer, size);
+        }
+
+        flags = irq_save();
+        if (disk_ring) {
+            if (sqe.op == URING_OP_READ && result > 0 &&
+                copy_disk_buffer(disk_ring->owner, sqe.buf, result, 1) < 0) result = -1;
+            // A wait may have compacted the queue while the disk was busy.
+            for (unsigned int j = 0; j < disk_ring->count; j++) {
+                req = &disk_ring->queue[j];
+                if (!req->running) continue;
+                req->result = result;
+                req->file = NULL;
+                req->running = 0;
+                break;
+            }
+            disk_ring = NULL;
+        }
+        fs_release_file(file);
+        irq_restore(flags);
+        yield();
     }
 }
 

@@ -20,6 +20,45 @@ struct fs_file {
 static struct fs_file global_fd_table[MAX_OPEN_FILES];
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
 
+static struct fs_driver fat32_fs_driver;
+extern struct fs_driver ext2_fs_driver;
+static int disk_fs_busy;
+static struct task* disk_fs_owner;
+static unsigned int disk_fs_depth;
+
+static int is_disk_fs(const struct fs_driver* driver) {
+    return driver == &ext2_fs_driver || driver == &fat32_fs_driver;
+}
+
+void fs_lock_disk(void) {
+    if (disk_fs_busy && disk_fs_owner == current_task) {
+        disk_fs_depth++;
+        return;
+    }
+    while (__sync_lock_test_and_set(&disk_fs_busy, 1)) yield();
+    disk_fs_owner = current_task;
+    disk_fs_depth = 1;
+}
+
+void fs_unlock_disk(void) {
+    if (--disk_fs_depth) return;
+    disk_fs_owner = NULL;
+    __sync_lock_release(&disk_fs_busy);
+}
+
+// Serialize complete filesystem operations across the disk worker and callers.
+#define FS_CALL(driver, expression) ({            \
+    int disk = is_disk_fs(driver);               \
+    if (disk) fs_lock_disk();                     \
+    int result = (expression);                   \
+    if (disk) fs_unlock_disk();                   \
+    result;                                      \
+})
+
+int fs_file_is_disk(const struct fs_file* file) {
+    return is_disk_fs(file->driver);
+}
+
 int fs_mount(const char* prefix, struct fs_driver* driver) {
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) {
         if (!mount_points[i].used) {
@@ -85,14 +124,17 @@ static int fat_write(const char* path, const char* data, size_t size, unsigned i
     if (file_size < 0) file_size = 0;
     
     unsigned int new_size = file_size;
+    if (offset + size < offset || offset + size > 0x7fffffffu) return -1;
     if (offset + size > (unsigned int)file_size) new_size = offset + size;
     
     unsigned char* temp_buf = (unsigned char*)kmalloc(new_size + 512);
     if (!temp_buf) return -1;
     
-    if (file_size > 0) {
-        fat32_read_file(path, temp_buf);
+    if (file_size > 0 && fat32_read_file(path, temp_buf) != file_size) {
+        kfree(temp_buf);
+        return -1;
     }
+    if (offset > (unsigned int)file_size) memset(temp_buf + file_size, 0, offset - file_size);
     
     for(size_t i = 0; i < size; i++) temp_buf[offset + i] = data[i];
     
@@ -125,10 +167,9 @@ static struct fs_driver fat32_fs_driver = {
 
 extern void devfs_init(void);
 extern void ext2_init(void);
-extern struct fs_driver ext2_fs_driver;
 
 void fs_init(void) {
-    fat32_init();
+    int fat_mounted = fat32_init() == 0;
     ext2_init();
     
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) mount_points[i].used = 0;
@@ -141,7 +182,7 @@ void fs_init(void) {
     }
     
     fs_mount("/", &ext2_fs_driver);
-    fs_mount("/fat32", &fat32_fs_driver);
+    if (fat_mounted) fs_mount("/fat32", &fat32_fs_driver);
     devfs_init();
 }
 
@@ -298,7 +339,7 @@ int fs_open(const char* path) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
     
-    int open_err = driver->open ? driver->open(rel_path) : 0;
+    int open_err = driver->open ? FS_CALL(driver, driver->open(rel_path)) : 0;
     if (open_err < 0) return open_err;
     
     // Slot allocation in both tables must be atomic, otherwise two
@@ -375,11 +416,15 @@ static struct fs_file* file_for_fd(int fd) {
 }
 
 int fs_read(int fd, char* buf, size_t size) {
-    return read_file(file_for_fd(fd), buf, size, 0);
+    struct fs_file* file = file_for_fd(fd);
+    if (!file) return -1;
+    return FS_CALL(file->driver, read_file(file, buf, size, 0));
 }
 
 int fs_write(int fd, const char* data, size_t size) {
-    return write_file(file_for_fd(fd), data, size, 0);
+    struct fs_file* file = file_for_fd(fd);
+    if (!file) return -1;
+    return FS_CALL(file->driver, write_file(file, data, size, 0));
 }
 
 int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
@@ -392,11 +437,19 @@ int fs_try_write_file(struct fs_file* file, const char* data, size_t size) {
     return write_file(file, data, size, 1);
 }
 
+int fs_disk_read_file(struct fs_file* file, char* buf, size_t size) {
+    return FS_CALL(file->driver, read_file(file, buf, size, 0));
+}
+
+int fs_disk_write_file(struct fs_file* file, const char* buf, size_t size) {
+    return FS_CALL(file->driver, write_file(file, buf, size, 0));
+}
+
 int fs_seek(int fd, unsigned int offset) {
     struct fs_file* file = file_for_fd(fd);
     extern struct fs_driver pipe_fs_driver;
     if (!file || file->driver == &pipe_fs_driver) return -1;
-    file->offset = offset;
+    FS_CALL(file->driver, file->offset = offset);
     return 0;
 }
 
@@ -477,7 +530,7 @@ int fs_create_file(const char* path) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
-    return driver->create_file(rel_path);
+    return FS_CALL(driver, driver->create_file(rel_path));
 }
 
 int fs_create_dir(const char* path) {
@@ -486,7 +539,7 @@ int fs_create_dir(const char* path) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
-    return driver->create_dir(rel_path);
+    return FS_CALL(driver, driver->create_dir(rel_path));
 }
 
 int fs_delete(const char* path) {
@@ -495,7 +548,7 @@ int fs_delete(const char* path) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
-    return driver->delete_file(rel_path);
+    return FS_CALL(driver, driver->delete_file(rel_path));
 }
 
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed) {
@@ -521,7 +574,7 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         char* drv_out = (char*)kmalloc(2048);
         if (!drv_out) return -1;
         drv_out[0] = '\0';
-        int res = driver->list_dir(rel_path, drv_out, 2048, detailed);
+        int res = FS_CALL(driver, driver->list_dir(rel_path, drv_out, 2048, detailed));
         if (res >= 0) {
             if (strlen(output) + strlen(drv_out) < output_size) {
                 strcat(output, drv_out);
@@ -543,7 +596,7 @@ int fs_change_dir(const char* path) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
     
-    if (current_task && driver->is_dir(rel_path) == 1) {
+    if (current_task && FS_CALL(driver, driver->is_dir(rel_path)) == 1) {
         strcpy(current_task->cwd, abs_path);
         return 0;
     }
@@ -560,7 +613,7 @@ int fs_exists(const char* path) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
-    return (driver->get_size(rel_path) >= 0);
+    return (FS_CALL(driver, driver->get_size(rel_path)) >= 0);
 }
 
 int fs_chown(const char* path, int uid, int gid) {
@@ -569,7 +622,7 @@ int fs_chown(const char* path, int uid, int gid) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->chown) return -1;
-    return driver->chown(rel_path, uid, gid);
+    return FS_CALL(driver, driver->chown(rel_path, uid, gid));
 }
 
 int fs_chmod(const char* path, int mode) {
@@ -578,7 +631,7 @@ int fs_chmod(const char* path, int mode) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->chmod) return -1;
-    return driver->chmod(rel_path, mode);
+    return FS_CALL(driver, driver->chmod(rel_path, mode));
 }
 
 int fs_stat(const char* path, struct fs_stat* st) {
@@ -587,5 +640,5 @@ int fs_stat(const char* path, struct fs_stat* st) {
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver || !driver->stat) return -1;
-    return driver->stat(rel_path, st);
+    return FS_CALL(driver, driver->stat(rel_path, st));
 }

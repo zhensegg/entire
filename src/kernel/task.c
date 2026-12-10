@@ -17,6 +17,8 @@ static struct task* zombie_list = NULL;
 
 // Kernel idle thread: keeps the scheduler's "find a runnable task" loop
 // finite and parks the CPU with hlt when nothing else is ready.
+static struct task* disk_worker;
+
 static void idle_task_entry(void) {
     for (;;) {
         net_update();
@@ -63,6 +65,8 @@ void tasking_init(void) {
     if (idle) {
         strcpy(idle->name, "idle");
     }
+    disk_worker = create_task(uring_disk_worker);
+    strcpy(disk_worker->name, "uring-disk");
 }
 
 struct task* create_task(void (*entry_point)(void)) {
@@ -688,6 +692,7 @@ int task_kill(unsigned int pid, int signal) {
     if (!iter) return -1;
     do {
         if (iter->id == pid) {
+            if (iter == disk_worker) return -1;
             // Permission check: only root may signal arbitrary processes,
             // everyone else is restricted to their own processes.
             if (current_task && current_task->euid != 0 &&

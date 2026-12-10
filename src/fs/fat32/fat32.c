@@ -119,27 +119,37 @@ struct partition_entry {
     unsigned int   sectors;
 } __attribute__((packed));
 
-void fat32_init(void) {
-    unsigned char sector[512];
-    
-    // Read BPB (Sector 0)
-    ata_read_sector(0, sector);
-    
+static int valid_bpb(const unsigned char* sector) {
+    memcpy(&bpb, sector, sizeof(bpb));
+    return sector[510] == 0x55 && sector[511] == 0xAA &&
+           bpb.bytes_per_sector == 512 && bpb.sectors_per_cluster &&
+           bpb.reserved_sectors && bpb.fat_count && bpb.fat_size_32 &&
+           bpb.root_cluster >= 2 && !bpb.fat_size_16;
+}
 
-    if (sector[510] != 0x55 || sector[511] != 0xAA) {
-        vga_print("FAT32: No valid BPB signature found!\n");
-        return;
+int fat32_init(void) {
+    unsigned char sector[512];
+    if (ata_read_sector(0, sector) < 0) return -1;
+    partition_offset = 0;
+    if (!valid_bpb(sector)) {
+        if (sector[510] != 0x55 || sector[511] != 0xAA) return -1;
+        struct partition_entry entries[4];
+        memcpy(entries, sector + 446, sizeof(entries));
+        for (int i = 0; i < 4; i++) {
+            if ((entries[i].type == 0x0B || entries[i].type == 0x0C) &&
+                entries[i].lba_first && entries[i].sectors) {
+                partition_offset = entries[i].lba_first;
+                break;
+            }
+        }
+        if (!partition_offset || ata_read_sector(partition_offset, sector) < 0 ||
+            !valid_bpb(sector)) return -1;
     }
-    
-    partition_offset = 0; // Unpartitioned image
-    
-    memcpy(&bpb, sector, sizeof(struct fat32_bpb));
-    
+
     fat_start = partition_offset + bpb.reserved_sectors;
-    data_start = fat_start + (bpb.fat_count * bpb.fat_size_32);
+    data_start = fat_start + bpb.fat_count * bpb.fat_size_32;
     root_cluster = bpb.root_cluster;
-    
-    vga_print("FAT32 initialized.\n");
+    return 0;
 }
 
 static unsigned int fat32_get_next_cluster(unsigned int cluster) {

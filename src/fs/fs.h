@@ -82,6 +82,11 @@ struct fs_file* fs_retain_file(int fd);
 void fs_release_file(struct fs_file* file);
 
 #define FS_IO_WOULD_BLOCK (-2)
+void fs_lock_disk(void);
+void fs_unlock_disk(void);
+int fs_file_is_disk(const struct fs_file* file);
+int fs_disk_read_file(struct fs_file* file, char* buf, size_t size);
+int fs_disk_write_file(struct fs_file* file, const char* buf, size_t size);
 int fs_try_read_file(struct fs_file* file, char* buf, size_t size);
 int fs_try_write_file(struct fs_file* file, const char* data, size_t size);
 

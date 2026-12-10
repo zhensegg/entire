@@ -68,7 +68,7 @@ struct fat32_lfn_entry {
 #define FAT_ATTR_ARCHIVE   0x20
 #define FAT_ATTR_LFN       (FAT_ATTR_READ_ONLY | FAT_ATTR_HIDDEN | FAT_ATTR_SYSTEM | FAT_ATTR_VOLUME_ID)
 
-void fat32_init(void);
+int fat32_init(void);
 int fat32_read_file(const char* filename, unsigned char* buffer);
 int fat32_read_file_ex(const char* filename, unsigned char* buffer, size_t size, unsigned int offset);
 int fat32_create_file(const char* filename, unsigned char attr);

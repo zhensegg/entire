@@ -12,6 +12,7 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
 int sys_uring_free(int ring_id);
 
 void uring_poll(void);
+void uring_disk_worker(void);
 
 struct task;
 void uring_release_task(const struct task* task);
