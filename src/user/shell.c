@@ -2,7 +2,7 @@
 #include "../lib/pwd.h"
 // Syscalls are now included via lib.h -> syscalls.h
 
-static int shell_exec(char* cmd, char* arg, int in_fd, int out_fd) {
+static int shell_exec(char* cmd, char* arg, int in_fd, int out_fd, int unused_fd) {
     char* redirect_out = NULL;
     char* redirect_in = NULL;
     
@@ -28,6 +28,7 @@ static int shell_exec(char* cmd, char* arg, int in_fd, int out_fd) {
 
     int pid = fork();
     if (pid == 0) {
+        if (unused_fd >= 0) close(unused_fd);
         if (in_fd != 0) {
             dup2(in_fd, 0);
             close(in_fd);
@@ -282,8 +283,13 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 
-                int pid1 = shell_exec(cmd, arg, 0, p[1]);
+                int pid1 = shell_exec(cmd, arg, 0, p[1], p[0]);
                 close(p[1]);
+                if (pid1 < 0) {
+                    close(p[0]);
+                    print("fork failed\n");
+                    continue;
+                }
                 
                 char* cmd2 = pipe_symbol;
                 char* arg2 = "";
@@ -295,13 +301,14 @@ int main(int argc, char** argv) {
                     }
                 }
                 
-                int pid2 = shell_exec(cmd2, arg2, p[0], 1);
+                int pid2 = shell_exec(cmd2, arg2, p[0], 1, -1);
                 close(p[0]);
                 
                 wait(pid1);
-                wait(pid2);
+                if (pid2 >= 0) wait(pid2);
+                else print("fork failed\n");
             } else {
-                int pid = shell_exec(cmd, arg, 0, 1);
+                int pid = shell_exec(cmd, arg, 0, 1, -1);
                 if (pid > 0) {
                     if (!background) {
                         wait(pid);

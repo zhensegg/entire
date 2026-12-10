@@ -227,6 +227,119 @@ static void test_pipes(void) {
     check(total == 4 && memcmp(buf, "PING", 4) == 0, "pipe/data", "pipe payload mismatch");
 }
 
+// A full-size record must remain intact even when the circular buffer wraps.
+enum { PIPE_CAPACITY = 4096 };
+static char pipe_record[PIPE_CAPACITY + 2];
+
+static void test_pipe_records(void) {
+    int p[2];
+    if (pipe(p) < 0) { fail("pipe/records", "pipe creation failed"); return; }
+    write(p[1], "x", 1);
+    int writers[2];
+    for (int i = 0; i < 2; i++) {
+        writers[i] = fork();
+        if (writers[i] == 0) {
+            close(p[0]);
+            memset(pipe_record, 'A' + i, PIPE_CAPACITY);
+            for (int j = 0; j < 3; j++) {
+                if (write(p[1], pipe_record, PIPE_CAPACITY) != PIPE_CAPACITY) exit(1);
+            }
+            exit(0);
+        }
+    }
+    close(p[1]);
+    char buf[317];
+    int intact = read(p[0], buf, 1) == 1 && buf[0] == 'x';
+    int counts[2] = {0, 0};
+    unsigned int offset = 0;
+    char tag = 0;
+    int n;
+    while ((n = read(p[0], buf, sizeof(buf))) > 0) {
+        for (int i = 0; i < n; i++) {
+            if (offset % PIPE_CAPACITY == 0) {
+                tag = buf[i];
+                if (tag == 'A' || tag == 'B') counts[tag - 'A']++;
+                else intact = 0;
+            }
+            if (buf[i] != tag) intact = 0;
+            offset++;
+        }
+    }
+    close(p[0]);
+    for (int i = 0; i < 2; i++) {
+        if (writers[i] < 0 || wait(writers[i]) != 0) intact = 0;
+    }
+    check(intact && n == 0 && offset == 6 * PIPE_CAPACITY && counts[0] == 3 && counts[1] == 3,
+          "pipe/atomic-writers", "lost or interleaved records");
+}
+
+static void test_pipe_short_io(void) {
+    int p[2];
+    if (pipe(p) < 0) { fail("pipe/short-io", "pipe creation failed"); return; }
+    char buf[16];
+    check(write(p[1], "abc", 3) == 3 && read(p[0], buf, sizeof(buf)) == 3 &&
+          memcmp(buf, "abc", 3) == 0, "pipe/short-read", "reader waited for the open writer");
+
+    int ring = uring_create(1);
+    struct uring_sqe sqe = {
+        .op = URING_OP_WRITE, .fd = p[1], .buf = pipe_record, .len = PIPE_CAPACITY
+    };
+    memset(pipe_record, 'q', PIPE_CAPACITY);
+    struct uring_cqe cqe;
+    int pending = write(p[1], "x", 1) == 1 && uring_submit(ring, &sqe) == 0 &&
+                  uring_wait(ring, &cqe, 1, 50) == 0;
+    check(pending && read(p[0], buf, sizeof(buf)) == 1 && buf[0] == 'x' &&
+          uring_wait(ring, &cqe, 1, 500) == 1 && cqe.res == PIPE_CAPACITY &&
+          read(p[0], pipe_record, PIPE_CAPACITY) == PIPE_CAPACITY,
+          "pipe/atomic-uring", "queued short write published a partial record");
+    uring_free(ring);
+    close(p[0]);
+    check(write(p[1], "x", 1) < 0, "pipe/broken", "write succeeded without readers");
+    close(p[1]);
+
+    if (pipe(p) < 0) { fail("pipe/partial-write", "pipe creation failed"); return; }
+    int pid = fork();
+    if (pid == 0) {
+        close(p[0]);
+        int n = write(p[1], pipe_record, sizeof(pipe_record));
+        // The reader can free one more byte before it closes its endpoint.
+        exit(n == PIPE_CAPACITY || n == PIPE_CAPACITY + 1 ? 0 : 1);
+    }
+    close(p[1]);
+    int got = read(p[0], buf, 1);
+    close(p[0]);
+    check(pid > 0 && wait(pid) == 0 && got == 1,
+          "pipe/partial-write", "lost progress after last reader closed");
+}
+
+static void test_shell_pipeline(void) {
+    int input[2];
+    if (pipe(input) < 0) { fail("pipe/shell", "pipe creation failed"); return; }
+    // The producer emits more than one pipeful and the consumer exits immediately.
+    const char script[] = "cat /bin/shell.elf | echo done\necho resumed > /t_pipe_done\nexit\n";
+    int pid = fork();
+    if (pid == 0) {
+        close(input[1]);
+        dup2(input[0], 0);
+        close(input[0]);
+        int out = open("/dev/null");
+        if (out < 0 || dup2(out, 1) < 0) exit(2);
+        close(out);
+        exec("/bin/shell.elf", "shell");
+        exit(1);
+    }
+    close(input[0]);
+    int sent = write(input[1], script, sizeof(script) - 1);
+    close(input[1]);
+    int status = pid > 0 ? wait(pid) : -1;
+    int fd = open("/t_pipe_done");
+    char result[8];
+    check(status == 0 && sent == (int)sizeof(script) - 1 && fd >= 0 &&
+          read(fd, result, sizeof(result)) == 8 && memcmp(result, "resumed\n", 8) == 0,
+          "pipe/shell-reader-exit", "shell did not resume after the consumer exited");
+    if (fd >= 0) { close(fd); unlink("/t_pipe_done"); }
+}
+
 // ---- T6: signals via kill ----------------------------------------------
 static int set_test_break(unsigned int address) {
     int result;
@@ -487,6 +600,9 @@ int main(int argc, char** argv) {
     test_large_ext2_dir();
     test_exec_status();
     test_pipes();
+    test_pipe_short_io();
+    test_pipe_records();
+    test_shell_pipeline();
     test_uring();
     test_uring_exit_cleanup();
     test_kernel_boundaries();

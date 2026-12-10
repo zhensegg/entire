@@ -1,64 +1,68 @@
 #include "pipe.h"
+#include "../lib/lib.h"
 #include "../kernel/kernel.h"
 #include "../memory/memory.h"
 #include "../kernel/task.h"
 
 static int read_pipe(pipe_t* p, char* buf, size_t size, int blocking) {
     if (!p) return -1;
-    
-    int bytes_read = 0;
-    while (bytes_read < (int)size) {
-        unsigned int irq_flags = irq_save();
-        if (p->bytes_available == 0) {
-            if (p->writers == 0) {
-                irq_restore(irq_flags);
-                break; // EOF
-            }
-            
-            if (blocking) sleep_on_io(p);
-            irq_restore(irq_flags);
-            if (!blocking) return bytes_read ? bytes_read : FS_IO_WOULD_BLOCK;
-            continue;
+    if (!size) return 0;
+
+    unsigned int flags = irq_save();
+    while (!p->bytes_available) {
+        if (!p->writers || !blocking) {
+            int result = p->writers ? FS_IO_WOULD_BLOCK : 0;
+            irq_restore(flags);
+            return result;
         }
-        
-        buf[bytes_read++] = p->buffer[p->read_pos];
-        p->read_pos = (p->read_pos + 1) % PIPE_BUF_SIZE;
-        p->bytes_available--;
-        irq_restore(irq_flags);
-        
-        // Wake up any writers blocked on full pipe.
-        wakeup_tasks_waiting_for_io(p);
+        sleep_on_io(p);
     }
-    return bytes_read;
+
+    unsigned int count = size < p->bytes_available ? size : p->bytes_available;
+    unsigned int first = PIPE_BUF_SIZE - p->read_pos;
+    if (first > count) first = count;
+    memcpy(buf, p->buffer + p->read_pos, first);
+    memcpy(buf + first, p->buffer, count - first);
+    p->read_pos = (p->read_pos + count) % PIPE_BUF_SIZE;
+    p->bytes_available -= count;
+    wakeup_tasks_waiting_for_io(p);
+    irq_restore(flags);
+    return count;
 }
 
 static int write_pipe(pipe_t* p, const char* data, size_t size, int blocking) {
     if (!p) return -1;
-    
-    int bytes_written = 0;
-    while (bytes_written < (int)size) {
-        unsigned int irq_flags = irq_save();
-        if (p->readers == 0) {
-            irq_restore(irq_flags);
-            return -1; // Broken pipe
+    if (!size) return 0;
+
+    unsigned int written = 0;
+    unsigned int required = size <= PIPE_BUF_SIZE ? size : 1;
+    while (written < size) {
+        unsigned int flags = irq_save();
+        unsigned int space = PIPE_BUF_SIZE - p->bytes_available;
+        if (!p->readers) {
+            irq_restore(flags);
+            return written ? (int)written : -1;
         }
-        
-        if (p->bytes_available == PIPE_BUF_SIZE) {
+        if (space < required) {
             if (blocking) sleep_on_io(p);
-            irq_restore(irq_flags);
-            if (!blocking) return bytes_written ? bytes_written : FS_IO_WOULD_BLOCK;
+            irq_restore(flags);
+            if (!blocking) return written ? (int)written : FS_IO_WOULD_BLOCK;
             continue;
         }
-        
-        p->buffer[p->write_pos] = data[bytes_written++];
-        p->write_pos = (p->write_pos + 1) % PIPE_BUF_SIZE;
-        p->bytes_available++;
-        irq_restore(irq_flags);
-        
-        // Wake up any readers blocked on empty pipe.
+
+        unsigned int count = size - written;
+        if (count > space) count = space;
+        unsigned int first = PIPE_BUF_SIZE - p->write_pos;
+        if (first > count) first = count;
+        memcpy(p->buffer + p->write_pos, data + written, first);
+        memcpy(p->buffer, data + written + first, count - first);
+        p->write_pos = (p->write_pos + count) % PIPE_BUF_SIZE;
+        p->bytes_available += count;
+        written += count;
         wakeup_tasks_waiting_for_io(p);
+        irq_restore(flags);
     }
-    return bytes_written;
+    return written;
 }
 
 static int pipe_close(pipe_t* p, int mode) {
