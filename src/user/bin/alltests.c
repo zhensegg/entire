@@ -397,6 +397,78 @@ static void test_memory_isolation(void) {
           "the heap break can move into the stack guard");
 }
 
+static void test_zombie_memory(unsigned int base, unsigned int peak) {
+    int pid = fork();
+    if (pid == 0) {
+        if (set_test_break(base + (peak - base) / 2) < 0) exit(1);
+        exit(47);
+    }
+    int zombie = 0;
+    for (int attempt = 0; pid > 0 && !zombie && attempt < 50; attempt++) {
+        struct process_info tasks[32];
+        int n = get_processes(tasks, 32);
+        for (int i = 0; i < n; i++) {
+            if (tasks[i].id == (unsigned int)pid && tasks[i].state == TASK_ZOMBIE)
+                zombie = 1;
+        }
+        if (!zombie) sleep(10);
+    }
+
+    int recovered = zombie && set_test_break(peak) == (int)peak;
+    set_test_break(base);
+    check(pid > 0 && wait(pid) == 47 && recovered, "zombie/memory-before-wait",
+          "exited child retained its address space or lost its exit status");
+}
+
+static void test_orphan_memory(unsigned int base, unsigned int peak) {
+    enum { CHILDREN = 8 };
+    // All eight children may allocate before any of them exits.
+    unsigned int child_heap = (peak - base) / CHILDREN / 2;
+    int gate[2], done[2];
+    if (pipe(gate) < 0) { fail("process/orphan-memory", "could not create gate"); return; }
+    if (pipe(done) < 0) {
+        close(gate[0]);
+        close(gate[1]);
+        fail("process/orphan-memory", "could not create completion pipe");
+        return;
+    }
+
+    int parent = fork();
+    if (parent == 0) {
+        close(gate[1]);
+        close(done[0]);
+        for (int i = 0; i < CHILDREN; i++) {
+            int pid = fork();
+            if (pid < 0) exit(1);
+            if (pid == 0) {
+                char byte;
+                if (read(gate[0], &byte, 1) != 0 ||
+                    set_test_break(base + child_heap) < 0) exit(2);
+                exit(write(done[1], "x", 1) == 1 ? 0 : 3);
+            }
+        }
+        exit(0);
+    }
+
+    close(gate[0]);
+    close(done[1]);
+    int status = parent > 0 ? wait(parent) : -1;
+    close(gate[1]); // Release all children together, after they have become orphans.
+    char buf[CHILDREN];
+    int total = 0;
+    int n;
+    while ((n = read(done[0], buf, sizeof(buf))) > 0) total += n;
+    close(done[0]);
+    // EOF means all of the children closed their descriptors during exit.
+    // Give the scheduler a turn to release the last execution stack.
+    sleep(20);
+    int recovered = set_test_break(peak) == (int)peak;
+    set_test_break(base);
+    check(status == 0 && n == 0 && total == CHILDREN,
+          "process/orphan-exits", "some orphaned children failed to finish");
+    check(recovered, "process/orphan-memory", "orphan exits left pages unreclaimed");
+}
+
 static void test_memory_pressure(void) {
     enum { CHUNK = 4 * 1024 * 1024, MAX_GROWTH = 256 * 1024 * 1024 };
     unsigned int base = set_test_break(0);
@@ -422,6 +494,11 @@ static void test_memory_pressure(void) {
     if (pid == 0) exit(43);
     check(pid > 0 && wait(pid) == 43 && recovered, "memory/oom-recovery",
           "failed allocations left pages unavailable or prevented later forks");
+
+    if (recovered && end > base) {
+        test_zombie_memory(base, end);
+        test_orphan_memory(base, end);
+    }
 }
 
 static void test_kernel_boundaries(void) {

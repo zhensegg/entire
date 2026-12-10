@@ -11,9 +11,9 @@ extern volatile unsigned int timer_ticks;
 struct task* current_task = NULL;
 static struct task* ready_queue = NULL;
 static unsigned int next_task_id = 1;
-static struct task* task_to_free = NULL;
+static struct task* exited_tasks = NULL;
 // Tasks that exited but still hold their struct for wait() reaping.
-// Singly linked through ->next (they are outside the ready ring).
+// Singly linked through ->znext (they are outside the ready ring).
 static struct task* zombie_list = NULL;
 
 // Kernel idle thread: keeps the scheduler's "find a runnable task" loop
@@ -300,9 +300,32 @@ static int task_has_living_parent(unsigned int pid) {
     return 0;
 }
 
-// Fully release a zombie: unlink from the zombie list and free every
-// resource it still holds (address space, kernel stack, struct).
-// Caller must hold interrupts disabled.
+// A detached task's next link belongs to this list until its execution
+// resources can be released. Interrupts must be disabled and we must
+// never free the stack or address space we are still executing on.
+static void cleanup_exited_tasks(void) {
+    struct task** link = &exited_tasks;
+    while (*link) {
+        struct task* t = *link;
+        if (t == current_task) {
+            link = &t->next;
+            continue;
+        }
+
+        *link = t->next;
+        destroy_address_space(t->page_dir);
+        free_kernel_stack(t->kernel_stack);
+        if (t->state == TASK_DEAD) {
+            kfree(t);
+        } else {
+            t->page_dir = NULL;
+            t->kernel_stack = 0;
+            t->next = NULL;
+        }
+    }
+}
+
+// Release the remaining exit record. Caller must hold interrupts disabled.
 static int reap_task(struct task* t) {
     struct task** pp = &zombie_list;
     while (*pp && *pp != t) pp = &(*pp)->znext;
@@ -310,9 +333,9 @@ static int reap_task(struct task* t) {
 
     *pp = t->znext;
 
-    destroy_address_space(t->page_dir);
-    free_kernel_stack(t->kernel_stack);
-
+    // The parent can run before the next scheduler pass. Drain any
+    // pending cleanup before freeing a record that the list may still own.
+    cleanup_exited_tasks();
     int status = t->exit_status;
     kfree(t);
     return status;
@@ -349,8 +372,9 @@ static void task_exit_common(struct task* t, int status) {
         wake_waiters_for_pid(t->id);
     } else {
         t->state = TASK_DEAD;
-        task_to_free = t; // Struct freed by the timer handler on a later tick.
     }
+    t->next = exited_tasks;
+    exited_tasks = t;
 }
 
 void task_mark_current_dead(void) {
@@ -371,14 +395,8 @@ static int termination_signal(const struct task* task) {
 }
 
 unsigned int timer_handler(unsigned int esp) {
-    if (task_to_free && task_to_free != current_task) {
-        // Execute task cleanup safely from an independent stack.
-        destroy_address_space(task_to_free->page_dir);
-        free_kernel_stack(task_to_free->kernel_stack);
-        kfree(task_to_free);
-        task_to_free = NULL;
-    }
-    
+    cleanup_exited_tasks();
+
     if (!current_task) {
         return esp;
     }
