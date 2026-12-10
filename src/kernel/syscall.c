@@ -63,12 +63,50 @@ static int validate_user_string(const char* str) {
         unsigned int* pt = (unsigned int*)(pd[pd_idx] & ~0xFFF);
         if (!(pt[pt_idx] & PAGE_PRESENT) || !(pt[pt_idx] & PAGE_USER)) return 0;
         
-        unsigned int page_end = (addr & ~0xFFF) + 4096;
-        while (addr < page_end) {
+        unsigned int remaining = PAGE_SIZE - (addr & (PAGE_SIZE - 1));
+        while (remaining--) {
             if (*(char*)addr == '\0') return 1;
+            if (addr == 0xffffffffu) return 0;
             addr++;
         }
     }
+}
+
+static void free_heap_page(unsigned int* pd, unsigned int address) {
+    unsigned int* table = (unsigned int*)(pd[address >> 22] & ~0xfffu);
+    unsigned int* entry = &table[(address >> 12) & 1023];
+    void* page = (void*)(*entry & ~0xfffu);
+    *entry = 0;
+    asm volatile("invlpg (%0)" :: "r"(address) : "memory");
+    pmm_free_page(page);
+}
+
+static unsigned int set_heap_break(unsigned int requested) {
+    if (!requested) return current_task->heap_end;
+    if (requested < current_task->heap_start || requested > USER_HEAP_LIMIT) return -1;
+
+    unsigned int* pd = current_task->page_dir;
+    unsigned int old_top = (current_task->heap_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    unsigned int new_top = (requested + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+    for (unsigned int address = old_top; address < new_top; address += PAGE_SIZE) {
+        void* page = pmm_alloc_page();
+        if (!page || vmm_map_page_ex(pd, address, (unsigned int)page,
+                                    PAGE_PRESENT | PAGE_USER | PAGE_WRITE) < 0) {
+            if (page) pmm_free_page(page);
+            while (address > old_top) {
+                address -= PAGE_SIZE;
+                free_heap_page(pd, address);
+            }
+            return -1;
+        }
+        // Invalidate any formerly cached mapping at this virtual address.
+        asm volatile("invlpg (%0)" :: "r"(address) : "memory");
+    }
+    for (unsigned int address = new_top; address < old_top; address += PAGE_SIZE)
+        free_heap_page(pd, address);
+
+    current_task->heap_end = requested;
+    return requested;
 }
 
 void syscall_handler(unsigned int esp) {
@@ -93,7 +131,7 @@ void syscall_handler(unsigned int esp) {
             destroy_current_process((int)arg1);
             break;
         case 3:
-            if (!validate_user_ptr((void*)arg2, arg3)) {
+            if (!validate_user_buffer((void*)arg2, arg3, 1)) {
                 vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
                 destroy_current_process(139);
                 break;
@@ -141,7 +179,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = fs_create_dir((const char*)arg1);
             break;
         case 11:
-            if (!validate_user_string((const char*)arg1) || !validate_user_ptr((void*)arg2, arg3)) {
+            if (!validate_user_string((const char*)arg1) || !validate_user_buffer((void*)arg2, arg3, 1)) {
                 destroy_current_process(139);
                 break;
             }
@@ -163,7 +201,7 @@ void syscall_handler(unsigned int esp) {
             break;
         case 14:
             {
-                if (!validate_user_ptr((void*)arg1, arg2)) {
+                if (!validate_user_buffer((void*)arg1, arg2, 1)) {
                     destroy_current_process(139);
                     break;
                 }
@@ -186,7 +224,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = fs_create_file((const char*)arg1);
             break;
         case 16:
-            if (!validate_user_ptr((void*)arg1, 6 * sizeof(int))) {
+            if (!validate_user_buffer((void*)arg1, 6 * sizeof(int), 1)) {
                 destroy_current_process(139);
                 break;
             }
@@ -198,7 +236,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = 0;
             break;
         case 17:
-            if (!validate_user_ptr((void*)arg1, 2 * sizeof(int))) {
+            if (!validate_user_buffer((void*)arg1, 2 * sizeof(int), 1)) {
                 destroy_current_process(139);
                 break;
             }
@@ -219,41 +257,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = elf_exec((const char*)arg1, (const char*)arg2, regs);
             break;
         case 20: // sys_brk
-            {
-                if (arg1 == 0) {
-                    regs->eax = current_task->heap_end;
-                } else if (arg1 >= current_task->heap_start) {
-                    unsigned int new_end = (arg1 + 0xFFF) & ~0xFFF;
-                    unsigned int old_end = current_task->heap_end;
-                    
-                    if (new_end > old_end) {
-                        for (unsigned int addr = old_end; addr < new_end; addr += PAGE_SIZE) {
-                            unsigned int phys = (unsigned int)pmm_alloc_page();
-                            if (!phys) {
-                                regs->eax = -1;
-                                return;
-                            }
-                            vmm_map_page_ex(current_task->page_dir, addr, phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-                        }
-                    } else if (new_end < old_end) {
-                        for (unsigned int addr = new_end; addr < old_end; addr += PAGE_SIZE) {
-                            unsigned int pd_index = addr >> 22;
-                            unsigned int pt_index = (addr >> 12) & 0x03FF;
-                            if (current_task->page_dir[pd_index] & PAGE_PRESENT) {
-                                unsigned int* pt = (unsigned int*)(current_task->page_dir[pd_index] & ~0xFFF);
-                                if (pt[pt_index] & PAGE_PRESENT) {
-                                    pmm_free_page((void*)(pt[pt_index] & ~0xFFF));
-                                    pt[pt_index] = 0;
-                                }
-                            }
-                        }
-                    }
-                    current_task->heap_end = arg1;
-                    regs->eax = current_task->heap_end;
-                } else {
-                    regs->eax = -1;
-                }
-            }
+            regs->eax = set_heap_break(arg1);
             break;
         case 21: // sys_dup2
             regs->eax = fs_dup2(arg1, arg2);
@@ -268,7 +272,7 @@ void syscall_handler(unsigned int esp) {
         case 24: // sys_get_processes
             // Bound max_count first: an unchecked arg2 * 40 could overflow
             // and bypass the buffer validation below.
-            if (arg2 == 0 || arg2 > 0x0FFFFFFF || !validate_user_ptr((void*)arg1, arg2 * 40)) { // 40 bytes per process_info struct (4+4+32)
+            if (arg2 == 0 || arg2 > 0xffffffffu / 40 || !validate_user_buffer((void*)arg1, arg2 * 40, 1)) { // 40 bytes per process_info struct (4+4+32)
                 regs->eax = -1;
                 break;
             }
@@ -318,7 +322,7 @@ void syscall_handler(unsigned int esp) {
             current_task->umask = arg1 & 0777;
             break;
         case 32: // sys_stat
-            if (!validate_user_string((const char*)arg1) || !validate_user_ptr((void*)arg2, sizeof(struct fs_stat))) {
+            if (!validate_user_string((const char*)arg1) || !validate_user_buffer((void*)arg2, sizeof(struct fs_stat), 1)) {
                 destroy_current_process(139);
                 break;
             }
@@ -347,7 +351,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = sys_uring_free((int)arg1);
             break;
         default:
-            vga_print("Unknown syscall!\n");
+            regs->eax = -1;
             break;
     }
 }

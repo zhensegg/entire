@@ -16,8 +16,8 @@ static void memory_reserve_range(unsigned int start, unsigned int end) {
     for (unsigned int page = first_page; page <= last_page && page < bitmap_size; page++) {
         size_t word = page / 32;
         size_t bit = page % 32;
-        if ((bitmap[word] & (1 << bit)) == 0) {
-            bitmap[word] |= (1 << bit);
+        if ((bitmap[word] & (1u << bit)) == 0) {
+            bitmap[word] |= (1u << bit);
             used_memory += PAGE_SIZE;
         }
     }
@@ -44,7 +44,7 @@ void memory_init(struct multiboot_info* mbi) {
     
     for (unsigned int addr = 0; addr < end_addr; addr += PAGE_SIZE) {
         unsigned int page = addr / PAGE_SIZE;
-        bitmap[page / 32] |= (1 << (page % 32));
+        bitmap[page / 32] |= (1u << (page % 32));
         used_memory += PAGE_SIZE;
     }
 
@@ -70,8 +70,8 @@ void* pmm_alloc_page(void) {
         size_t word = i / 32;
         size_t bit = i % 32;
         
-        if ((bitmap[word] & (1 << bit)) == 0) {
-            bitmap[word] |= (1 << bit);
+        if ((bitmap[word] & (1u << bit)) == 0) {
+            bitmap[word] |= (1u << bit);
             used_memory += PAGE_SIZE;
             
             unsigned int* ptr = (unsigned int*)(i * PAGE_SIZE);
@@ -92,12 +92,12 @@ void* pmm_alloc_pages(unsigned int count) {
     unsigned int start = 0;
     unsigned int run = 0;
     for (size_t i = 0; i < bitmap_size; i++) {
-        if ((bitmap[i / 32] & (1 << (i % 32))) == 0) {
+        if ((bitmap[i / 32] & (1u << (i % 32))) == 0) {
             if (run == 0) start = i;
             run++;
             if (run == count) {
                 for (unsigned int p = start; p < start + count; p++) {
-                    bitmap[p / 32] |= (1 << (p % 32));
+                    bitmap[p / 32] |= (1u << (p % 32));
                     used_memory += PAGE_SIZE;
                     unsigned int* ptr = (unsigned int*)(p * PAGE_SIZE);
                     for (int j = 0; j < 1024; j++) ptr[j] = 0;
@@ -115,15 +115,17 @@ void* pmm_alloc_pages(unsigned int count) {
 
 void pmm_free_page(void* ptr) {
     unsigned int addr = (unsigned int)ptr;
-    if (addr % PAGE_SIZE != 0) return;
+    if (addr % PAGE_SIZE != 0 || addr < (unsigned int)&kernel_end) return;
     
     unsigned int page = addr / PAGE_SIZE;
     if (page < bitmap_size) {
         unsigned int flags = irq_save();
         size_t word = page / 32;
         size_t bit = page % 32;
-        bitmap[word] &= ~(1 << bit);
-        used_memory -= PAGE_SIZE;
+        if (bitmap[word] & (1u << bit)) {
+            bitmap[word] &= ~(1u << bit);
+            used_memory -= PAGE_SIZE;
+        }
         irq_restore(flags);
     }
 }
@@ -183,7 +185,7 @@ void* kmalloc(size_t size) {
         for (size_t i = 0; i < bitmap_size; i++) {
             size_t word = i / 32;
             size_t bit = i % 32;
-            if ((bitmap[word] & (1 << bit)) == 0) {
+            if ((bitmap[word] & (1u << bit)) == 0) {
                 if (count == 0) start_page = i;
                 count++;
                 if (count == pages_needed) break;
@@ -194,7 +196,7 @@ void* kmalloc(size_t size) {
         
         if (count >= pages_needed) {
             for (size_t i = start_page; i < start_page + pages_needed; i++) {
-                bitmap[i / 32] |= (1 << (i % 32));
+                bitmap[i / 32] |= (1u << (i % 32));
                 used_memory += PAGE_SIZE;
                 unsigned int phys = i * PAGE_SIZE;
                 // Ensure it's mapped in the kernel page directory if it's beyond 16MB

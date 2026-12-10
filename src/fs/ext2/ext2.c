@@ -573,13 +573,15 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
 }
 
 int ext2_list_dir(const char* path, char* output, unsigned int output_size, int detailed) {
-    (void)output_size;
+    if (!output_size) return -1;
     ext2_inode_t dir_inode;
     if (ext2_resolve_path(path, &dir_inode, NULL) < 0) return -1;
     
     if (!(dir_inode.i_mode & EXT2_S_IFDIR)) return -1;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) return -1;
+    size_t written = 0;
     uint32_t blocks = dir_inode.i_size / block_size + (dir_inode.i_size % block_size ? 1 : 0);
     
     output[0] = '\0';
@@ -591,33 +593,34 @@ int ext2_list_dir(const char* path, char* output, unsigned int output_size, int 
         ext2_read_block(pblock, block_buf);
         uint32_t offset = 0;
         
-        while (offset < block_size) {
+        while (block_size - offset >= 8) {
             ext2_dir_entry_t* entry = (ext2_dir_entry_t*)(block_buf + offset);
+            if (entry->rec_len < 8 || entry->rec_len > block_size - offset ||
+                entry->name_len > entry->rec_len - 8) break;
             if (entry->inode != 0 && entry->name_len > 0) {
                 char name[256];
                 memcpy(name, entry->name, entry->name_len);
                 name[entry->name_len] = '\0';
                 
+                char line[320];
+                int length;
                 if (detailed) {
-                    ext2_inode_t child_inode;
-                    ext2_read_inode(entry->inode, &child_inode);
-                    char line[512];
-                    char type = (child_inode.i_mode & EXT2_S_IFDIR) ? 'd' : '-';
-                    
-                    sprintf(line, "%d", child_inode.i_size);
-                    strcat(output, "2026-01-01 00:00  ");
-                    strcat(output, line);
-                    strcat(output, "  ");
-                    if (type == 'd') strcat(output, "/");
-                    strcat(output, name);
-                    strcat(output, "\n");
+                    ext2_inode_t child;
+                    ext2_read_inode(entry->inode, &child);
+                    const char* prefix = (child.i_mode & EXT2_S_IFDIR) ? "/" : "";
+                    length = sprintf(line, "2026-01-01 00:00  %u  %s%s\n",
+                                     child.i_size, prefix, name);
                 } else {
-                    if (entry->file_type == EXT2_FT_DIR) strcat(output, "/");
-                    strcat(output, name);
-                    strcat(output, " ");
+                    const char* prefix = entry->file_type == EXT2_FT_DIR ? "/" : "";
+                    length = sprintf(line, "%s%s ", prefix, name);
                 }
+                if ((size_t)length >= output_size - written) {
+                    kfree(block_buf);
+                    return 0;
+                }
+                memcpy(output + written, line, length + 1);
+                written += length;
             }
-            if (entry->rec_len == 0) break;
             offset += entry->rec_len;
         }
     }

@@ -158,6 +158,31 @@ static void test_pipes(void) {
 }
 
 // ---- T6: signals via kill ----------------------------------------------
+static int set_test_break(unsigned int address) {
+    int result;
+    asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
+    return result;
+}
+
+static void test_kernel_boundaries(void) {
+    check(kill(1, 9) < 0 && kill(1, 2) < 0, "signal/idle-protected", "idle accepted a signal");
+    int initial = set_test_break(0);
+    check(initial > 0 && set_test_break(0xffffffffu) == -1 && set_test_break(0) == initial,
+          "memory/invalid-brk", "out-of-range request changed the break");
+
+    char tiny[2] = {0, 'X'};
+    listdir("/", tiny, 1, 1);
+    check(tiny[1] == 'X', "fs/list-small-buffer", "listing wrote past its output buffer");
+
+    int first = fork();
+    if (first == 0) exit(41);
+    int second = fork();
+    if (second == 0) exit(42);
+    sleep(100);
+    check(first > 0 && second > 0 && wait(first) == 41 && wait(second) == 42,
+          "process/multiple-zombies", "a completed child became uncollectable");
+}
+
 static void test_signals(void) {
     int pid = fork();
     if (pid == 0) {
@@ -316,6 +341,7 @@ int main(int argc, char** argv) {
     test_pipes();
     test_uring();
     test_uring_exit_cleanup();
+    test_kernel_boundaries();
     test_signals();
     run_utility("/bin/ps.elf", "ps", "util/ps");
     run_utility("/bin/ls.elf", "ls /", "util/ls");

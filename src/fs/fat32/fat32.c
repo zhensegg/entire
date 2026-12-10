@@ -834,7 +834,7 @@ int fat32_list_dir(const char* path, char* output, unsigned int output_size, int
                         out_len += strlen(entry_buf);
                     }
                 } else {
-                    if (out_len + n + 1 < output_size) {
+                    if (out_len + n + (out_len != 0) + ((dir[j].attributes & FAT_ATTR_DIRECTORY) != 0) < output_size) {
                         if (out_len > 0) {
                             output[out_len++] = ' ';
                             output[out_len] = '\0';

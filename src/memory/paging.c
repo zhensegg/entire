@@ -37,10 +37,10 @@ void paging_init(void) {
     vga_print("Paging enabled.\n");
 }
 
-void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
+int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
     // Page-table allocation plus entry write must be atomic: two concurrent
     // first-touch mappings could otherwise create duplicate tables.
-    if (page_dir != kernel_page_dir && pde_is_device_shared(virt_addr >> 22)) return;
+    if (page_dir != kernel_page_dir && pde_is_device_shared(virt_addr >> 22)) return -1;
     unsigned int irq_flags = irq_save();
     unsigned int pd_index = virt_addr >> 22;
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
@@ -49,7 +49,7 @@ void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned in
         unsigned int* new_pt = (unsigned int*)pmm_alloc_page();
         if (!new_pt) {
             irq_restore(irq_flags);
-            return;
+            return -1;
         }
         for (int i = 0; i < 1024; i++) {
             new_pt[i] = 0;
@@ -60,6 +60,7 @@ void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned in
     unsigned int* pt = (unsigned int*)(page_dir[pd_index] & ~0xFFF);
     pt[pt_index] = (phys_addr & ~0xFFF) | flags;
     irq_restore(irq_flags);
+    return 0;
 }
 
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
@@ -113,25 +114,39 @@ unsigned int* clone_address_space(unsigned int* current_pd) {
         if (pde_is_device_shared(i)) continue;
         if (current_pd[i] & PAGE_PRESENT) {
             unsigned int* parent_pt = (unsigned int*)(current_pd[i] & ~0xFFF);
-            unsigned int* new_pt = (unsigned int*)pmm_alloc_page();
-            
-            for (int j = 0; j < 1024; j++) {
-                if (parent_pt[j] & PAGE_PRESENT) {
-                    unsigned int phys = (unsigned int)pmm_alloc_page();
-                    unsigned int flags = parent_pt[j] & 0xFFF;
-                    new_pt[j] = phys | flags;
-                    
-                    unsigned int parent_phys = parent_pt[j] & ~0xFFF;
-                    extern void* memcpy(void* dest, const void* src, size_t n);
-                    memcpy((void*)phys, (void*)parent_phys, 4096);
-                } else {
-                    new_pt[j] = 0;
-                }
+            unsigned int* new_pt = pmm_alloc_page();
+            if (!new_pt) {
+                destroy_address_space(new_pd);
+                return NULL;
             }
             new_pd[i] = ((unsigned int)new_pt) | (current_pd[i] & 0xFFF);
+
+            for (int j = 0; j < 1024; j++) {
+                if (!(parent_pt[j] & PAGE_PRESENT)) continue;
+                void* page = pmm_alloc_page();
+                if (!page) {
+                    destroy_address_space(new_pd);
+                    return NULL;
+                }
+                new_pt[j] = (unsigned int)page | (parent_pt[j] & 0xFFF);
+                memcpy(page, (void*)(parent_pt[j] & ~0xFFF), PAGE_SIZE);
+            }
         }
     }
     return new_pd;
+}
+
+void destroy_address_space(unsigned int* pd) {
+    if (!pd) return;
+    for (unsigned int i = USER_IMAGE_BASE >> 22; i < 1024; i++) {
+        if (pde_is_device_shared(i) || !(pd[i] & PAGE_PRESENT)) continue;
+        unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
+        for (int j = 0; j < 1024; j++) {
+            if (pt[j] & PAGE_PRESENT) pmm_free_page((void*)(pt[j] & ~0xFFF));
+        }
+        pmm_free_page(pt);
+    }
+    pmm_free_page(pd);
 }
 
 void vmm_unmap_page(unsigned int virt_addr) {

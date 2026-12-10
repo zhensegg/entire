@@ -531,6 +531,7 @@ int fs_delete(const char* path) {
 }
 
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed) {
+    if (!output_size) return -1;
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
     
@@ -540,11 +541,8 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     
     if (strcmp(abs_path, "/") == 0) {
-        if (detailed) {
-            strcat(output, "2026-01-01 00:00  0  /dev\n");
-        } else {
-            strcat(output, "/dev ");
-        }
+        const char* dev = detailed ? "2026-01-01 00:00  0  /dev\n" : "/dev ";
+        if (strlen(dev) < output_size) strcpy(output, dev);
     }
     
     if (driver && driver->list_dir) {

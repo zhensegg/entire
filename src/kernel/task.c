@@ -1,4 +1,5 @@
 #include "task.h"
+#include "syscall.h"
 #include "uring.h"
 #include "net/net.h"
 #include "../drivers/pit/pit.h"
@@ -17,8 +18,6 @@ static struct task* zombie_list = NULL;
 
 // Kernel idle thread: keeps the scheduler's "find a runnable task" loop
 // finite and parks the CPU with hlt when nothing else is ready.
-static struct task* disk_worker;
-
 static void idle_task_entry(void) {
     for (;;) {
         net_update();
@@ -61,19 +60,27 @@ void tasking_init(void) {
     fs_open("/dev/tty0"); // 1: stdout
     fs_open("/dev/tty0"); // 2: stderr
     
-    struct task* idle = create_task(idle_task_entry);
-    if (idle) {
-        strcpy(idle->name, "idle");
-    }
-    disk_worker = create_task(uring_disk_worker);
-    strcpy(disk_worker->name, "uring-disk");
+    struct task* idle_task = create_task(idle_task_entry);
+    if (idle_task) strcpy(idle_task->name, "idle");
+    struct task* worker = create_task(uring_disk_worker);
+    if (worker) strcpy(worker->name, "uring-disk");
 }
 
 struct task* create_task(void (*entry_point)(void)) {
     // Prevent race conditions by disabling interrupts during task creation.
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     
     struct task* new_task = (struct task*)kmalloc(sizeof(struct task));
+    if (!new_task) {
+        irq_restore(flags);
+        return NULL;
+    }
+    unsigned int* stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    if (!stack) {
+        kfree(new_task);
+        irq_restore(flags);
+        return NULL;
+    }
     new_task->id = next_task_id++;
     new_task->page_dir = NULL;
     new_task->state = TASK_READY;
@@ -101,7 +108,6 @@ struct task* create_task(void (*entry_point)(void)) {
     fs_init_task_files(new_task, NULL);
     new_task->name[0] = '\0';
     
-    unsigned int* stack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
     
     unsigned int* stack_top = (unsigned int*)((unsigned int)stack + KERNEL_STACK_SIZE);
     
@@ -130,7 +136,7 @@ struct task* create_task(void (*entry_point)(void)) {
     last->next = new_task;
     new_task->next = ready_queue;
     
-    asm volatile("sti");
+    irq_restore(flags);
     return new_task;
 }
 
@@ -199,10 +205,15 @@ void create_user_task(void (*entry_point)(void)) {
     asm volatile("sti");
 }
 
-struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int ustack_top) {
-    asm volatile("cli");
+struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int ustack_top, unsigned int heap_start) {
+    unsigned int flags = irq_save();
     
     struct task* new_task = (struct task*)kmalloc(sizeof(struct task));
+    if (!new_task) { irq_restore(flags); return NULL; }
+    unsigned int* kstack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    if (!kstack) { kfree(new_task); irq_restore(flags); return NULL; }
+    new_task->heap_start = heap_start;
+    new_task->heap_end = heap_start;
     new_task->id = next_task_id++;
     new_task->page_dir = page_dir;
     new_task->state = TASK_READY;
@@ -231,7 +242,6 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     fs_init_task_files(new_task, current_task);
     new_task->name[0] = '\0';
     
-    unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
     unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + KERNEL_STACK_SIZE);
     
     *(--stack_top) = 0x23;         
@@ -259,7 +269,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     last->next = new_task;
     new_task->next = ready_queue;
     
-    asm volatile("sti");
+    irq_restore(flags);
     return new_task;
 }
 
@@ -345,23 +355,7 @@ static int reap_task(struct task* t) {
 
     *pp = t->znext;
 
-    unsigned int* pd = t->page_dir;
-    if (pd) {
-        for (int i = 32; i < 1024; i++) {
-            if (pde_is_device_shared(i)) continue;
-            if (pd[i] & PAGE_PRESENT) {
-                unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
-                for (int j = 0; j < 1024; j++) {
-                    if (pt[j] & PAGE_PRESENT) {
-                        pmm_free_page((void*)(pt[j] & ~0xFFF));
-                    }
-                }
-                pmm_free_page((void*)pt);
-            }
-        }
-        pmm_free_page((void*)pd);
-        t->page_dir = NULL;
-    }
+    destroy_address_space(t->page_dir);
     if (t->kernel_stack) {
         for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
             pmm_free_page((void*)(t->kernel_stack - (pg + 1) * 4096));
@@ -378,17 +372,9 @@ static int reap_task(struct task* t) {
 // nobody waits for do not leak their task structs.
 static void orphan_sweep(unsigned int ppid) {
     struct task* iter = zombie_list;
-    struct task* prev = NULL;
     while (iter) {
         struct task* next = iter->znext;
-        if (iter->ppid == ppid) {
-            if (prev) prev->znext = next;
-            else zombie_list = next;
-            iter->znext = NULL;
-            reap_task(iter);
-        } else {
-            prev = iter;
-        }
+        if (iter->ppid == ppid) reap_task(iter);
         iter = next;
     }
 }
@@ -408,7 +394,7 @@ static void task_exit_common(struct task* t, int status) {
 
     if (task_has_living_parent(t->ppid)) {
         t->state = TASK_ZOMBIE;
-        t->next = zombie_list;
+        t->znext = zombie_list;
         zombie_list = t;
         wake_waiters_for_pid(t->id);
     } else {
@@ -437,22 +423,7 @@ static int termination_signal(const struct task* task) {
 unsigned int timer_handler(unsigned int esp) {
     if (task_to_free && task_to_free != current_task) {
         // Execute task cleanup safely from an independent stack.
-        unsigned int* pd = task_to_free->page_dir;
-        if (pd) {
-            for (int i = 32; i < 1024; i++) {
-                if (pde_is_device_shared(i)) continue;
-                if (pd[i] & PAGE_PRESENT) {
-                    unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
-                    for (int j = 0; j < 1024; j++) {
-                        if (pt[j] & PAGE_PRESENT) {
-                            pmm_free_page((void*)(pt[j] & ~0xFFF));
-                        }
-                    }
-                    pmm_free_page((void*)pt);
-                }
-            }
-            pmm_free_page((void*)pd);
-        }
+        destroy_address_space(task_to_free->page_dir);
         if (task_to_free->kernel_stack) {
             for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
                 pmm_free_page((void*)(task_to_free->kernel_stack - (pg + 1) * 4096));
@@ -512,8 +483,8 @@ unsigned int timer_handler(unsigned int esp) {
         return esp;
     }
     
-    // State modification is omitted as kernel threads default to a ready state unless sleeping.
-    
+    if (current_task->state == TASK_RUNNING) current_task->state = TASK_READY;
+    next_task->state = TASK_RUNNING;
     current_task = next_task;
     
     // Update the TSS stack pointer for privilege level transitions.
@@ -606,17 +577,26 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
 }
 
 int task_fork(unsigned int esp) {
-    asm volatile("cli");
+    unsigned int flags = irq_save();
     struct task* parent = current_task;
-    
-    extern unsigned int* clone_address_space(unsigned int* current_pd);
-    unsigned int* new_pd = clone_address_space(parent->page_dir);
-    if (!new_pd) {
-        asm volatile("sti");
+    unsigned int start = parent->kernel_stack - KERNEL_STACK_SIZE;
+    if (!parent->page_dir || esp < start || esp >= parent->kernel_stack) {
+        irq_restore(flags);
         return -1;
     }
-    
-    struct task* child = (struct task*)kmalloc(sizeof(struct task));
+
+    struct task* child = kmalloc(sizeof(*child));
+    if (!child) { irq_restore(flags); return -1; }
+    unsigned int* new_pd = clone_address_space(parent->page_dir);
+    if (!new_pd) { kfree(child); irq_restore(flags); return -1; }
+    void* stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    if (!stack) {
+        destroy_address_space(new_pd);
+        kfree(child);
+        irq_restore(flags);
+        return -1;
+    }
+
     child->id = next_task_id++;
     child->page_dir = new_pd;
     child->state = TASK_READY;
@@ -635,53 +615,12 @@ int task_fork(unsigned int esp) {
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
     
-    unsigned int new_kstack_phys = (unsigned int)pmm_alloc_pages(KERNEL_STACK_PAGES);
-    unsigned int scratch_vaddr = 0xE0000000;
-    for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
-        vmm_map_page_ex(parent->page_dir, scratch_vaddr + pg * 4096,
-                        new_kstack_phys + pg * 4096, PAGE_PRESENT | PAGE_WRITE);
-        asm volatile("invlpg (%0)" :: "r"(scratch_vaddr + pg * 4096) : "memory");
-    }
-    
-    unsigned int parent_kstack_start = (parent->kernel_stack - KERNEL_STACK_SIZE);
-    
-    if (parent_kstack_start >= (128 * 1024 * 1024)) {
-        extern void vga_print(const char*);
-        vga_print("task_fork: parent_kstack_start is invalid or corrupted!\n");
-        kfree(child);
-        for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
-            pmm_free_page((void*)(new_kstack_phys + pg * 4096));
-        }
-        for (int i = 32; i < 1024; i++) {
-            if (pde_is_device_shared(i)) continue;
-            if (new_pd[i] & PAGE_PRESENT) {
-                unsigned int* pt = (unsigned int*)(new_pd[i] & ~0xFFF);
-                for (int j = 0; j < 1024; j++) {
-                    if (pt[j] & PAGE_PRESENT) pmm_free_page((void*)(pt[j] & ~0xFFF));
-                }
-                pmm_free_page((void*)pt);
-            }
-        }
-        pmm_free_page((void*)new_pd);
-        asm volatile("sti");
-        return -1;
-    }
-    
-    extern void* memcpy(void* dest, const void* src, size_t n);
-    memcpy((void*)scratch_vaddr, (void*)parent_kstack_start, KERNEL_STACK_SIZE);
-    
-    unsigned int esp_offset = esp - parent_kstack_start;
-    child->kernel_stack = new_kstack_phys + KERNEL_STACK_SIZE;
-    child->esp = new_kstack_phys + esp_offset;
-    
-    unsigned int* child_regs_eax = (unsigned int*)(scratch_vaddr + esp_offset + 28);
-    *child_regs_eax = 0;
-    
-    for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
-        vmm_map_page_ex(parent->page_dir, scratch_vaddr + pg * 4096, 0, 0);
-        asm volatile("invlpg (%0)" :: "r"(scratch_vaddr + pg * 4096) : "memory");
-    }
-    
+    memcpy(stack, (const void*)start, KERNEL_STACK_SIZE);
+    child->kernel_stack = (unsigned int)stack + KERNEL_STACK_SIZE;
+    child->esp = (unsigned int)stack + (esp - start);
+    ((struct registers*)child->esp)->eax = 0;
+    strcpy(child->name, parent->name);
+
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
         last = last->next;
@@ -691,18 +630,18 @@ int task_fork(unsigned int esp) {
     last->next = child;
     child->next = ready_queue;
     
-    asm volatile("sti");
+    irq_restore(flags);
     return child->id;
 }
 
 int task_kill(unsigned int pid, int signal) {
     if (pid == 0) return -1;
-    if (signal < 0 || signal > 31) return -1;
+    if (signal != 0 && signal != 2 && signal != 9) return -1;
     struct task* iter = ready_queue;
     if (!iter) return -1;
     do {
         if (iter->id == pid) {
-            if (iter == disk_worker) return -1;
+            if (!iter->page_dir) return -1; // Kernel threads are outside the user signal API.
             // Permission check: only root may signal arbitrary processes,
             // everyone else is restricted to their own processes.
             if (current_task && current_task->euid != 0 &&
@@ -710,6 +649,7 @@ int task_kill(unsigned int pid, int signal) {
                 iter->uid != current_task->uid) {
                 return -1;
             }
+            if (signal == 0) return 0;
             unsigned int flags = irq_save();
             iter->pending_signals |= (1u << signal);
             if ((signal == 2 || signal == 9) && iter->state == TASK_SLEEPING) {
@@ -747,7 +687,7 @@ int task_get_processes(void* buffer, int max_count) {
         for (i = 0; i < 31 && iter->name[i]; i++) {
             info[count].name[i] = iter->name[i];
         }
-        info[count].name[i] = '\0';
+        while (i < 32) info[count].name[i++] = '\0';
         
         count++;
         iter = iter->next;
@@ -762,7 +702,7 @@ int task_get_processes(void* buffer, int max_count) {
         for (i = 0; i < 31 && iter->name[i]; i++) {
             info[count].name[i] = iter->name[i];
         }
-        info[count].name[i] = '\0';
+        while (i < 32) info[count].name[i++] = '\0';
         
         count++;
     }

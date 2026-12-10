@@ -8,6 +8,61 @@
 #include "syscall.h"
 #include "uring.h"
 
+static int valid_elf_header(const Elf32_Ehdr* header) {
+    return memcmp(header->e_ident, "\177ELF\1\1\1", 7) == 0 &&
+           header->e_type == 2 && header->e_machine == 3 && header->e_version == 1 &&
+           header->e_phentsize == sizeof(Elf32_Phdr) && header->e_phnum &&
+           header->e_phoff <= 0xffffffffu - header->e_phnum * sizeof(Elf32_Phdr);
+}
+
+static int prepare_pages(unsigned int* pd, unsigned int start, unsigned int end) {
+    for (unsigned int addr = start & ~(PAGE_SIZE - 1); addr < end; addr += PAGE_SIZE) {
+        if (pd[addr >> 22] & PAGE_PRESENT) {
+            unsigned int* table = (unsigned int*)(pd[addr >> 22] & ~0xfffu);
+            if (table[(addr >> 12) & 1023] & PAGE_PRESENT) continue;
+        }
+        void* page = pmm_alloc_page();
+        if (!page) return -1;
+        if (vmm_map_page_ex(pd, addr, (unsigned int)page, PAGE_PRESENT | PAGE_USER | PAGE_WRITE) < 0) {
+            pmm_free_page(page);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static unsigned int prepare_elf(unsigned int* pd, const Elf32_Ehdr* header,
+                                const Elf32_Phdr* phdrs, unsigned int file_size) {
+    unsigned int top = 0;
+    int valid_entry = 0;
+    for (unsigned int i = 0; i < header->e_phnum; i++) {
+        const Elf32_Phdr* ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD) continue;
+        if (ph->p_filesz > ph->p_memsz || ph->p_offset > file_size ||
+            ph->p_filesz > file_size - ph->p_offset || ph->p_vaddr < USER_IMAGE_BASE ||
+            ph->p_vaddr >= USER_HEAP_LIMIT || ph->p_memsz > USER_HEAP_LIMIT - ph->p_vaddr)
+            return 0;
+        unsigned int end = ph->p_vaddr + ph->p_memsz;
+        if (!ph->p_memsz) continue;
+        if ((ph->p_flags & 1) && header->e_entry >= ph->p_vaddr && header->e_entry < end)
+            valid_entry = 1;
+        if (prepare_pages(pd, ph->p_vaddr, end) < 0) return 0;
+        if (end > top) top = end;
+    }
+    if (!valid_entry || prepare_pages(pd, USER_HEAP_LIMIT, USER_STACK_TOP) < 0) return 0;
+    return (top + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
+}
+
+static int read_segments(int fd, const Elf32_Ehdr* header, const Elf32_Phdr* phdrs) {
+    for (unsigned int i = 0; i < header->e_phnum; i++) {
+        const Elf32_Phdr* ph = &phdrs[i];
+        if (ph->p_type != PT_LOAD || !ph->p_filesz) continue;
+        if (fs_seek(fd, ph->p_offset) < 0 ||
+            fs_read(fd, (char*)ph->p_vaddr, ph->p_filesz) != (int)ph->p_filesz) return -1;
+    }
+    return 0;
+}
+
 int elf_load(const char* filename) {
     int fd = fs_open(filename);
     if (fd < 0) {
@@ -16,7 +71,8 @@ int elf_load(const char* filename) {
     }
     
     struct fs_stat st;
-    if (fs_stat(filename, &st) == 0) {
+    int has_stat = fs_stat(filename, &st) == 0;
+    if (has_stat) {
         extern struct task* current_task;
         if (current_task && current_task->euid != 0) {
             if (st.uid == current_task->euid) {
@@ -36,8 +92,7 @@ int elf_load(const char* filename) {
         return -1;
     }
     
-    unsigned int magic = *(unsigned int*)ehdr.e_ident;
-    if (magic != ELF_MAGIC || ehdr.e_type != 2) {
+    if (!has_stat || (st.mode & 0170000u) != 0100000u || !valid_elf_header(&ehdr)) {
         vga_print("ELF: Invalid magic number or type.\n");
         fs_close(fd);
         return -1;
@@ -68,6 +123,14 @@ int elf_load(const char* filename) {
         return -1;
     }
     
+    unsigned int heap_start = prepare_elf(new_pd, &ehdr, phdrs, st.size);
+    if (!heap_start) {
+        destroy_address_space(new_pd);
+        kfree(phdrs);
+        fs_close(fd);
+        return -1;
+    }
+
     unsigned int current_pd;
     asm volatile("mov %%cr3, %0" : "=r"(current_pd));
     // The following section dereferences user-space virtual addresses
@@ -78,34 +141,17 @@ int elf_load(const char* filename) {
     unsigned int irq_flags = irq_save();
     asm volatile("mov %0, %%cr3" :: "r"(new_pd));
     
-    for (int i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_LOAD) {
-            unsigned int vaddr = phdrs[i].p_vaddr;
-            unsigned int memsz = phdrs[i].p_memsz;
-            unsigned int filesz = phdrs[i].p_filesz;
-            unsigned int offset = phdrs[i].p_offset;
-            
-            for (unsigned int p = 0; p < memsz; p += PAGE_SIZE) {
-                unsigned int phys = (unsigned int)pmm_alloc_page();
-                vmm_map_page_ex(new_pd, vaddr + p, phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-            }
-            
-            if (filesz > 0) {
-                fs_seek(fd, offset);
-                fs_read(fd, (char*)vaddr, filesz);
-            }
-            
-            if (memsz > filesz) {
-                memset((void*)(vaddr + filesz), 0, memsz - filesz);
-            }
-        }
+    if (read_segments(fd, &ehdr, phdrs) < 0) {
+        asm volatile("mov %0, %%cr3" :: "r"(current_pd) : "memory");
+        fs_unlock_disk();
+        irq_restore(irq_flags);
+        destroy_address_space(new_pd);
+        kfree(phdrs);
+        fs_close(fd);
+        return -1;
     }
-    
-    unsigned int user_stack_top = 0xB0000000;
-    for (int s = 1; s <= 4; s++) {
-        unsigned int user_stack_phys = (unsigned int)pmm_alloc_page();
-        vmm_map_page_ex(new_pd, user_stack_top - (s * PAGE_SIZE), user_stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-    }
+
+    unsigned int user_stack_top = USER_STACK_TOP;
     
     unsigned int esp = user_stack_top;
     
@@ -142,13 +188,15 @@ int elf_load(const char* filename) {
     kfree(phdrs);
     fs_close(fd);
     
-    struct task* t = create_process(new_pd, ehdr.e_entry, esp);
-    
-    if (t && fs_stat(filename, &st) == 0) {
-        if (st.mode & 0x0800) t->euid = st.uid; // SUID
-        if (st.mode & 0x0400) t->egid = st.gid; // SGID
+    unsigned int flags = irq_save();
+    struct task* t = create_process(new_pd, ehdr.e_entry, esp, heap_start);
+    if (t) {
+        if (st.mode & 0x0800) t->euid = st.uid;
+        if (st.mode & 0x0400) t->egid = st.gid;
     }
-    
+    irq_restore(flags);
+    if (!t) destroy_address_space(new_pd);
+
     return t ? (int)t->id : -1;
 }
 
@@ -186,8 +234,7 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
         return -1;
     }
     
-    unsigned int magic = *(unsigned int*)ehdr.e_ident;
-    if (magic != ELF_MAGIC || ehdr.e_type != 2) {
+    if (!has_stat || (st.mode & 0170000u) != 0100000u || !valid_elf_header(&ehdr)) {
         fs_close(fd);
         return -1;
     }
@@ -213,6 +260,14 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
         return -1;
     }
     
+    unsigned int heap_start = prepare_elf(new_pd, &ehdr, phdrs, st.size);
+    if (!heap_start) {
+        destroy_address_space(new_pd);
+        kfree(phdrs);
+        fs_close(fd);
+        return -1;
+    }
+
     // The syscall path belongs to the old address space. Keep a kernel copy
     // for argv[0] before switching page directories.
     char exec_path[FS_PATH_MAX];
@@ -234,46 +289,21 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     fs_lock_disk();
     unsigned int irq_flags = irq_save();
     
-    uring_release_task(current_task);
+    asm volatile("mov %0, %%cr3" :: "r"(new_pd) : "memory");
+    if (read_segments(fd, &ehdr, phdrs) < 0) {
+        asm volatile("mov %0, %%cr3" :: "r"(old_pd) : "memory");
+        fs_unlock_disk();
+        irq_restore(irq_flags);
+        destroy_address_space(new_pd);
+        kfree(phdrs);
+        fs_close(fd);
+        return -1;
+    }
 
-    // Switch immediately to new page directory so we can read directly into memory
+    uring_release_task(current_task);
     current_task->page_dir = new_pd;
-    asm volatile("mov %0, %%cr3" :: "r"(new_pd));
-    
-    for (int i = 0; i < ehdr.e_phnum; i++) {
-        if (phdrs[i].p_type == PT_LOAD) {
-            unsigned int vaddr = phdrs[i].p_vaddr;
-            unsigned int memsz = phdrs[i].p_memsz;
-            unsigned int filesz = phdrs[i].p_filesz;
-            unsigned int offset = phdrs[i].p_offset;
-            
-            for (unsigned int p = 0; p < memsz; p += PAGE_SIZE) {
-                unsigned int phys = (unsigned int)pmm_alloc_page();
-                vmm_map_page_ex(new_pd, vaddr + p, phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-            }
-            
-            if (filesz > 0) {
-                fs_seek(fd, offset);
-                fs_read(fd, (char*)vaddr, filesz);
-            }
-            
-            if (memsz > filesz) {
-                memset((void*)(vaddr + filesz), 0, memsz - filesz);
-            }
-            
-            unsigned int segment_end = vaddr + memsz;
-            if (segment_end > current_task->heap_start) {
-                current_task->heap_start = (segment_end + 0xFFF) & ~0xFFF;
-                current_task->heap_end = current_task->heap_start;
-            }
-        }
-    }
-    
-    unsigned int user_stack_top = 0xB0000000;
-    for (int s = 1; s <= 4; s++) {
-        unsigned int user_stack_phys = (unsigned int)pmm_alloc_page();
-        vmm_map_page_ex(new_pd, user_stack_top - (s * PAGE_SIZE), user_stack_phys, PAGE_PRESENT | PAGE_WRITE | PAGE_USER);
-    }
+
+    unsigned int user_stack_top = USER_STACK_TOP;
     
     unsigned int esp = user_stack_top;
     
@@ -334,21 +364,10 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     esp -= 4;
     *(unsigned int*)esp = 0;
     
-    // Clean up old address space
-    for (int i = 256; i < 1024; i++) {
-            if (pde_is_device_shared(i)) continue;
-        if (old_pd[i] & PAGE_PRESENT) {
-            unsigned int* pt = (unsigned int*)(old_pd[i] & ~0xFFF);
-            for (int j = 0; j < 1024; j++) {
-                if (pt[j] & PAGE_PRESENT) {
-                    pmm_free_page((void*)(pt[j] & ~0xFFF));
-                }
-            }
-            pmm_free_page((void*)pt);
-        }
-    }
-    pmm_free_page((void*)old_pd);
-    
+    current_task->heap_start = heap_start;
+    current_task->heap_end = heap_start;
+    destroy_address_space(old_pd);
+
     fs_unlock_disk();
     irq_restore(irq_flags);
     

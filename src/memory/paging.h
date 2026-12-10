@@ -5,6 +5,10 @@
 #include "memory.h"
 
 #define PAGE_SIZE 4096
+#define USER_IMAGE_BASE 0x08000000u
+#define USER_STACK_TOP 0xB0000000u
+#define USER_STACK_PAGES 4
+#define USER_HEAP_LIMIT (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 
 #define PAGE_PRESENT  0x01
 #define PAGE_WRITE    0x02
@@ -24,9 +28,10 @@ static inline int pde_is_device_shared(int idx) {
 
 void paging_init(void);
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
-void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
+int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 unsigned int* create_address_space(void);
 unsigned int* clone_address_space(unsigned int* current_pd);
+void destroy_address_space(unsigned int* pd);
 void vmm_unmap_page(unsigned int virt_addr);
 void page_fault_handler(unsigned int error_code, unsigned int faulting_address, unsigned int eip);
 

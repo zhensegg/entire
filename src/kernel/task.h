@@ -52,7 +52,7 @@ extern struct task* current_task;
 void tasking_init(void);
 struct task* create_task(void (*entry_point)(void));
 void create_user_task(void (*entry_point)(void));
-struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int stack_top);
+struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int stack_top, unsigned int heap_start);
 int wait_for_task(unsigned int pid);
 void destroy_current_process(int status);
 void sleep(unsigned int ms);
