@@ -167,6 +167,15 @@ static void test_signals(void) {
     check(kill(pid, 2) == 0, "signal/kill-delivered", "kill syscall failed");
     int st = wait(pid);
     check(st == 130, "signal/sigint-status", "expected 130 (128+SIGINT)");
+
+    pid = fork();
+    if (pid == 0) {
+        sleep(60000);
+        exit(0);
+    }
+    sleep(100);
+    check(pid > 0 && kill(pid, 9) == 0, "signal/sigkill-delivered", "SIGKILL failed");
+    check(pid > 0 && wait(pid) == 137, "signal/sigkill-sleeping", "expected 137 (128+SIGKILL)");
 }
 
 // ---- T7/T8: run real utilities ------------------------------------------

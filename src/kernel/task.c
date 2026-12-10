@@ -398,6 +398,7 @@ static void orphan_sweep(unsigned int ppid) {
 // ZOMBIE for its parent to reap, or hand it to the deferred freer.
 // Must be called with t == current_task and interrupts disabled.
 static void task_exit_common(struct task* t, int status) {
+    t->pending_signals = 0;
     t->exit_status = status;
     uring_release_task(t);
     fs_close_task_files(t);
@@ -425,6 +426,12 @@ void task_mark_current_dead(void) {
 
     // Drop the dying address space before anyone else gets scheduled.
     asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
+}
+
+static int termination_signal(const struct task* task) {
+    if (task->pending_signals & (1u << 9)) return 9;
+    if (task->pending_signals & (1u << 2)) return 2;
+    return 0;
 }
 
 unsigned int timer_handler(unsigned int esp) {
@@ -459,11 +466,12 @@ unsigned int timer_handler(unsigned int esp) {
         return esp;
     }
     
-    if (current_task->pending_signals & (1u << 2)) { // SIGINT (bit N = signal N)
+    int signal = termination_signal(current_task);
+    if (signal) {
         // Fully detach the dying task here: close its descriptors, wake up
         // waiters and remove it from the ready queue. Freeing the struct
         // while it is still linked would leave dangling next pointers.
-        task_exit_common(current_task, 130); // 128 + SIGINT
+        task_exit_common(current_task, 128 + signal);
     } else {
         current_task->esp = esp;
     }
@@ -540,6 +548,8 @@ void sleep(unsigned int ms) {
 
 void yield(void) {
     asm volatile("int $129"); // Trigger a software interrupt to invoke the scheduler.
+    int signal = termination_signal(current_task);
+    if (signal) destroy_current_process(128 + signal);
 }
 
 void destroy_current_process(int status) {
@@ -700,7 +710,14 @@ int task_kill(unsigned int pid, int signal) {
                 iter->uid != current_task->uid) {
                 return -1;
             }
-            iter->pending_signals |= (1 << signal);
+            unsigned int flags = irq_save();
+            iter->pending_signals |= (1u << signal);
+            if ((signal == 2 || signal == 9) && iter->state == TASK_SLEEPING) {
+                iter->waiting_for_io = NULL;
+                iter->waiting_for_pid = 0;
+                iter->state = TASK_READY;
+            }
+            irq_restore(flags);
             return 0;
         }
         iter = iter->next;
