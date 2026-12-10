@@ -63,6 +63,12 @@ syscall_interrupt:
     iret
 
 timer_interrupt:
+    incl timer_ticks
+    pushl %eax
+    movb $0x20, %al
+    outb %al, $0x20
+    popl %eax
+schedule_interrupt:
     pusha
     pushl %esp
     call timer_handler
@@ -179,6 +185,18 @@ start:
     movb $0, IDT_ENTRY_ZERO(%edi)
     movb $0x8E, IDT_ENTRY_FLAGS(%edi)
     
+    shrl $16, %eax
+    movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
+
+    movl $schedule_interrupt, %eax
+    movl $idt, %edi
+    addl $129 * 8, %edi
+
+    movw %ax, IDT_ENTRY_OFFSET_LOW(%edi)
+    movw $0x08, IDT_ENTRY_SELECTOR(%edi)
+    movb $0, IDT_ENTRY_ZERO(%edi)
+    movb $0x8E, IDT_ENTRY_FLAGS(%edi)
+
     shrl $16, %eax
     movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
 

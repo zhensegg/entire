@@ -17,9 +17,15 @@
 
 static int netfs_enabled = 0;
 
-static int last_tcp_alloc = -1;
-static int last_udp_alloc = -1;
-static int last_icmp_alloc = -1;
+struct socket_binding {
+    int refs;
+    int closed;
+    int tcp;
+    int id;
+};
+
+static struct socket_binding tcp_bindings[MAX_TCP_CONN];
+static struct socket_binding udp_bindings[MAX_UDP_CONN];
 
 static char icmp_result[64];
 
@@ -57,6 +63,7 @@ static int split3(const char* path, char* proto, int* id, char* file) {
         if (v > 255) return -1;
     }
     *id = v;
+    if (s2 == s1 + 1 || strlen(s2 + 1) >= 16) return -1;
     strcpy(file, s2 + 1);
     return 0;
 }
@@ -86,36 +93,40 @@ static unsigned int parse_num(const char** p) {
 
 // ---- open ----
 
-static int netfs_open(const char* path) {
+static int netfs_bind(char* path, void** state) {
     if (!netfs_enabled) return -1;
-    if (strcmp(path, "eth0/status") == 0 || strcmp(path, "arp") == 0) return 0;
-    if (strcmp(path, "tcp/ctl") == 0) {
-        int id = -1;
-        if (tcp_open(&id) < 0) return -1;
-        last_tcp_alloc = id;
-        return 0;
-    }
-    if (strcmp(path, "udp/ctl") == 0) {
-        int id = -1;
-        if (udp_open(&id, 0) < 0) return -1;
-        last_udp_alloc = id;
-        return 0;
-    }
-    if (strcmp(path, "icmp/ctl") == 0) {
-        last_icmp_alloc = 0;
-        return 0;
-    }
-    char proto[16], file[16];
+    if (!strcmp(path, "eth0/status") || !strcmp(path, "arp") || !strcmp(path, "icmp/ctl")) return 0;
+
     int id;
-    if (split3(path, proto, &id, file) < 0) return -1;
-    if (strcmp(proto, "tcp") == 0) {
-        if (!tcp_valid(id)) return -1;
-        if (strcmp(file, "ctl") == 0 || strcmp(file, "data") == 0) return 0;
-    } else if (strcmp(proto, "udp") == 0) {
-        if (!udp_valid(id)) return -1;
-        if (strcmp(file, "ctl") == 0 || strcmp(file, "data") == 0) return 0;
+    int tcp = !strcmp(path, "tcp/ctl");
+    struct socket_binding* socket;
+    if (tcp || !strcmp(path, "udp/ctl")) {
+        if ((tcp ? tcp_open(&id) : udp_open(&id, 0)) < 0) return -1;
+        socket = tcp ? &tcp_bindings[id] : &udp_bindings[id];
+        *socket = (struct socket_binding){ .tcp = tcp, .id = id };
+        sprintf(path, "%s/%d/clone", tcp ? "tcp" : "udp", id);
+    } else {
+        char proto[16], file[16];
+        if (split3(path, proto, &id, file) < 0 || (strcmp(file, "ctl") && strcmp(file, "data"))) return -1;
+        if (!strcmp(proto, "tcp") && id < MAX_TCP_CONN) socket = &tcp_bindings[id];
+        else if (!strcmp(proto, "udp") && id < MAX_UDP_CONN) socket = &udp_bindings[id];
+        else return -1;
+        if (!socket->refs || socket->closed || !fs_has_file_state(socket)) return -1;
     }
-    return -1;
+    socket->refs++;
+    *state = socket;
+    return 0;
+}
+
+static int netfs_close(unsigned int offset, void* state, int mode) {
+    (void)offset;
+    (void)mode;
+    struct socket_binding* socket = state;
+    if (socket && --socket->refs == 0) {
+        if (socket->tcp) tcp_release(socket->id);
+        else udp_close(socket->id);
+    }
+    return 0;
 }
 
 // ---- read ----
@@ -144,20 +155,6 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
         kfree(tmp);
         return n;
     }
-    if (strcmp(path, "tcp/ctl") == 0) {
-        char tmp[32];
-        int n = sprintf(tmp, "id=%d\n", last_tcp_alloc);
-        if (n > (int)size) n = (int)size;
-        memcpy(buf, tmp, (unsigned int)n);
-        return n;
-    }
-    if (strcmp(path, "udp/ctl") == 0) {
-        char tmp[32];
-        int n = sprintf(tmp, "id=%d\n", last_udp_alloc);
-        if (n > (int)size) n = (int)size;
-        memcpy(buf, tmp, (unsigned int)n);
-        return n;
-    }
     if (strcmp(path, "icmp/ctl") == 0) {
         int n = (int)strlen(icmp_result);
         if (n > (int)size) n = (int)size;
@@ -169,6 +166,14 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
     int id;
     if (split3(path, proto, &id, file) < 0) return -1;
 
+    if ((!strcmp(proto, "tcp") ? tcp_bindings[id].closed : udp_bindings[id].closed)) return -1;
+    if (!strcmp(file, "clone")) {
+        char tmp[24];
+        int n = sprintf(tmp, "id=%d\n", id);
+        if ((size_t)n > size) n = size;
+        memcpy(buf, tmp, n);
+        return n;
+    }
     if (strcmp(proto, "tcp") == 0 && strcmp(file, "ctl") == 0) {
         char tmp[128];
         unsigned int pip = 0, pport = 0;
@@ -190,10 +195,15 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
     if (strcmp(proto, "tcp") == 0 && strcmp(file, "data") == 0) {
         void* obj = tcp_sleep_obj(id);
         for (;;) {
+            unsigned int flags = irq_save();
+            if (!obj || tcp_bindings[id].closed) {
+                irq_restore(flags);
+                return -1;
+            }
             int n = tcp_recv(id, buf, (int)size);
-            if (n >= 0) return n;          // data or EOF
-            if (!obj) return -1;
-            sleep_on_io(obj);
+            if (n < 0) sleep_on_io(obj);
+            irq_restore(flags);
+            if (n >= 0) return n;
         }
     }
     if (strcmp(proto, "udp") == 0 && strcmp(file, "data") == 0) {
@@ -204,8 +214,7 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
 
 // ---- write ----
 
-static int netfs_write(const char* path, const char* data, size_t size, unsigned int offset) {
-    (void)offset;
+static int write_network_file(const char* path, const char* data, size_t size, int try_only) {
     if (!netfs_enabled) return -1;
 
     char tmp[64];
@@ -218,7 +227,8 @@ static int netfs_write(const char* path, const char* data, size_t size, unsigned
     skip_spaces(&p);
 
     if (strcmp(path, "icmp/ctl") == 0) {
-        if (p[0] == 'p' && p[4] == ' ') {
+        if (try_only) return -1;
+        if (!strncmp(p, "ping ", 5)) {
             unsigned int ip = parse_ip(p + 5);
             int ttl = icmp_ping(ip, 1500);
             if (ttl >= 0) {
@@ -233,23 +243,13 @@ static int netfs_write(const char* path, const char* data, size_t size, unsigned
         return -1;
     }
 
-    // Commands on ctl fds.
-    if (strcmp(path, "tcp/ctl") == 0 && last_tcp_alloc >= 0) {
-        char fpath[32];
-        sprintf(fpath, "tcp/%d/ctl", last_tcp_alloc);
-        return netfs_write(fpath, data, size, offset);
-    }
-    if (strcmp(path, "udp/ctl") == 0 && last_udp_alloc >= 0) {
-        char fpath[32];
-        sprintf(fpath, "udp/%d/ctl", last_udp_alloc);
-        return netfs_write(fpath, data, size, offset);
-    }
-
     char proto[16], file[16];
     int id;
     if (split3(path, proto, &id, file) < 0) return -1;
 
-    if (strcmp(file, "ctl") == 0) {
+    struct socket_binding* socket = !strcmp(proto, "tcp") ? &tcp_bindings[id] : &udp_bindings[id];
+    if (socket->closed) return -1;
+    if (!strcmp(file, "ctl") || !strcmp(file, "clone")) {
         // Parse first word.
         char word[16];
         int wi = 0;
@@ -270,10 +270,12 @@ static int netfs_write(const char* path, const char* data, size_t size, unsigned
                 skip_spaces(&p);
                 unsigned int port = parse_num(&p);
                 if (port == 0 || port > 65535) return -1;
-                if (tcp_connect(id, ip, port) < 0) return -1;
+                int result = try_only ? tcp_try_connect(id, ip, port) : tcp_connect(id, ip, port);
+                if (result < 0) return result;
                 return (int)size;
             }
             if (strcmp(word, "close") == 0) {
+                socket->closed = 1;
                 tcp_close(id);
                 return (int)size;
             }
@@ -294,7 +296,7 @@ static int netfs_write(const char* path, const char* data, size_t size, unsigned
                 return (int)size;
             }
             if (strcmp(word, "close") == 0) {
-                udp_close(id);
+                socket->closed = 1;
                 return (int)size;
             }
         }
@@ -303,15 +305,39 @@ static int netfs_write(const char* path, const char* data, size_t size, unsigned
 
     if (strcmp(file, "data") == 0) {
         if (strcmp(proto, "tcp") == 0) {
-            int n = tcp_send(id, data, (int)size);
-            return n;
+            return try_only ? tcp_try_send(id, data, size) : tcp_send(id, data, size);
         }
         if (strcmp(proto, "udp") == 0) {
-            int n = udp_send(id, data, (int)size);
-            return n;
+            return try_only ? udp_try_send(id, data, size) : udp_send(id, data, size);
         }
     }
     return -1;
+}
+
+static int netfs_try_read(const char* path, char* buf, size_t size, unsigned int offset) {
+    char proto[16], file[16];
+    int id;
+    if (split3(path, proto, &id, file) < 0 || strcmp(file, "data")) {
+        return netfs_read(path, buf, size, offset);
+    }
+    if (!strcmp(proto, "tcp")) {
+        if (tcp_bindings[id].closed) return -1;
+        if (!tcp_rd_ready(id)) return FS_IO_WOULD_BLOCK;
+        return tcp_recv(id, buf, size);
+    }
+    if (udp_bindings[id].closed) return -1;
+    if (!udp_pending(id, NULL, NULL)) return FS_IO_WOULD_BLOCK;
+    return udp_recv(id, buf, size);
+}
+
+static int netfs_try_write(const char* path, const char* data, size_t size, unsigned int offset) {
+    (void)offset;
+    return write_network_file(path, data, size, 1);
+}
+
+static int netfs_write(const char* path, const char* data, size_t size, unsigned int offset) {
+    (void)offset;
+    return write_network_file(path, data, size, 0);
 }
 
 // ---- directory listings ----
@@ -396,14 +422,16 @@ static int netfs_stat(const char* path, struct fs_stat* st) {
 static struct fs_driver netfs_fs_driver;
 
 void netfs_init(void) {
-    netfs_fs_driver.open = netfs_open;
+    netfs_fs_driver.bind_file = netfs_bind;
     netfs_fs_driver.read = netfs_read;
     netfs_fs_driver.write = netfs_write;
+    netfs_fs_driver.try_read = netfs_try_read;
+    netfs_fs_driver.try_write = netfs_try_write;
     netfs_fs_driver.list_dir = netfs_list_dir;
     netfs_fs_driver.get_size = netfs_get_size;
     netfs_fs_driver.is_dir = netfs_is_dir;
     netfs_fs_driver.stat = netfs_stat;
-    netfs_fs_driver.close = NULL;
+    netfs_fs_driver.close = netfs_close;
     netfs_enabled = 1;
     fs_mount("/net", &netfs_fs_driver);
 }

@@ -77,47 +77,18 @@ void OSmain(unsigned int magic, unsigned int addr) {
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("entire: tasking and timer ready\n");
     
+    int network_suite = has_boot_option(cmdline, "nettests");
     if (net_init() == 0) {
         netfs_init();
         serial_write("entire: /net mounted\n");
-        if (has_boot_option(cmdline, "nettest")) {
-            serial_write("NETTEST_BEGIN gateway=");
-            {
-                char b[4];
-                serial_write("10.0.2.2\n");
-                (void)b;
-            }
-            net_arp_seed();  // preload gw MAC so TX is tested without ARP waits
-            // UDP probe to the host loopback first (TX-only proof): QEMU
-            // SLIRP forwards guest->10.0.2.2:port to the host's
-            // 127.0.0.1:port, so a host `nc -u -l 5555` should see the blob.
-            {
-                int uid = -1;
-                if (udp_open(&uid, 0) == 0 && udp_connect(uid, net_gw, 5555) == 0) {
-                    const char msg[] = "entire-udp-probe";
-                    int w = udp_send(uid, msg, sizeof(msg) - 1);
-                    serial_write(w > 0 ? "UDPSEND ok\n" : "UDPSEND fail\n");
-                } else {
-                    serial_write("UDP setup fail\n");
-                }
-            }
+        if (network_suite || has_boot_option(cmdline, "nettest")) {
             int ttl = icmp_ping(net_gw, 3000);
-            int ok = 1;
-            if (ttl >= 0) {
-                serial_write("NETTEST_OK ttl=");
-                { unsigned int v = (unsigned int)ttl; char t[12]; int idx = 0;
-                  if (v == 0) t[idx++] = '0';
-                  while (v > 0) { t[idx++] = '0' + (char)(v % 10); v /= 10; }
-                  for (int k = idx - 1; k >= 0; k--) serial_putc(t[k]); }
-                serial_write("\n");
-            } else {
-                serial_write("NETTEST_FAIL no reply\n");
-                ok = 0;
-            }
-            finish_qemu_test(ok ? 0 : 1);
+            serial_write(ttl < 0 ? "NETTEST_FAIL no reply\n" : "NETTEST_OK gateway replied\n");
+            if (ttl < 0 || !network_suite) finish_qemu_test(ttl < 0);
         }
     } else {
         serial_write("entire: network unavailable\n");
+        if (network_suite) finish_qemu_test(1);
     }
     
     vga_print("\033[96mBooting Entire v0.7...\033[0m\n");
@@ -156,8 +127,8 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (has_boot_option(cmdline, "alltests")) {
-        serial_write("entire: alltests mode\n");
+    if (network_suite || has_boot_option(cmdline, "alltests")) {
+        serial_write(network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
         if (sfd < 0 || fs_dup2(sfd, 1) < 0 || fs_dup2(sfd, 2) < 0) {
             serial_write("ALLTESTS_EXIT status=-1 (serial setup failed)\n");
@@ -165,7 +136,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = elf_load("/bin/alltests.elf");
+        int pid = elf_load(network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {
             status = wait_for_task((unsigned int)pid);
@@ -203,7 +174,6 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     while (1) {
         yield();
-        net_update();
         asm volatile("hlt");
     }
 }

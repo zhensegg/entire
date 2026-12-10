@@ -31,7 +31,7 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
 
-.PHONY: all clean run check debug smoketest alltests
+.PHONY: all clean run check debug smoketest alltests nettests
 
 all: $(IMAGE)
 
@@ -72,7 +72,7 @@ $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link
 	@mkdir -p $(dir $@)
 	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
 
-$(BUILD_DIR)/src/%.o: src/%.c
+$(BUILD_DIR)/src/%.o: src/%.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
 
@@ -86,11 +86,11 @@ QEMU_FLAGS ?=
 
 run: $(IMAGE)
 	qemu-system-i386 $(QEMU_FLAGS) \
-		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp::127.0.0.1:5555-:80 \
+		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80 \
 		-kernel $(KERNEL) -hda $(IMAGE)
 
 # Boot checks run against snapshots so they cannot modify the disk image.
-smoketest alltests: $(IMAGE)
+smoketest alltests nettests: $(IMAGE)
 	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 debug: $(IMAGE)

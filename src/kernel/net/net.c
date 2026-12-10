@@ -84,12 +84,6 @@ int net_arp_cached(unsigned int ip) {
     return 1;
 }
 
-void net_arp_seed(void) {
-    // SLIRP's gateway MAC (used to test TX without waiting for an ARP reply).
-    static const unsigned char gw[6] = {0x52, 0x55, 0x0a, 0x00, 0x02, 0x02};
-    arp_insert(net_gw, gw);
-}
-
 static void arp_get_mac(unsigned int ip, unsigned char* mac) {
     struct arp_entry* e = arp_lookup(ip);
     if (e) {
@@ -122,7 +116,7 @@ static void net_arp_request(unsigned int ip) {
 static int net_eth_send_ip(const unsigned char* dst_mac, unsigned int dst_ip,
                            unsigned char proto, const unsigned char* payload, unsigned int len) {
     unsigned char frame[1518];
-    if (len > 1500) return -1;
+    if (len > 1480) return -1;
     for (int i = 0; i < 6; i++) { frame[i] = dst_mac[i]; frame[6 + i] = net_mac[i]; }
     net_put16(frame + 12, ETH_P_IP);
 
@@ -151,7 +145,10 @@ int net_ip_send_nosleep(unsigned int dst_ip, unsigned char proto,
     unsigned int target;
     if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
     else target = net_gw;
-    if (!net_arp_cached(target)) return -2;
+    if (!net_arp_cached(target)) {
+        net_arp_request(target);
+        return -2;
+    }
     unsigned char dmac[6];
     arp_get_mac(target, dmac);
     return net_eth_send_ip(dmac, dst_ip, proto, payload, len);
@@ -164,9 +161,9 @@ int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, u
 
     if (!net_arp_cached(target)) {
         // Resolve synchronously: fire ARP requests and poll the cache for
-        // up to ~1 second. Safe to block here - only process context calls
+        // up to four seconds during link startup. Safe to block here - only process context calls
         // this function (the interrupt path uses net_ip_send_nosleep).
-        for (int k = 0; k < 10; k++) {
+        for (int k = 0; k < 40; k++) {
             net_arp_request(target);
             for (int j = 0; j < 10; j++) {
                 sleep(10);
@@ -265,7 +262,7 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     unsigned int ihl = (p[0] & 0xF) * 4;
     if (ihl < 20) return;
     unsigned int total = net_get16(p + 2);
-    if (total > len) total = len;
+    if (total < ihl || total > len) return;
     unsigned int dst = net_get32(p + 16);
     // Accept unicast to us + broadcast.
     if (dst != net_ip && dst != 0xFFFFFFFFu) return;
@@ -307,8 +304,6 @@ int net_init(void) {
     e1000_get_mac(net_mac);
     if (!e1000_active()) return -1;
     for (int i = 0; i < ARP_TABLE_SIZE; i++) arp_table[i].valid = 0;
-    // Seed the gateway MAC: QEMU's SLIRP answers ARP reliably; pre-seeding
-    // is only a fallback for the very first packet.
     net_enabled = 1;
     dputs("net: ip=");
     for (int s = 24; s >= 0; s -= 8) { ddec((net_ip >> s) & 0xFF); if (s) dputc('.'); }
@@ -380,18 +375,15 @@ int icmp_ping(unsigned int ip, unsigned int timeout_ms) {
 
 static unsigned int last_tick = 0;
 
-void net_tick(void) {
+void net_update(void) {
     if (!net_enabled) return;
     unsigned int now = get_ticks();
     if (now - last_tick >= 50) {   // every 500ms
         last_tick = now;
         extern void tcp_tick(unsigned int now);
+        unsigned int flags = irq_save();
         tcp_tick(now);
+        irq_restore(flags);
     }
     e1000_poll();
-}
-
-void net_update(void) {
-    if (!net_enabled) return;
-    net_tick();
 }

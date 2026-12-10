@@ -40,6 +40,7 @@ void paging_init(void) {
 void vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
     // Page-table allocation plus entry write must be atomic: two concurrent
     // first-touch mappings could otherwise create duplicate tables.
+    if (page_dir != kernel_page_dir && pde_is_device_shared(virt_addr >> 22)) return;
     unsigned int irq_flags = irq_save();
     unsigned int pd_index = virt_addr >> 22;
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
@@ -78,10 +79,10 @@ unsigned int* create_address_space(void) {
         new_pd[i] = kernel_page_dir[i];
     }
     
-    // Share the framebuffer window into every address space so kernel
+    // Share the framebuffer and NIC windows into every address space so kernel
     // console output (which runs on the process's CR3) can draw.
-    for (unsigned int i = FB_PDE_START; i < FB_PDE_END; i++) {
-        if (kernel_page_dir[i] & PAGE_PRESENT) new_pd[i] = kernel_page_dir[i];
+    for (unsigned int i = FB_PDE_START; i < DEVICE_PDE_END; i++) {
+        if (kernel_page_dir[i] & PAGE_PRESENT) new_pd[i] = kernel_page_dir[i] & ~PAGE_USER;
     }
     
     // Note: VGA buffer at 0xB8000 is within the first 4MB and is copied automatically
@@ -101,15 +102,15 @@ unsigned int* clone_address_space(unsigned int* current_pd) {
         new_pd[i] = current_pd[i];
     }
     
-    // Share the framebuffer window (kernel-owned PTs, writable from ring 0
+    // Share the framebuffer and NIC windows (kernel-owned PTs, writable from ring 0
     // but visible while running on a user CR3).
-    for (unsigned int i = FB_PDE_START; i < FB_PDE_END; i++) {
+    for (unsigned int i = FB_PDE_START; i < DEVICE_PDE_END; i++) {
         if (current_pd[i] & PAGE_PRESENT) new_pd[i] = current_pd[i];
     }
     
     // Copy user PDEs
     for (int i = 32; i < 1024; i++) {
-        if (pde_is_fb_shared(i)) continue;
+        if (pde_is_device_shared(i)) continue;
         if (current_pd[i] & PAGE_PRESENT) {
             unsigned int* parent_pt = (unsigned int*)(current_pd[i] & ~0xFFF);
             unsigned int* new_pt = (unsigned int*)pmm_alloc_page();

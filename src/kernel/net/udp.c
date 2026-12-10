@@ -123,11 +123,11 @@ int udp_announce(int id, unsigned int port) {
     return 0;
 }
 
-int udp_send(int id, const void* data, int len) {
+static int send_datagram(int id, const void* data, int len, int blocking) {
     struct udp_conn* c = udp_find(id);
     if (!c) return -1;
     if (!c->connected) return -1;
-    if (len < 0 || len > 1480) return -1;
+    if (len < 0 || len > 1472) return -1;
 
     unsigned char seg[1500];
     net_put16(seg + 0, (unsigned short)c->local_port);
@@ -147,7 +147,17 @@ int udp_send(int id, const void* data, int len) {
     while (s >> 16) s = (s & 0xFFFF) + (s >> 16);
     net_put16(seg + 6, (unsigned short)(~s & 0xFFFF));
 
-    return net_ip_send(c->peer_ip, IP_PROTO_UDP, seg, (unsigned int)(8 + len)) < 0 ? -1 : len;
+    int result = blocking ? net_ip_send(c->peer_ip, IP_PROTO_UDP, seg, 8 + len)
+                          : net_ip_send_nosleep(c->peer_ip, IP_PROTO_UDP, seg, 8 + len);
+    return result < 0 ? result : len;
+}
+
+int udp_try_send(int id, const void* data, int len) {
+    return send_datagram(id, data, len, 0);
+}
+
+int udp_send(int id, const void* data, int len) {
+    return send_datagram(id, data, len, 1);
 }
 
 int udp_recv(int id, void* data, int len) {
@@ -173,14 +183,18 @@ void udp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
     unsigned int srcport = net_get16(seg);
     unsigned int dstport = net_get16(seg + 2);
     unsigned int udplen = net_get16(seg + 4);
-    if (udplen > len) return;
+    if (udplen < 8 || udplen > len) return;
     unsigned int payload_len = udplen > 8 ? udplen - 8 : 0;
 
     for (int i = 0; i < MAX_UDP_CONN; i++) {
         if (!conns[i].in_use) continue;
         if (conns[i].local_port != dstport) continue;
         if (conns[i].connected && (conns[i].peer_ip != src_ip || conns[i].peer_port != srcport)) continue;
-        if (fifo_write(&conns[i], seg + 8, payload_len) < 0) return;
+        if (payload_len + 2 > UDP_RX_SIZE - conns[i].rx_count) return;
+        unsigned char prefix[2];
+        net_put16(prefix, (unsigned short)payload_len);
+        fifo_write(&conns[i], prefix, 2);
+        fifo_write(&conns[i], seg + 8, payload_len);
         wakeup_tasks_waiting_for_io(&conns[i]);
         return;
     }

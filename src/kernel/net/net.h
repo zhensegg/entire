@@ -42,8 +42,6 @@ extern unsigned int net_mask;
 // ---- core ----
 int  net_init(void);
 void net_update(void);             // idle-loop poll: NIC + periodic ticks
-void net_tick(void);               // periodic maintenance (called by net_update)
-void net_arp_seed(void);           // preload gateway MAC (SLIRP default)
 int  net_queue_rx(const unsigned char* data, unsigned int len); // from e1000
 unsigned short net_checksum(const void* data, unsigned int len);
 unsigned short net_wsum(const void* data, unsigned int len);
@@ -80,6 +78,7 @@ void net_dump_arp(char* out, int n);
 int  udp_open(int* id, unsigned int local_port);       // 0 -> ephemeral
 int  udp_announce(int id, unsigned int port);
 int  udp_connect(int id, unsigned int ip, unsigned int port);
+int udp_try_send(int id, const void* data, int len);
 int  udp_send(int id, const void* data, int len);
 int  udp_recv(int id, void* data, int len);            // -1 if nothing queued
 int  udp_pending(int id, int* next_len, int* complete);
@@ -103,11 +102,14 @@ enum {
 
 int  tcp_open(int* id);
 int  tcp_listen(int id, unsigned int port);
+int tcp_try_connect(int id, unsigned int ip, unsigned int port);
 int  tcp_connect(int id, unsigned int ip, unsigned int port);
 int  tcp_state(int id);
+int tcp_try_send(int id, const void* data, int len);
 int  tcp_send(int id, const void* data, int len);
 int  tcp_recv(int id, void* data, int len);            // n>0 data, 0 EOF, -1 empty
 int  tcp_close(int id);
+void tcp_release(int id);
 int  tcp_peer(int id, unsigned int* ip, unsigned int* port);
 int  tcp_valid(int id);
 int  tcp_rd_ready(int id);          // 1 if a read would not block / EOF reached

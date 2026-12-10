@@ -24,6 +24,7 @@ struct fs_stat {
 
 struct fs_driver {
     int (*open)(const char* path);
+    int (*bind_file)(char* path, void** state);
     int (*read)(const char* path, char* buf, size_t size, unsigned int offset);
     int (*write)(const char* path, const char* data, size_t size, unsigned int offset);
     int (*create_file)(const char* path);
@@ -56,6 +57,7 @@ void fs_init_task_files(struct task* task, const struct task* parent);
 void fs_close_task_files(struct task* task);
 
 int fs_open(const char* path);
+int fs_has_file_state(const void* state);
 int fs_read(int fd, char* buf, size_t size);
 int fs_write(int fd, const char* data, size_t size);
 int fs_seek(int fd, unsigned int offset);

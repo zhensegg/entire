@@ -282,6 +282,14 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     return 0;
 }
 
+int fs_has_file_state(const void* state) {
+    for (int i = 0; i < FS_FD_LIMIT; i++) {
+        struct fs_file* file = current_task->fd_table[i];
+        if (file && file->internal_data == state) return 1;
+    }
+    return 0;
+}
+
 int fs_open(const char* path) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
@@ -290,7 +298,7 @@ int fs_open(const char* path) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
     
-    int open_err = driver->open(rel_path);
+    int open_err = driver->open ? driver->open(rel_path) : 0;
     if (open_err < 0) return open_err;
     
     // Slot allocation in both tables must be atomic, otherwise two
@@ -328,7 +336,13 @@ int fs_open(const char* path) {
     global_fd_table[g_fd].internal_data = 0;
     global_fd_table[g_fd].mode = 0;
     
-    current_task->fd_table[l_fd] = &global_fd_table[g_fd];
+    struct fs_file* file = &global_fd_table[g_fd];
+    if (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0) {
+        file->used = 0;
+        irq_restore(irq_flags);
+        return -1;
+    }
+    current_task->fd_table[l_fd] = file;
     irq_restore(irq_flags);
     return l_fd;
 }

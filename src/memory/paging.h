@@ -16,9 +16,10 @@ extern unsigned int* kernel_page_dir;
 #define FB_VIRT_BASE 0xE4000000u
 #define FB_VIRT_SIZE (24u * 1024 * 1024)
 #define FB_PDE_START (FB_VIRT_BASE >> 22)
-#define FB_PDE_END   ((FB_VIRT_BASE + FB_VIRT_SIZE) >> 22)
-static inline int pde_is_fb_shared(int idx) {
-    return idx >= (int)FB_PDE_START && idx < (int)FB_PDE_END;
+#define NIC_VIRT_BASE (FB_VIRT_BASE + FB_VIRT_SIZE)
+#define DEVICE_PDE_END ((NIC_VIRT_BASE >> 22) + 1)
+static inline int pde_is_device_shared(int idx) {
+    return idx >= (int)FB_PDE_START && idx < (int)DEVICE_PDE_END;
 }
 
 void paging_init(void);

@@ -52,7 +52,7 @@ void exception_handler_c(unsigned int vector, unsigned int frame_ptr) {
         serial_write(" -> terminating user process\n");
         vga_print("\n\033[91m[SIGSEGV] CPU exception in user process, terminating it.\033[0m\n");
         task_mark_current_dead();
-        asm volatile("int $32");
+        asm volatile("int $129");
         while (1) asm volatile("hlt");
     }
     

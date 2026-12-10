@@ -14,6 +14,8 @@
 
 struct tcp_conn {
     int in_use;
+    int released;
+    unsigned int release_tick;
     int state;
     unsigned int local_port;
     unsigned int peer_ip;
@@ -128,7 +130,7 @@ static void tcp_start_tx(struct tcp_conn* c, unsigned int seq, unsigned int len)
 // Send queued data / FIN. When called from interrupt context can_sleep must
 // be 0; segments that would require ARP resolution are simply left queued.
 static void tcp_push(struct tcp_conn* c, int can_sleep) {
-    while (c->in_use && c->state == TCP_ESTAB && !c->tx_active && c->sq_len > 0) {
+    while (c->in_use && (c->state == TCP_ESTAB || c->state == TCP_CLOSE_WAIT) && !c->tx_active && c->sq_len > 0) {
         unsigned int n = c->sq_len > TCP_MSS ? TCP_MSS : c->sq_len;
         unsigned char tmp[TCP_MSS];
         q_read(c->sq, c->sq_front, TCP_TX_SIZE, 0, n, tmp);
@@ -156,8 +158,9 @@ int tcp_open(int* id) {
         if (!conns[i].in_use) {
             struct tcp_conn* c = &conns[i];
             c->in_use = 1;
+            c->released = 0;
             c->state = TCP_FREE;
-            c->local_port = 0;
+            c->local_port = 49152u + (unsigned int)i;
             c->peer_ip = 0;
             c->peer_port = 0;
             c->sq_front = 0;
@@ -189,17 +192,26 @@ int tcp_listen(int id, unsigned int port) {
     return 0;
 }
 
-int tcp_connect(int id, unsigned int ip, unsigned int port) {
+static int connect_peer(int id, unsigned int ip, unsigned int port, int blocking) {
     struct tcp_conn* c = tcp_find(id);
-    if (!c) return -1;
+    if (!c || c->state != TCP_FREE || c->errored) return -1;
     c->peer_ip = ip;
     c->peer_port = port;
-    c->state = TCP_SYN_SENT;
     c->snd_una = c->iss;
     c->rcv_nxt = 0;
-    if (tcp_send_seg(c, 0x02, c->iss, 0, NULL, 0, 1) < 0) return -1;
+    int result = tcp_send_seg(c, 0x02, c->iss, 0, NULL, 0, blocking);
+    if (result < 0) return result;
+    c->state = TCP_SYN_SENT;
     tcp_start_tx(c, c->iss, 1);
     return 0;
+}
+
+int tcp_connect(int id, unsigned int ip, unsigned int port) {
+    return connect_peer(id, ip, port, 1);
+}
+
+int tcp_try_connect(int id, unsigned int ip, unsigned int port) {
+    return connect_peer(id, ip, port, 0);
 }
 
 int tcp_state(int id) {
@@ -214,8 +226,19 @@ int tcp_send(int id, const void* data, int len) {
     if (len < 0) return -1;
     if (q_push(c->sq, &c->sq_front, &c->sq_len, TCP_TX_SIZE,
                (const unsigned char*)data, (unsigned int)len) < 0) return -1;
-    tcp_push(c, 1);
+    tcp_push(c, 0);
     return len;
+}
+
+int tcp_try_send(int id, const void* data, int len) {
+    struct tcp_conn* c = tcp_find(id);
+    if (!c || c->errored || c->fin_sent) return -1;
+    if (c->state == TCP_SYN_SENT || c->state == TCP_SYN_RCVD) return FS_IO_WOULD_BLOCK;
+    if (c->state != TCP_ESTAB && c->state != TCP_CLOSE_WAIT) return -1;
+    unsigned int room = TCP_TX_SIZE - c->sq_len;
+    if (!room) return FS_IO_WOULD_BLOCK;
+    if ((unsigned int)len > room) len = room;
+    return tcp_send(id, data, len);
 }
 
 int tcp_recv(int id, void* data, int len) {
@@ -243,24 +266,31 @@ int tcp_close(int id) {
     if (!c) return -1;
     switch (c->state) {
         case TCP_ESTAB:
-            c->fin_sent = 1;
-            tcp_push(c, 1);
-            break;
         case TCP_CLOSE_WAIT:
             c->fin_sent = 1;
-            c->state = TCP_LAST_ACK;
-            tcp_push(c, 1);
+            tcp_push(c, 0);
             break;
         case TCP_FIN_WAIT_1:
         case TCP_FIN_WAIT_2:
             break;   // FIN already emitted; wait for ack / remote fin
         default:
             // LISTEN/SYN states: just drop it.
-            c->in_use = 0;
+            c->state = TCP_FREE;
+            c->errored = 1;
+            if (c->released) c->in_use = 0;
             break;
     }
     wakeup_tasks_waiting_for_io(c);
     return 0;
+}
+
+void tcp_release(int id) {
+    struct tcp_conn* c = tcp_find(id);
+    if (!c) return;
+    c->released = 1;
+    c->release_tick = get_ticks();
+    if (!c->fin_sent) tcp_close(id);
+    if (c->state == TCP_FREE) c->in_use = 0;
 }
 
 int tcp_peer(int id, unsigned int* ip, unsigned int* port) {
@@ -280,7 +310,10 @@ void* tcp_sleep_obj(int id) {
 
 static void tcp_free(struct tcp_conn* c) {
     if (!c->in_use) return;
-    c->in_use = 0;
+    c->state = TCP_FREE;
+    c->tx_active = 0;
+    c->errored = 1;
+    if (c->released) c->in_use = 0;
     wakeup_tasks_waiting_for_io(c);
 }
 
@@ -291,7 +324,7 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
     unsigned int seg_seq = net_get32(seg + 4);
     unsigned int seg_ack = net_get32(seg + 8);
     unsigned int hdr = (seg[12] >> 4) * 4;
-    if (hdr > len) return;
+    if (hdr < 20 || hdr > len) return;
     unsigned int plen = len - hdr;
     const unsigned char* payload = seg + hdr;
 
@@ -299,6 +332,8 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
         struct tcp_conn* c = &conns[i];
         if (!c->in_use || c->local_port != dport) continue;
 
+        if (c->state == TCP_FREE) continue;
+        if (c->state != TCP_LISTEN && (src_ip != c->peer_ip || net_get16(seg) != c->peer_port)) continue;
         if (flags & 0x04) {          // RST
             tcp_free(c);
             return;
@@ -374,12 +409,13 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
                 c->rcv_nxt += plen;
                 wakeup_tasks_waiting_for_io(c);
             }
+            tcp_send_ack(c, 0);
         } else if (plen > 0) {
             // Out-of-order: ack current position only (stop-and-wait drops it).
             tcp_send_ack(c, 0);
         }
 
-        if ((flags & 0x01) && seg_seq == c->rcv_nxt) {   // FIN
+        if ((flags & 0x01) && seg_seq + plen == c->rcv_nxt) {   // FIN
             c->rcv_nxt += 1;
             c->remote_fin = 1;
             tcp_send_ack(c, 0);
@@ -402,6 +438,8 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
 void tcp_tick(unsigned int now) {
     for (int i = 0; i < MAX_TCP_CONN; i++) {
         struct tcp_conn* c = &conns[i];
+        if (c->in_use && c->released && now - c->release_tick >= 10 * TCP_RTO_TICKS) tcp_free(c);
+        if (c->in_use && !c->tx_active && (c->sq_len || c->fin_sent == 1)) tcp_push(c, 0);
         if (!c->in_use || !c->tx_active) continue;
         if (now - c->tx_sent_tick < TCP_RTO_TICKS) continue;
         if (c->tx_retries >= 4) {

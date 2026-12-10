@@ -19,8 +19,8 @@ case "$1" in
     test)
         make smoketest
         ;;
-    alltests)
-        make alltests
+    alltests|nettests)
+        make "$1"
         ;;
     clean)
         make clean

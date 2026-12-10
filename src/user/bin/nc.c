@@ -68,7 +68,7 @@ static void announce_cmd(char* out, int port) {
 // Poll tcp/N/ctl until the state name shows up (or timeout_ms elapses).
 static int wait_tcp_state(int id, const char* state, int timeout_ms) {
     char path[24];
-    path_of(path, "tcp/", id, "/ctl");
+    path_of(path, "/net/tcp/", id, "/ctl");
     unsigned int waited = 0;
     while (waited < (unsigned int)timeout_ms) {
         int fd = open(path);
@@ -87,30 +87,28 @@ static int wait_tcp_state(int id, const char* state, int timeout_ms) {
 }
 
 static int client(const char* ip, int port, const char* data) {
-    int fd = open("/net/tcp/ctl");
-    if (fd < 0) { print("nc: no tcp\n"); return 1; }
+    if (strlen(ip) > 15 || port < 1 || port > 65535) return 1;
+    int control = open("/net/tcp/ctl");
+    if (control < 0) { print("nc: no tcp\n"); return 1; }
     char buf[64];
-    int n = read(fd, buf, 63);
-    close(fd);
+    int n = read(control, buf, 63);
     if (n <= 0) return 1;
     buf[n] = 0;
     int id = atoi(buf + 3);
 
     char path[24];
-    path_of(path, "tcp/", id, "/ctl");
-    fd = open(path);
     print("nc: connecting to ");
     print(ip);
     print(" port\n");
     char cmd[48];
     connect_cmd(cmd, ip, port);
-    if (write(fd, cmd, strlen(cmd)) <= 0) { print("nc: connect failed\n"); close(fd); return 1; }
-    close(fd);
+    if (write(control, cmd, strlen(cmd)) <= 0) { print("nc: connect failed\n"); close(control); return 1; }
 
     if (wait_tcp_state(id, "ESTAB", 3000) < 0) { print("nc: connection failed/timeout\n"); return 1; }
 
-    path_of(path, "tcp/", id, "/data");
-    fd = open(path);
+    path_of(path, "/net/tcp/", id, "/data");
+    int fd = open(path);
+    close(control);
     if (fd < 0) { print("nc: no data fd\n"); return 1; }
 
     if (data) write(fd, data, strlen(data));
@@ -126,28 +124,25 @@ static int client(const char* ip, int port, const char* data) {
 }
 
 static int server(int port) {
-    int fd = open("/net/tcp/ctl");
-    if (fd < 0) { print("nc: no tcp\n"); return 1; }
+    int control = open("/net/tcp/ctl");
+    if (control < 0) { print("nc: no tcp\n"); return 1; }
     char buf[64];
-    int n = read(fd, buf, 63);
-    close(fd);
+    int n = read(control, buf, 63);
     if (n <= 0) return 1;
     buf[n] = 0;
     int id = atoi(buf + 3);
 
     char path[24];
-    path_of(path, "tcp/", id, "/ctl");
-    fd = open(path);
     char cmd[48];
     announce_cmd(cmd, port);
     print("nc: listening\n");
-    if (write(fd, cmd, strlen(cmd)) <= 0) { print("nc: announce failed\n"); close(fd); return 1; }
-    close(fd);
+    if (write(control, cmd, strlen(cmd)) <= 0) { print("nc: announce failed\n"); close(control); return 1; }
 
     if (wait_tcp_state(id, "ESTAB", 10000) < 0) { print("nc: no connection\n"); return 1; }
 
-    path_of(path, "tcp/", id, "/data");
-    fd = open(path);
+    path_of(path, "/net/tcp/", id, "/data");
+    int fd = open(path);
+    close(control);
     if (fd < 0) return 1;
 
     char rb[1024];

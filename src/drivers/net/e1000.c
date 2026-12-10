@@ -41,8 +41,7 @@
 
 #define RCTL_EN    0x00000002
 #define RCTL_SBP   0x00000004
-#define RCTL_LPE   0x00000800
-#define RCTL_SECRC 0x00001000
+#define RCTL_SECRC 0x04000000
 #define RCTL_BAM   0x00008000
 
 #define TCTL_EN    0x00000002
@@ -84,23 +83,12 @@ static int rx_next = 0;
 static int tx_head = 0;
 static int tx_tail = 0;
 static int net_active = 0;
-static int tx_dbg = 3;
 
 static inline unsigned int reg_read(unsigned int off) {
     return mmio[off >> 2];
 }
 static inline void reg_write(unsigned int off, unsigned int val) {
     mmio[off >> 2] = val;
-}
-
-static void dbg_regs(const char* tag) {
-    char b[64];
-    int n = sprintf(b, "net[%s] ctrl=%x status=%x tctl=%x tipg=%x txdctl=%x tdh=%x tdt=%x",
-                    tag, reg_read(0x0000), reg_read(0x0008), reg_read(0x0400),
-                    reg_read(0x0410), reg_read(0x3820), reg_read(0x3810), reg_read(0x3818));
-    b[n] = 0;
-    serial_write(b);
-    serial_write("\n");
 }
 
 static void e1000_read_mac(void) {
@@ -168,24 +156,14 @@ int e1000_init(void) {
     }
     unsigned int phys = bar0 & 0xFFFFFFF0u;
 
-    // Ensure MMIO range is mapped (identity map if it isn't already).
-    // The e1000 register space spans ~0x6000 bytes (RDBAL 0x2800, TDBAL 0x3800,
-    // MTA 0x5200, RA 0x5400), so map the whole window page by page. Mapping is
-    // idempotent, so do it unconditionally (a single mapped page does not imply
-    // the rest of the 4MB PDE window is present).
-    for (unsigned int a = phys; a < phys + 0x9000u; a += 4096) {
-        vmm_map_page(a, a, PAGE_PRESENT | PAGE_WRITE);
+    for (unsigned int off = 0; off < 0x9000; off += PAGE_SIZE) {
+        vmm_map_page(NIC_VIRT_BASE + off, phys + off, PAGE_PRESENT | PAGE_WRITE);
     }
-    mmio = (volatile unsigned int*)(phys);
+    mmio = (volatile unsigned int*)NIC_VIRT_BASE;
 
     unsigned int cmd_reg = pci_read_dword(dev, 0, 0x04);
     cmd_reg |= 0x6; // enable MMIO + bus mastering
     pci_write_dword(dev, 0, 0x04, cmd_reg);
-
-    // Interrupt line (typically legacy INTx -> IRQ 10 or 11 on QEMU).
-    unsigned int intr_line = reg_read(REG_STATUS) >> 24; // fallback
-    unsigned int cfg_irq = (pci_read_dword(dev, 0, 0x3C) >> 16) & 0xFF;
-    if (cfg_irq != 0 && cfg_irq < 16) intr_line = cfg_irq;
 
     // Reset the controller.
     reg_write(REG_CTRL, CTRL_RST);
@@ -198,7 +176,6 @@ int e1000_init(void) {
     reg_write(REG_CTRL, CTRL_SLU | (1u << 6) | 0x1);   // link up
     reg_write(REG_CTRL, CTRL_SLU | 0x1);       // full duplex, link up
 
-    rx_buffers[rx_next] = 0;
     // Allocate RX/TX rings and buffers (identity-mapped DMA memory).
     rx_ring = (struct rx_desc*)pmm_alloc_page();
     tx_ring = (struct tx_desc*)pmm_alloc_page();
@@ -225,7 +202,7 @@ int e1000_init(void) {
     reg_write(REG_RDLEN, E1000_RX_DESC_COUNT * 16);
     reg_write(REG_RDH, 0);
     reg_write(REG_RDT, E1000_RX_DESC_COUNT - 1);
-    reg_write(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC | RCTL_LPE);
+    reg_write(REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
     // TX ring config
     reg_write(REG_TDBAL, (unsigned int)tx_ring);
@@ -245,42 +222,9 @@ int e1000_init(void) {
     reg_write(REG_RA, (unsigned int)(mac[0] | (mac[1] << 8) | (mac[2] << 16) | (mac[3] << 24)));
     reg_write(REG_RA + 4, (unsigned int)(mac[4] | (mac[5] << 8) | 0x80000000u));
 
-    // Unmask receive-ready + link status interrupts.
+    // The kernel idle task drains RX. Keep INTx masked in polling mode.
     reg_write(REG_IMC, 0xFFFFFFFF);
-    reg_write(REG_IMS, 0x40 | 0x10 | 0x4);
-
-    // Clear any pending interrupt.
     reg_read(REG_ICR);
-
-    if (intr_line < 16) {
-        irq_register_handler((int)intr_line, e1000_poll);
-        irq_enable((int)intr_line);
-    }
-
-    serial_write("net: e1000 up mac=");
-    char macbuf[32];
-    for (int i = 0; i < 6; i++) {
-        int n = sprintf(macbuf, "%x%x", mac[i] >> 4, mac[i] & 0xF);
-        serial_write(macbuf);
-        n = n;
-        macbuf[n] = 0;
-        if (i < 5) serial_write(":");
-    }
-    serial_write(" irq=");
-    {
-        char num[8];
-        int idx = 0;
-        unsigned int v = intr_line;
-        if (v == 0) { num[idx++] = '0'; }
-        while (v > 0) { num[idx++] = '0' + (v % 10); v /= 10; }
-        // num is reversed; copy into macbuf forward.
-        for (int k = 0; k < idx; k++) macbuf[k] = num[idx - 1 - k];
-        macbuf[idx] = 0;
-        serial_write(macbuf);
-    }
-    serial_write("\n");
-    dbg_regs("init");
-
     net_active = 1;
     return 0;
 }
@@ -300,7 +244,7 @@ void e1000_poll(void) {
     int cnt = 0;
     // Process up to 64 frames per call.
     while (cnt++ < 64) {
-        struct rx_desc* d = &rx_ring[rx_next];
+        volatile struct rx_desc* d = &rx_ring[rx_next];
         if (!(d->status & RX_DESC_DD)) break;
         unsigned int len = d->length;
         // Accept only whole frames and drop overlong ones.
@@ -326,23 +270,11 @@ int e1000_send(const unsigned char* data, unsigned int len) {
     unsigned int flags = irq_save();
 
     unsigned int free_slots = (tx_tail + E1000_TX_DESC_COUNT - 1 - tx_head) % E1000_TX_DESC_COUNT;
-    if (free_slots < 1) {
-        // Spin a little for the NIC to drain a slot.
-        for (int i = 0; i < 2000000 && free_slots < 1; i++) {
-            volatile unsigned int nh;
-            (void)nh;
-            if (tx_ring[tx_tail].status & TX_DESC_DD) {
-                tx_ring[tx_tail].status = 0;
-                tx_tail = (tx_tail + 1) % E1000_TX_DESC_COUNT;
-                free_slots = (tx_tail + E1000_TX_DESC_COUNT - 1 - tx_head) % E1000_TX_DESC_COUNT;
-            }
-            asm volatile("pause");
-        }
-        if (free_slots < 1) {
-            irq_restore(flags);
-            return -1;
-        }
+    if (!free_slots && !(((volatile struct tx_desc*)tx_ring)[tx_tail].status & TX_DESC_DD)) {
+        irq_restore(flags);
+        return -1;
     }
+    if (!free_slots) tx_tail = (tx_tail + 1) % E1000_TX_DESC_COUNT;
 
     memcpy((void*)tx_buffers[tx_head], data, len);
     tx_ring[tx_head].length = (unsigned short)len;
@@ -351,15 +283,6 @@ int e1000_send(const unsigned char* data, unsigned int len) {
     asm volatile("mfence");
     tx_head = (tx_head + 1) % E1000_TX_DESC_COUNT;
     reg_write(REG_TDT, tx_head);
-
-    if (tx_dbg-- > 0) {
-        char b[64];
-        int n = sprintf(b, "net[send] desc=%x tdh=%x tdt=%x", tx_ring[0].status,
-                        reg_read(0x3810), reg_read(0x3818));
-        b[n] = 0;
-        serial_write(b);
-        serial_write("\n");
-    }
 
     irq_restore(flags);
     return (int)len;

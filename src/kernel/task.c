@@ -1,5 +1,6 @@
 #include "task.h"
 #include "uring.h"
+#include "net/net.h"
 #include "../drivers/pit/pit.h"
 #include "../fs/fs.h"
 #include "../lib/lib.h"
@@ -18,6 +19,7 @@ static struct task* zombie_list = NULL;
 // finite and parks the CPU with hlt when nothing else is ready.
 static void idle_task_entry(void) {
     for (;;) {
+        net_update();
         asm volatile("hlt");
     }
 }
@@ -341,7 +343,7 @@ static int reap_task(struct task* t) {
     unsigned int* pd = t->page_dir;
     if (pd) {
         for (int i = 32; i < 1024; i++) {
-            if (pde_is_fb_shared(i)) continue;
+            if (pde_is_device_shared(i)) continue;
             if (pd[i] & PAGE_PRESENT) {
                 unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
                 for (int j = 0; j < 1024; j++) {
@@ -421,14 +423,12 @@ void task_mark_current_dead(void) {
 }
 
 unsigned int timer_handler(unsigned int esp) {
-    timer_ticks++;
-    
     if (task_to_free && task_to_free != current_task) {
         // Execute task cleanup safely from an independent stack.
         unsigned int* pd = task_to_free->page_dir;
         if (pd) {
             for (int i = 32; i < 1024; i++) {
-            if (pde_is_fb_shared(i)) continue;
+                if (pde_is_device_shared(i)) continue;
                 if (pd[i] & PAGE_PRESENT) {
                     unsigned int* pt = (unsigned int*)(pd[i] & ~0xFFF);
                     for (int j = 0; j < 1024; j++) {
@@ -451,8 +451,6 @@ unsigned int timer_handler(unsigned int esp) {
     }
     
     if (!current_task) {
-        // Acknowledge hardware interrupt early if the scheduler is uninitialized.
-        outb(0x20, 0x20);
         return esp;
     }
     
@@ -483,8 +481,7 @@ unsigned int timer_handler(unsigned int esp) {
             // on IO or on a pid are woken exclusively by their producer,
             // never by the timer.
             if (iter->waiting_for_pid == 0 && iter->waiting_for_io == NULL) {
-                if (iter->sleep_ticks > 0) iter->sleep_ticks--;
-                if (iter->sleep_ticks == 0) iter->state = TASK_READY;
+                if ((int)(timer_ticks - iter->sleep_ticks) >= 0) iter->state = TASK_READY;
             }
         }
         iter = iter->next;
@@ -499,7 +496,6 @@ unsigned int timer_handler(unsigned int esp) {
         // Nothing runnable right now (should not happen with the idle task,
         // but never return a bogus context): keep the faulting frame and
         // retry on the next tick.
-        outb(0x20, 0x20);
         return esp;
     }
     
@@ -521,8 +517,6 @@ unsigned int timer_handler(unsigned int esp) {
         asm volatile("mov %0, %%cr3" :: "r"(target_pd));
     }
     
-    outb(0x20, 0x20);
-    
     return current_task->esp;
 }
 
@@ -532,7 +526,7 @@ void sleep(unsigned int ms) {
     if (ticks == 0) ticks = 1;
     
     unsigned int flags = irq_save();
-    current_task->sleep_ticks = ticks;
+    current_task->sleep_ticks = timer_ticks + ticks;
     current_task->state = TASK_SLEEPING;
     irq_restore(flags);
     
@@ -540,14 +534,14 @@ void sleep(unsigned int ms) {
 }
 
 void yield(void) {
-    asm volatile("int $32"); // Trigger a software interrupt to invoke the scheduler.
+    asm volatile("int $129"); // Trigger a software interrupt to invoke the scheduler.
 }
 
 void destroy_current_process(int status) {
     asm volatile("cli");
     task_exit_common(current_task, status);
     asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
-    asm volatile("int $32");
+    asm volatile("int $129");
     while(1);
 }
 
@@ -644,7 +638,7 @@ int task_fork(unsigned int esp) {
             pmm_free_page((void*)(new_kstack_phys + pg * 4096));
         }
         for (int i = 32; i < 1024; i++) {
-            if (pde_is_fb_shared(i)) continue;
+            if (pde_is_device_shared(i)) continue;
             if (new_pd[i] & PAGE_PRESENT) {
                 unsigned int* pt = (unsigned int*)(new_pd[i] & ~0xFFF);
                 for (int j = 0; j < 1024; j++) {
