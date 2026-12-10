@@ -1,5 +1,6 @@
 """Add a FAT32 test partition to a temporary copy of the Ext2 boot image."""
 
+import re
 import shutil
 import struct
 import subprocess
@@ -9,7 +10,7 @@ from pathlib import Path
 
 
 @contextmanager
-def disk_test_image(image):
+def disk_test_image(image, write_faults=False):
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
         boot = Path(work) / "entire.img"
         fat = Path(work) / "fat32.img"
@@ -17,6 +18,42 @@ def disk_test_image(image):
         with fat.open("wb") as disk:
             disk.truncate(64 * 1024 * 1024)
         subprocess.run(["mformat", "-i", str(fat), "-F", "::"], check=True)
+        fault_sectors = []
+        if write_faults:
+            fixture = Path(work) / "fixture"
+            fixture.write_bytes(b"A" * 2048)
+            subprocess.run(["debugfs", "-w", "-R", f"write {fixture} /fault.bin", str(boot)],
+                           check=True, stdout=subprocess.DEVNULL)
+            block = subprocess.check_output(
+                ["debugfs", "-R", "bmap /fault.bin 1", str(boot)], text=True
+            )
+            fault_sectors.append(int(block.strip()) * 2)
+            small = Path(work) / "small"
+            small.write_bytes(b"A")
+            subprocess.run(["debugfs", "-w", "-R", f"write {small} /size.bin", str(boot)],
+                           check=True, stdout=subprocess.DEVNULL)
+            mapping = subprocess.check_output(
+                ["debugfs", "-R", "imap /size.bin", str(boot)], text=True
+            )
+            block_number, inode_offset = re.search(
+                r"located at block (\d+), offset (0x[0-9a-fA-F]+)", mapping
+            ).groups()
+            fault_sectors.append(int(block_number) * 2 + int(inode_offset, 16) // 512)
+            subprocess.run(["mcopy", "-i", str(fat), str(fixture), "::fault.bin"], check=True)
+            subprocess.run(["mcopy", "-i", str(fat), str(small), "::size.bin"], check=True)
+            chain = subprocess.check_output(["mshowfat", "-i", str(fat), "::fault.bin"], text=True)
+            first = int(re.search(r"<(\d+)", chain).group(1))
+            # The fixture occupies consecutive clusters in the freshly formatted image.
+            with fat.open("rb") as partition:
+                bpb = partition.read(512)
+            cluster_sectors = bpb[13]
+            reserved = struct.unpack_from("<H", bpb, 14)[0]
+            fat_length = struct.unpack_from("<I", bpb, 36)[0]
+            data_start = boot.stat().st_size // 512 + reserved + bpb[16] * fat_length
+            root = struct.unpack_from("<I", bpb, 44)[0]
+            fault_sectors.append(data_start + (first - 2) * cluster_sectors + 2)
+            fault_sectors.append(data_start + (root - 2) * cluster_sectors)
+
         with boot.open("r+b") as disk, fat.open("rb") as partition:
             offset = disk.seek(0, 2)
             shutil.copyfileobj(partition, disk)
@@ -25,4 +62,13 @@ def disk_test_image(image):
                                    offset // 512, fat.stat().st_size // 512))
             disk.seek(510)
             disk.write(b"\x55\xaa")
-        yield str(boot)
+        if write_faults:
+            config = Path(work) / "write-faults.conf"
+            config.write_text("".join(
+                f'[inject-error]\nevent = "write_aio"\nsector = "{sector}"\n'
+                'iotype = "write"\nerrno = "5"\nimmediately = "on"\n'
+                for sector in fault_sectors
+            ))
+            yield ["-drive", f"file=blkdebug:{config}:{boot},format=raw,if=ide,werror=report"]
+        else:
+            yield ["-hda", str(boot)]

@@ -40,6 +40,7 @@ The headless QEMU tests use disk snapshots and report failures through their exi
 | `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
+| `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, including short writes, failed size updates, and exact read-back after failure. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | 128 KiB of TCP traffic in each direction and 256 UDP datagrams, with deterministic packet loss and reordering injected by QEMU filters. |
 

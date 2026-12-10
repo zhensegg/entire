@@ -12,12 +12,13 @@ from net_test_peer import network_peers
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests"))
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
     args = parser.parse_args()
     mode, marker = {
+        "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
@@ -29,7 +30,7 @@ def main():
     network_test = stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-i386", "-display", "none", "-no-reboot", "-snapshot",
+        "qemu-system-i386", "-display", "none", "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-device", "e1000,netdev=u0", "-netdev", network,
         "-kernel", args.kernel, "-append", mode,
@@ -38,10 +39,14 @@ def main():
     try:
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
-        disk = disk_test_image(args.image) if args.test == "filetests" else nullcontext(args.image)
-        with disk as image, peers, faults as fault_options:
+        disk_faults = args.test == "diskfaults"
+        disk = (disk_test_image(args.image, disk_faults)
+                if disk_faults or args.test == "filetests" else nullcontext(["-hda", args.image]))
+        if not disk_faults:
+            command.append("-snapshot")
+        with disk as disk_options, peers, faults as fault_options:
             result = subprocess.run(
-                command + ["-hda", image] + fault_options, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                command + disk_options + fault_options, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 timeout=args.timeout,
             )
             sys.stdout.buffer.write(result.stdout)
