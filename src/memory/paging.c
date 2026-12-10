@@ -7,6 +7,8 @@
 
 unsigned int* kernel_page_dir = NULL;
 
+extern char kernel_readonly_start, kernel_readonly_end, boot_stack_guard;
+
 void paging_init(void) {
     kernel_page_dir = (unsigned int*)pmm_alloc_page();
     if (!kernel_page_dir) {
@@ -21,26 +23,53 @@ void paging_init(void) {
     
     // Identity map the first 128MB of memory to preserve kernel execution
     // 128MB equals 32768 pages
-    for (unsigned int i = 0; i < 32768 * PAGE_SIZE; i += PAGE_SIZE) {
-        vmm_map_page(i, i, PAGE_PRESENT | PAGE_WRITE);
+    for (unsigned int addr = 0; addr < USER_IMAGE_BASE; addr += PAGE_SIZE) {
+        if (addr == (unsigned int)&boot_stack_guard) continue;
+        unsigned int flags = PAGE_PRESENT;
+        if (addr < (unsigned int)&kernel_readonly_start ||
+            addr >= (unsigned int)&kernel_readonly_end) flags |= PAGE_WRITE;
+        if (vmm_map_page_ex(kernel_page_dir, addr, addr, flags) < 0) {
+            vga_print("PANIC: Could not map kernel memory!\n");
+            for (;;) asm volatile("cli; hlt");
+        }
     }
     
-    // Load page directory into CR3 and enable paging bit in CR0
+    // Enable paging and enforce read-only mappings even in supervisor mode.
     asm volatile(
         "mov %0, %%cr3\n"
         "mov %%cr0, %%eax\n"
-        "or $0x80000000, %%eax\n"
+        "or $0x80010000, %%eax\n"
         "mov %%eax, %%cr0\n"
-        :: "r"(kernel_page_dir) : "eax"
+        :: "r"(kernel_page_dir) : "eax", "memory"
     );
     
     vga_print("Paging enabled.\n");
 }
 
+static unsigned int kernel_page_flags(unsigned int address) {
+    unsigned int* table = (unsigned int*)(kernel_page_dir[address >> 22] & ~0xfffu);
+    return table[(address >> 12) & 1023] & 0xfffu;
+}
+
+int paging_protections_enabled(void) {
+    unsigned int cr0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    if (!(cr0 & (1u << 16)) || (kernel_page_flags((unsigned int)&boot_stack_guard) & PAGE_PRESENT))
+        return 0;
+    for (unsigned int addr = (unsigned int)&kernel_readonly_start;
+         addr < (unsigned int)&kernel_readonly_end; addr += PAGE_SIZE) {
+        if ((kernel_page_flags(addr) & (PAGE_PRESENT | PAGE_WRITE | PAGE_USER)) != PAGE_PRESENT)
+            return 0;
+    }
+    return 1;
+}
+
 int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {
     // Page-table allocation plus entry write must be atomic: two concurrent
     // first-touch mappings could otherwise create duplicate tables.
-    if (page_dir != kernel_page_dir && pde_is_device_shared(virt_addr >> 22)) return -1;
+    if (page_dir != kernel_page_dir &&
+        (virt_addr < USER_IMAGE_BASE || virt_addr >= USER_STACK_TOP ||
+         (virt_addr >= USER_HEAP_LIMIT && virt_addr < USER_STACK_BASE))) return -1;
     unsigned int irq_flags = irq_save();
     unsigned int pd_index = virt_addr >> 22;
     unsigned int pt_index = (virt_addr >> 12) & 0x03FF;
@@ -54,13 +83,29 @@ int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int
         for (int i = 0; i < 1024; i++) {
             new_pt[i] = 0;
         }
-        page_dir[pd_index] = ((unsigned int)new_pt) | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+        page_dir[pd_index] = (unsigned int)new_pt | PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER);
     }
     
     unsigned int* pt = (unsigned int*)(page_dir[pd_index] & ~0xFFF);
     pt[pt_index] = (phys_addr & ~0xFFF) | flags;
     irq_restore(irq_flags);
     return 0;
+}
+
+void vmm_free_user_page(unsigned int* pd, unsigned int address) {
+    unsigned int index = address >> 22;
+    unsigned int* table = (unsigned int*)(pd[index] & ~0xfffu);
+    unsigned int* entry = &table[(address >> 12) & 1023];
+    void* page = (void*)(*entry & ~0xfffu);
+    *entry = 0;
+    asm volatile("invlpg (%0)" :: "r"(address) : "memory");
+    pmm_free_page(page);
+
+    for (unsigned int i = 0; i < 1024; i++) {
+        if (table[i] & PAGE_PRESENT) return;
+    }
+    pd[index] = 0;
+    pmm_free_page(table);
 }
 
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags) {

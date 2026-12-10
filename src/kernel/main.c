@@ -59,6 +59,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     gdt_init();
     memory_init(mbi);
     paging_init();
+    gdt_install_double_fault_handler((unsigned int)kernel_page_dir);
     serial_write("entire: paging enabled\n");
     if (fb_init()) {
         vga_enable_framebuffer();
@@ -123,8 +124,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
     }
     
     if (has_boot_option(cmdline, "test_all")) {
-        serial_write(disk_read_ok ? "BOOT_SMOKE_OK\n" : "BOOT_SMOKE_FAIL\n");
-        finish_qemu_test(disk_read_ok ? 0 : 1);
+        int paging_ok = paging_protections_enabled();
+        serial_write(paging_ok ? "PAGING_PROTECTION_OK\n" : "PAGING_PROTECTION_FAIL\n");
+        int ok = disk_read_ok && paging_ok;
+        serial_write(ok ? "BOOT_SMOKE_OK\n" : "BOOT_SMOKE_FAIL\n");
+        finish_qemu_test(ok ? 0 : 1);
     }
 
     vga_print("Starting User Space...\n");

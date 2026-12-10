@@ -66,6 +66,26 @@ void tasking_init(void) {
     if (worker) strcpy(worker->name, "uring-disk");
 }
 
+// Every process shares the kernel identity map. Reserve the guard frame
+// while the stack exists, so neither the PMM nor the heap can use it.
+static void* allocate_kernel_stack(void) {
+    void* guard = pmm_alloc_pages(KERNEL_STACK_PAGES + 1);
+    if (!guard) return NULL;
+    vmm_unmap_page((unsigned int)guard);
+    return (char*)guard + PAGE_SIZE;
+}
+
+static void free_kernel_stack(unsigned int top) {
+    if (!top) return;
+    unsigned int base = top - KERNEL_STACK_SIZE;
+    unsigned int guard = base - PAGE_SIZE;
+    // The guard's page table is shared and was allocated at boot.
+    vmm_map_page(guard, guard, PAGE_PRESENT | PAGE_WRITE);
+    asm volatile("invlpg (%0)" :: "r"(guard) : "memory");
+    for (unsigned int page = guard; page < top; page += PAGE_SIZE)
+        pmm_free_page((void*)page);
+}
+
 struct task* create_task(void (*entry_point)(void)) {
     // Prevent race conditions by disabling interrupts during task creation.
     unsigned int flags = irq_save();
@@ -75,7 +95,7 @@ struct task* create_task(void (*entry_point)(void)) {
         irq_restore(flags);
         return NULL;
     }
-    unsigned int* stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    unsigned int* stack = allocate_kernel_stack();
     if (!stack) {
         kfree(new_task);
         irq_restore(flags);
@@ -140,77 +160,12 @@ struct task* create_task(void (*entry_point)(void)) {
     return new_task;
 }
 
-void create_user_task(void (*entry_point)(void)) {
-    asm volatile("cli");
-    
-    struct task* new_task = (struct task*)kmalloc(sizeof(struct task));
-    new_task->id = next_task_id++;
-    new_task->page_dir = NULL;
-    new_task->state = TASK_READY;
-    new_task->sleep_ticks = 0;
-    new_task->waiting_for_pid = 0;
-    new_task->waiting_for_io = NULL;
-    new_task->znext = NULL;
-    new_task->pending_signals = 0;
-    new_task->ppid = current_task ? current_task->id : 0;
-    new_task->exit_status = 0;
-    if (current_task) {
-        new_task->uid = current_task->uid;
-        new_task->euid = current_task->euid;
-        new_task->gid = current_task->gid;
-        new_task->egid = current_task->egid;
-        new_task->umask = current_task->umask;
-    } else {
-        new_task->uid = 0;
-        new_task->euid = 0;
-        new_task->gid = 0;
-        new_task->egid = 0;
-        new_task->umask = 022;
-    }
-    strcpy(new_task->cwd, fs_get_cwd());
-    fs_init_task_files(new_task, NULL);
-    new_task->name[0] = '\0';
-    
-    unsigned int* kstack = (unsigned int*)pmm_alloc_pages(KERNEL_STACK_PAGES);
-    unsigned int* ustack = (unsigned int*)pmm_alloc_page();
-    
-    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + KERNEL_STACK_SIZE);
-    
-    // User-mode data segment configuration.
-    *(--stack_top) = 0x23;         
-    *(--stack_top) = (unsigned int)ustack + 4096;
-    *(--stack_top) = 0x202;        
-    *(--stack_top) = 0x1B;          // User-mode code segment configuration.
-    *(--stack_top) = (unsigned int)entry_point;
-    
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    
-    new_task->esp = (unsigned int)stack_top;
-    new_task->kernel_stack = (unsigned int)kstack + KERNEL_STACK_SIZE;
-    
-    struct task* last = ready_queue;
-    while (last->next != ready_queue) {
-        last = last->next;
-    }
-    last->next = new_task;
-    new_task->next = ready_queue;
-    
-    asm volatile("sti");
-}
-
 struct task* create_process(unsigned int* page_dir, unsigned int entry_point, unsigned int ustack_top, unsigned int heap_start) {
     unsigned int flags = irq_save();
     
     struct task* new_task = (struct task*)kmalloc(sizeof(struct task));
     if (!new_task) { irq_restore(flags); return NULL; }
-    unsigned int* kstack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    unsigned int* kstack = allocate_kernel_stack();
     if (!kstack) { kfree(new_task); irq_restore(flags); return NULL; }
     new_task->heap_start = heap_start;
     new_task->heap_end = heap_start;
@@ -356,12 +311,7 @@ static int reap_task(struct task* t) {
     *pp = t->znext;
 
     destroy_address_space(t->page_dir);
-    if (t->kernel_stack) {
-        for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
-            pmm_free_page((void*)(t->kernel_stack - (pg + 1) * 4096));
-        }
-        t->kernel_stack = 0;
-    }
+    free_kernel_stack(t->kernel_stack);
 
     int status = t->exit_status;
     kfree(t);
@@ -424,11 +374,7 @@ unsigned int timer_handler(unsigned int esp) {
     if (task_to_free && task_to_free != current_task) {
         // Execute task cleanup safely from an independent stack.
         destroy_address_space(task_to_free->page_dir);
-        if (task_to_free->kernel_stack) {
-            for (int pg = 0; pg < KERNEL_STACK_PAGES; pg++) {
-                pmm_free_page((void*)(task_to_free->kernel_stack - (pg + 1) * 4096));
-            }
-        }
+        free_kernel_stack(task_to_free->kernel_stack);
         kfree(task_to_free);
         task_to_free = NULL;
     }
@@ -589,7 +535,7 @@ int task_fork(unsigned int esp) {
     if (!child) { irq_restore(flags); return -1; }
     unsigned int* new_pd = clone_address_space(parent->page_dir);
     if (!new_pd) { kfree(child); irq_restore(flags); return -1; }
-    void* stack = pmm_alloc_pages(KERNEL_STACK_PAGES);
+    void* stack = allocate_kernel_stack();
     if (!stack) {
         destroy_address_space(new_pd);
         kfree(child);

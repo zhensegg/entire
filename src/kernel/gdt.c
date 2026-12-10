@@ -1,12 +1,17 @@
 #include "gdt.h"
 #include "../memory/memory.h"
+#include "../memory/paging.h"
+#include "../drivers/serial/serial.h"
 
 extern void gdt_flush(unsigned int);
 extern void tss_flush(void);
+extern void load_double_fault_gate(unsigned int selector);
 
-static struct gdt_entry gdt[6];
+static struct gdt_entry gdt[7];
 static struct gdt_ptr gdt_p;
 static struct tss_entry tss;
+static struct tss_entry double_fault_tss;
+static unsigned char double_fault_stack[PAGE_SIZE] __attribute__((aligned(16)));
 
 static void gdt_set_gate(int num, unsigned int base, unsigned int limit, unsigned char access, unsigned char gran) {
     gdt[num].base_low    = (base & 0xFFFF);
@@ -22,9 +27,9 @@ static void gdt_set_gate(int num, unsigned int base, unsigned int limit, unsigne
 
 static void write_tss(int num, unsigned short ss0, unsigned int esp0) {
     unsigned int base = (unsigned int)&tss;
-    unsigned int limit = base + sizeof(tss);
+    unsigned int limit = sizeof(tss) - 1;
 
-    gdt_set_gate(num, base, limit, 0xE9, 0x00);
+    gdt_set_gate(num, base, limit, 0x89, 0x00);
 
 
     unsigned char* ptr = (unsigned char*)&tss;
@@ -40,7 +45,7 @@ static void write_tss(int num, unsigned short ss0, unsigned int esp0) {
 }
 
 void gdt_init(void) {
-    gdt_p.limit = (sizeof(struct gdt_entry) * 6) - 1;
+    gdt_p.limit = sizeof(gdt) - 1;
     gdt_p.base  = (unsigned int)&gdt;
 
     gdt_set_gate(0, 0, 0, 0, 0);
@@ -53,6 +58,26 @@ void gdt_init(void) {
 
     gdt_flush((unsigned int)&gdt_p);
     tss_flush();
+}
+
+static void double_fault_handler(void) {
+    serial_write("PANIC: Double fault on emergency stack\n");
+    for (;;) asm volatile("cli; hlt");
+}
+
+void gdt_install_double_fault_handler(unsigned int kernel_cr3) {
+    // Delivery on the interrupted stack can fault again if it hit its guard.
+    // A task gate switches both stacks and CR3 before calling the handler.
+    double_fault_tss.cr3 = kernel_cr3;
+    double_fault_tss.eip = (unsigned int)double_fault_handler;
+    double_fault_tss.eflags = 2;
+    double_fault_tss.esp = (unsigned int)(double_fault_stack + sizeof(double_fault_stack));
+    double_fault_tss.cs = GDT_KERNEL_CODE;
+    double_fault_tss.ss = double_fault_tss.ds = double_fault_tss.es =
+        double_fault_tss.fs = double_fault_tss.gs = GDT_KERNEL_DATA;
+    double_fault_tss.iomap_base = sizeof(double_fault_tss);
+    gdt_set_gate(6, (unsigned int)&double_fault_tss, sizeof(double_fault_tss) - 1, 0x89, 0);
+    load_double_fault_gate(6 << 3);
 }
 
 void set_kernel_stack(unsigned int stack) {

@@ -28,6 +28,15 @@ load_idt:
     lidt (%eax)
     ret
 
+.globl load_double_fault_gate
+load_double_fault_gate:
+    movw 4(%esp), %ax
+    movw $0, idt + 8 * 8 + IDT_ENTRY_OFFSET_LOW
+    movw %ax, idt + 8 * 8 + IDT_ENTRY_SELECTOR
+    movw $0, idt + 8 * 8 + IDT_ENTRY_OFFSET_HIGH
+    movw $0x8500, idt + 8 * 8 + IDT_ENTRY_ZERO
+    ret
+
 .extern gdt_flush
 .globl gdt_flush
 gdt_flush:
@@ -169,6 +178,7 @@ idt_descriptor:
     .word 256 * 8 - 1
     .long idt
 
+.section .text
 start:
     cli
     movl $stack_top, %esp
@@ -338,6 +348,9 @@ multiboot_magic:
     .long 0
 multiboot_info:
     .long 0
-stack_bottom:
+.balign 4096
+.globl boot_stack_guard
+boot_stack_guard:
+    .skip 4096
     .skip 16384
 stack_top:

@@ -14,29 +14,31 @@ extern int task_kill(unsigned int pid, int signal);
 extern int task_get_processes(void* buffer, int max_count);
 extern struct task* current_task;
 
+static unsigned int* active_page_directory(void) {
+    unsigned int pd;
+    asm volatile("mov %%cr3, %0" : "=r"(pd));
+    return (unsigned int*)pd;
+}
+
+static int user_page_accessible(const unsigned int* pd, unsigned int address,
+                                unsigned int required) {
+    unsigned int pde = pd[address >> 22];
+    if ((pde & required) != required) return 0;
+    const unsigned int* table = (const unsigned int*)(pde & ~0xfffu);
+    return (table[(address >> 12) & 1023] & required) == required;
+}
+
 int validate_user_buffer(const void* ptr, unsigned int size, int writable) {
     unsigned int addr = (unsigned int)ptr;
-    if (addr < 0x01000000) return 0;
-    if (addr + size < addr) return 0;
-    
-    unsigned int start_page = addr / 4096;
-    unsigned int end_page = size == 0 ? start_page : (addr + size - 1) / 4096;
-    
-    unsigned int current_pd;
-    asm volatile("mov %%cr3, %0" : "=r"(current_pd));
-    unsigned int* pd = (unsigned int*)current_pd;
-    
-    for (unsigned int p = start_page; p <= end_page; p++) {
-        unsigned int pd_idx = p / 1024;
-        unsigned int pt_idx = p % 1024;
-        
-        if (!(pd[pd_idx] & PAGE_PRESENT)) return 0;
-        if (!(pd[pd_idx] & PAGE_USER)) return 0;
-        
-        unsigned int* pt = (unsigned int*)(pd[pd_idx] & ~0xFFF);
-        if (!(pt[pt_idx] & PAGE_PRESENT)) return 0;
-        if (!(pt[pt_idx] & PAGE_USER)) return 0;
-        if (writable && (!(pd[pd_idx] & PAGE_WRITE) || !(pt[pt_idx] & PAGE_WRITE))) return 0;
+    if (addr < USER_IMAGE_BASE || addr >= USER_STACK_TOP || size > USER_STACK_TOP - addr)
+        return 0;
+
+    unsigned int required = PAGE_PRESENT | PAGE_USER | (writable ? PAGE_WRITE : 0);
+    const unsigned int* pd = active_page_directory();
+    unsigned int page = addr & ~(PAGE_SIZE - 1);
+    unsigned int last = size ? addr + size - 1 : addr;
+    for (; page <= last; page += PAGE_SIZE) {
+        if (!user_page_accessible(pd, page, required)) return 0;
     }
     return 1;
 }
@@ -47,38 +49,17 @@ static int validate_user_ptr(const void* ptr, unsigned int size) {
 
 static int validate_user_string(const char* str) {
     unsigned int addr = (unsigned int)str;
-    if (addr < 0x01000000) return 0;
-    
-    unsigned int current_pd;
-    asm volatile("mov %%cr3, %0" : "=r"(current_pd));
-    unsigned int* pd = (unsigned int*)current_pd;
-    
-    while (1) {
-        unsigned int p = addr / 4096;
-        unsigned int pd_idx = p / 1024;
-        unsigned int pt_idx = p % 1024;
-        
-        if (!(pd[pd_idx] & PAGE_PRESENT) || !(pd[pd_idx] & PAGE_USER)) return 0;
-        
-        unsigned int* pt = (unsigned int*)(pd[pd_idx] & ~0xFFF);
-        if (!(pt[pt_idx] & PAGE_PRESENT) || !(pt[pt_idx] & PAGE_USER)) return 0;
-        
-        unsigned int remaining = PAGE_SIZE - (addr & (PAGE_SIZE - 1));
-        while (remaining--) {
-            if (*(char*)addr == '\0') return 1;
-            if (addr == 0xffffffffu) return 0;
-            addr++;
+    if (addr < USER_IMAGE_BASE) return 0;
+
+    const unsigned int* pd = active_page_directory();
+    while (addr < USER_STACK_TOP) {
+        if (!user_page_accessible(pd, addr, PAGE_PRESENT | PAGE_USER)) return 0;
+        unsigned int next_page = (addr & ~(PAGE_SIZE - 1)) + PAGE_SIZE;
+        for (; addr < next_page; addr++) {
+            if (*(const char*)addr == '\0') return 1;
         }
     }
-}
-
-static void free_heap_page(unsigned int* pd, unsigned int address) {
-    unsigned int* table = (unsigned int*)(pd[address >> 22] & ~0xfffu);
-    unsigned int* entry = &table[(address >> 12) & 1023];
-    void* page = (void*)(*entry & ~0xfffu);
-    *entry = 0;
-    asm volatile("invlpg (%0)" :: "r"(address) : "memory");
-    pmm_free_page(page);
+    return 0;
 }
 
 static unsigned int set_heap_break(unsigned int requested) {
@@ -95,7 +76,7 @@ static unsigned int set_heap_break(unsigned int requested) {
             if (page) pmm_free_page(page);
             while (address > old_top) {
                 address -= PAGE_SIZE;
-                free_heap_page(pd, address);
+                vmm_free_user_page(pd, address);
             }
             return -1;
         }
@@ -103,7 +84,7 @@ static unsigned int set_heap_break(unsigned int requested) {
         asm volatile("invlpg (%0)" :: "r"(address) : "memory");
     }
     for (unsigned int address = new_top; address < old_top; address += PAGE_SIZE)
-        free_heap_page(pd, address);
+        vmm_free_user_page(pd, address);
 
     current_task->heap_end = requested;
     return requested;

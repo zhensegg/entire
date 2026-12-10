@@ -1,5 +1,6 @@
 #include "../../lib/lib.h"
 #include "../../lib/process.h"
+#include "../../memory/paging.h"
 
 static int passed = 0;
 static int failed = 0;
@@ -233,6 +234,83 @@ static int set_test_break(unsigned int address) {
     return result;
 }
 
+static void test_memory_isolation(void) {
+    int pid = fork();
+    if (pid == 0) {
+        getcwd((char*)0x00100000u, 32);
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139, "memory/kernel-pointer",
+          "syscall accepted a supervisor address");
+
+    pid = fork();
+    if (pid == 0) {
+        char* heap = (char*)set_test_break(0);
+        if (set_test_break((unsigned int)heap + PAGE_SIZE) < 0) exit(2);
+        heap[PAGE_SIZE - 1] = 'x';
+        open(heap + PAGE_SIZE - 1);
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139, "memory/cross-page-string",
+          "string validation crossed an unmapped page");
+
+    pid = fork();
+    if (pid == 0) {
+        char* heap = (char*)set_test_break(0);
+        if (set_test_break((unsigned int)heap + PAGE_SIZE) < 0) exit(2);
+        getcwd(heap + PAGE_SIZE - 1, 2);
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139, "memory/cross-page-buffer",
+          "syscall accepted a buffer ending in an unmapped page");
+
+    pid = fork();
+    if (pid == 0) {
+        getcwd((char*)USER_HEAP_LIMIT, 2 * PAGE_SIZE);
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139, "memory/guard-pointer",
+          "syscall accepted a buffer starting in the stack guard");
+
+    pid = fork();
+    if (pid == 0) {
+        *(volatile char*)(USER_STACK_BASE - 1) = 'x';
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139, "memory/user-stack-guard",
+          "a write just below the user stack did not fault");
+
+    check(set_test_break(USER_HEAP_LIMIT + 1) == -1, "memory/guard-brk",
+          "the heap break can move into the stack guard");
+}
+
+static void test_memory_pressure(void) {
+    enum { CHUNK = 4 * 1024 * 1024, MAX_GROWTH = 256 * 1024 * 1024 };
+    unsigned int base = set_test_break(0);
+    unsigned int end = base;
+    while (end - base < MAX_GROWTH && set_test_break(end + CHUNK) != -1) {
+        end += CHUNK;
+        *(volatile char*)(end - 1) = 'x';
+    }
+
+    check(end > base && end - base < MAX_GROWTH && set_test_break(0) == (int)end &&
+          *(volatile char*)(end - 1) == 'x',
+          "memory/oom-brk", "out-of-memory growth changed the break or existing memory");
+
+    int pid = fork();
+    if (pid == 0) exit(0);
+    if (pid > 0) wait(pid);
+    check(pid == -1, "memory/oom-fork", "fork did not report memory exhaustion");
+
+    int recovered = set_test_break(base) == (int)base &&
+                    set_test_break(end) == (int)end &&
+                    set_test_break(base) == (int)base;
+    pid = fork();
+    if (pid == 0) exit(43);
+    check(pid > 0 && wait(pid) == 43 && recovered, "memory/oom-recovery",
+          "failed allocations left pages unavailable or prevented later forks");
+}
+
 static void test_kernel_boundaries(void) {
     check(kill(1, 9) < 0 && kill(1, 2) < 0, "signal/idle-protected", "idle accepted a signal");
     int initial = set_test_break(0);
@@ -412,6 +490,8 @@ int main(int argc, char** argv) {
     test_uring();
     test_uring_exit_cleanup();
     test_kernel_boundaries();
+    test_memory_isolation();
+    test_memory_pressure();
     test_signals();
     run_utility("/bin/ps.elf", "ps", "util/ps");
     run_utility("/bin/ls.elf", "ls /", "util/ls");

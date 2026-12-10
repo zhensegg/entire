@@ -49,7 +49,7 @@ static unsigned int prepare_elf(unsigned int* pd, const Elf32_Ehdr* header,
         if (prepare_pages(pd, ph->p_vaddr, end) < 0) return 0;
         if (end > top) top = end;
     }
-    if (!valid_entry || prepare_pages(pd, USER_HEAP_LIMIT, USER_STACK_TOP) < 0) return 0;
+    if (!valid_entry || prepare_pages(pd, USER_STACK_BASE, USER_STACK_TOP) < 0) return 0;
     return (top + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1);
 }
 
