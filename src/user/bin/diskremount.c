@@ -39,6 +39,18 @@ int main(void) {
     int result = verify("/fault.bin", "/size.bin", "/neighbor.bin", "/probe.bin");
     if (result) return 10 + result;
     print("EXT2_REMOUNT_OK\n");
+
+    const char* path = "/size.bin";
+    struct fs_stat before, after;
+    if (stat(path, &before) < 0) return 30;
+    unsigned int mode = (before.mode ^ 0200) & 0777;
+    unsigned int uid = before.uid ^ 1;
+    unsigned int gid = before.gid ^ 1;
+    if (chmod(path, mode) != 0 || chown(path, uid, gid) != 0) return 31;
+    if (stat(path, &after) < 0 || (after.mode & 07777) != mode ||
+        after.uid != uid || after.gid != gid) return 32;
+    print("EXT2_METADATA_WRITE_RETRY_OK\n");
+
     result = verify("/fat32/fault.bin", "/fat32/size.bin",
                     "/fat32/neighbor.bin", "/fat32/probe.bin");
     if (result) return 20 + result;

@@ -48,11 +48,30 @@ static int check_size_error(const char* path) {
     return 0;
 }
 
+static int check_metadata_errors(const char* path) {
+    struct fs_stat before, after;
+    if (stat(path, &before) < 0) return 1;
+
+    // The disk fixture rejects writes to this inode's sector.
+    int chmod_result = chmod(path, (before.mode ^ 0200) & 07777);
+    int chown_result = chown(path, before.uid ^ 1, before.gid ^ 1);
+    if (chmod_result != -1) print("chmod did not return the inode write error\n");
+    if (chown_result != -1) print("chown did not return the inode write error\n");
+    if (chmod_result != -1 || chown_result != -1) return 2;
+
+    if (stat(path, &after) < 0 || after.mode != before.mode ||
+        after.uid != before.uid || after.gid != before.gid) return 3;
+    return 0;
+}
+
 int main(void) {
     int result = check_failure("/fault.bin");
     if (result) return 10 + result;
     if (check_size_error("/size.bin") < 0) return 18;
     print("EXT2_WRITE_FAULT_OK\n");
+    result = check_metadata_errors("/size.bin");
+    if (result) return 30 + result;
+    print("EXT2_METADATA_WRITE_FAULT_OK\n");
     result = check_failure("/fat32/fault.bin");
     if (result) return 20 + result;
     if (check_size_error("/fat32/size.bin") < 0) return 28;

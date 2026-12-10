@@ -1055,8 +1055,7 @@ int ext2_chown(const char* path, int uid, int gid) {
     // chown must clear SUID/SGID (POSIX behaviour).
     inode.i_mode &= ~(EXT2_S_ISUID | EXT2_S_ISGID);
     
-    ext2_write_inode_sync(inum, &inode);
-    return 0;
+    return ext2_write_inode_sync(inum, &inode);
 }
 
 int ext2_chmod(const char* path, int mode) {
@@ -1070,8 +1069,7 @@ int ext2_chmod(const char* path, int mode) {
     
     inode.i_mode = (inode.i_mode & EXT2_S_IFMT) | (mode & 07777);
     
-    ext2_write_inode_sync(inum, &inode);
-    return 0;
+    return ext2_write_inode_sync(inum, &inode);
 }
 
 int ext2_stat(const char* path, struct fs_stat* st) {
