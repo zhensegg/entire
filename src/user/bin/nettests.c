@@ -23,6 +23,10 @@ static int exchange(const char* proto) {
         !strcmp(id, second)) return 1;
     close(other);
 
+    const int high_ctl = 1 << 20;
+    if (dup2(ctl, high_ctl) != high_ctl || close(ctl) < 0) return 10;
+    ctl = high_ctl;
+
     char connect[] = "connect 10.0.2.2 15555";
     int reader = uring_create(1), writer = uring_create(1);
     if (!send_marker(writer, ctl, connect)) return 2;

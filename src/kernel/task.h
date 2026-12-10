@@ -23,6 +23,8 @@ typedef enum {
 #define FPU_STATE_SIZE 512
 #define FPU_STATE_ALIGN 16
 
+struct fd_block;
+
 struct task {
     unsigned int id;
     unsigned int ppid;      // Parent pid; zombies are reaped by this parent.
@@ -36,7 +38,7 @@ struct task {
     struct task* next;
     struct task* znext; // Separate chain link for TASK_ZOMBIE: reusing ->next
                         // would break the scheduler's ring-successor invariant.
-    struct fs_file* fd_table[FS_FD_LIMIT];
+    struct fd_block* fd_blocks;
     char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
     int fork_in_progress; // Defer termination and asynchronous writes during the clone.

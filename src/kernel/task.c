@@ -248,6 +248,12 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     if (!new_task) { irq_restore(flags); return NULL; }
     unsigned int* kstack = allocate_kernel_stack();
     if (!kstack) { kfree(new_task); irq_restore(flags); return NULL; }
+    if (fs_init_task_files(new_task, current_task) < 0) {
+        free_kernel_stack((unsigned int)kstack + KERNEL_STACK_SIZE);
+        kfree(new_task);
+        irq_restore(flags);
+        return NULL;
+    }
     new_task->heap_start = heap_start;
     new_task->heap_end = heap_start;
     new_task->id = next_task_id++;
@@ -277,7 +283,6 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
         new_task->umask = 022;
     }
     strcpy(new_task->cwd, fs_get_cwd());
-    fs_init_task_files(new_task, current_task);
     new_task->name[0] = '\0';
     new_task->kernel_stack = (unsigned int)kstack + KERNEL_STACK_SIZE;
     new_task->esp = start_frame(new_task->kernel_stack, entry_point, ustack_top);
@@ -603,13 +608,15 @@ int task_fork(const struct registers* regs, int foreground) {
     parent->fork_in_progress = 1;
     asm volatile("sti" ::: "memory");
     struct task* child = kmalloc(sizeof(*child));
-    void* stack = child ? allocate_kernel_stack() : NULL;
+    int files_ready = child && fs_init_task_files(child, parent) == 0;
+    void* stack = files_ready ? allocate_kernel_stack() : NULL;
     unsigned int* new_pd = stack ? clone_address_space(parent->page_dir, &parent->pending_signals) : NULL;
     asm volatile("cli" ::: "memory");
     if (!new_pd || termination_signal(parent)) {
         asm volatile("sti" ::: "memory");
         destroy_address_space(new_pd);
         if (stack) free_kernel_stack((unsigned int)stack + KERNEL_STACK_SIZE);
+        if (files_ready) fs_close_task_files(child);
         kfree(child);
         asm volatile("cli" ::: "memory");
         parent->fork_in_progress = 0;
@@ -654,7 +661,6 @@ int task_fork(const struct registers* regs, int foreground) {
         last = last->next;
     }
     strcpy(child->cwd, parent->cwd);
-    fs_init_task_files(child, parent);
     last->next = child;
     child->next = ready_queue;
     parent->fork_in_progress = 0;

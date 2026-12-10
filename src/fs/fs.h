@@ -6,7 +6,6 @@
 #define FS_TYPE_FILE 1
 #define FS_TYPE_DIRECTORY 2
 
-#define FS_FD_LIMIT 16
 #define FS_PATH_MAX 256
 
 struct fs_file;
@@ -53,7 +52,7 @@ int fs_mount(const char* prefix, struct fs_driver* driver);
 struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path);
 
 void fs_init(void);
-void fs_init_task_files(struct task* task, const struct task* parent);
+int fs_init_task_files(struct task* task, const struct task* parent);
 void fs_close_task_files(struct task* task);
 
 int fs_open(const char* path);

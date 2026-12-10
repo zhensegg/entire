@@ -15,6 +15,90 @@ struct fs_file {
     int mode; // 0 = read/write, 1 = read-only, 2 = write-only
 };
 
+// Called with interrupts disabled.
+static void put_file(struct fs_file* file) {
+    if (--file->refcount != 0) return;
+    if (file->driver->close) {
+        file->driver->close(file->offset, file->internal_data, file->mode);
+    }
+    kfree(file);
+}
+
+// Keep blocks in descriptor order. A high dup2 target needs only one block.
+#define FD_BLOCK_SIZE 32u
+
+struct fd_block {
+    struct fd_block* next;
+    unsigned int base;
+    unsigned int occupied;
+    struct fs_file* files[FD_BLOCK_SIZE];
+};
+
+static struct fd_block** fd_block_link(struct task* task, unsigned int base) {
+    struct fd_block** link = &task->fd_blocks;
+    while (*link && (*link)->base < base) link = &(*link)->next;
+    return link;
+}
+
+static int lowest_free_fd(const struct task* task) {
+    unsigned int base = 0;
+    for (const struct fd_block* block = task->fd_blocks;
+         block && block->base == base; block = block->next) {
+        if (block->occupied != ~0u) return base + __builtin_ctz(~block->occupied);
+        base += FD_BLOCK_SIZE;
+    }
+    return base <= __INT_MAX__ ? (int)base : -1;
+}
+
+static struct fs_file* file_for_fd(int fd) {
+    if (fd < 0) return NULL;
+    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
+    struct fd_block* block = *fd_block_link(current_task, base);
+    if (!block || block->base != base) return NULL;
+    return block->files[fd - base];
+}
+
+// The caller owns a file reference. Successful installation transfers it to
+// the descriptor and drops any replaced reference with interrupts disabled.
+static int install_fd(struct task* task, int fd, struct fs_file* file) {
+    if (fd < 0) return -1;
+    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
+    struct fd_block** link = fd_block_link(task, base);
+    struct fd_block* block = *link;
+    if (!block || block->base != base) {
+        block = kmalloc(sizeof(*block));
+        if (!block) return -1;
+        *block = (struct fd_block){ .next = *link, .base = base };
+        *link = block;
+    }
+    unsigned int index = fd - base;
+    struct fs_file* replaced = block->files[index];
+    block->files[index] = file;
+    block->occupied |= 1u << index;
+    if (replaced) put_file(replaced);
+    return 0;
+}
+
+// Detach first, so closing the file cannot observe a stale descriptor.
+static struct fs_file* take_fd(struct task* task, int fd) {
+    if (fd < 0) return NULL;
+    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
+    struct fd_block** link = fd_block_link(task, base);
+    struct fd_block* block = *link;
+    if (!block || block->base != base) return NULL;
+    unsigned int index = fd - base;
+    struct fs_file* file = block->files[index];
+    if (!file) return NULL;
+
+    block->files[index] = NULL;
+    block->occupied &= ~(1u << index);
+    if (!block->occupied) {
+        *link = block->next;
+        kfree(block);
+    }
+    return file;
+}
+
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
 
 static struct fs_driver fat32_fs_driver;
@@ -162,43 +246,37 @@ int fs_pipe(int fd_array[2]) {
     
     struct fs_file* reader = kmalloc(sizeof(*reader));
     struct fs_file* writer = kmalloc(sizeof(*writer));
-    if (!reader || !writer) {
-        kfree(reader);
-        kfree(writer);
-        kfree(p);
-        return -1;
-    }
-
-    unsigned int irq_flags = irq_save();
-    int l_r = -1, l_w = -1;
-    for (int i = 0; i < FS_FD_LIMIT; i++) {
-        if (!current_task->fd_table[i]) {
-            if (l_r == -1) l_r = i;
-            else if (l_w == -1) { l_w = i; break; }
-        }
-    }
-    if (l_r == -1 || l_w == -1) {
-        irq_restore(irq_flags);
-        kfree(reader);
-        kfree(writer);
-        kfree(p);
-        return -1;
-    }
+    if (!reader || !writer) goto fail;
 
     *p = (pipe_t){ .readers = 1, .writers = 1 };
     *reader = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
                                .driver = &pipe_fs_driver, .internal_data = p, .mode = 1 };
     *writer = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
                                .driver = &pipe_fs_driver, .internal_data = p, .mode = 2 };
-    current_task->fd_table[l_r] = reader;
-    current_task->fd_table[l_w] = writer;
 
-    irq_restore(irq_flags);
-    
-    fd_array[0] = l_r;
-    fd_array[1] = l_w;
-    
+    unsigned int flags = irq_save();
+    int read_fd = lowest_free_fd(current_task);
+    if (install_fd(current_task, read_fd, reader) < 0) {
+        irq_restore(flags);
+        goto fail;
+    }
+    int write_fd = lowest_free_fd(current_task);
+    if (install_fd(current_task, write_fd, writer) < 0) {
+        take_fd(current_task, read_fd);
+        irq_restore(flags);
+        goto fail;
+    }
+    irq_restore(flags);
+
+    fd_array[0] = read_fd;
+    fd_array[1] = write_fd;
     return 0;
+
+fail:
+    kfree(reader);
+    kfree(writer);
+    kfree(p);
+    return -1;
 }
 
 // Resolves a path against the current working directory.
@@ -270,9 +348,10 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
 }
 
 int fs_has_file_state(const void* state) {
-    for (int i = 0; i < FS_FD_LIMIT; i++) {
-        struct fs_file* file = current_task->fd_table[i];
-        if (file && file->internal_data == state) return 1;
+    for (const struct fd_block* block = current_task->fd_blocks; block; block = block->next) {
+        for (unsigned int bits = block->occupied; bits; bits &= bits - 1) {
+            if (block->files[__builtin_ctz(bits)]->internal_data == state) return 1;
+        }
     }
     return 0;
 }
@@ -294,17 +373,20 @@ int fs_open(const char* path) {
     strcpy(file->path, rel_path);
 
     unsigned int irq_flags = irq_save();
-    int l_fd = 0;
-    while (l_fd < FS_FD_LIMIT && current_task->fd_table[l_fd]) l_fd++;
-    if (l_fd == FS_FD_LIMIT ||
-        (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0)) {
+    int fd = lowest_free_fd(current_task);
+    if (install_fd(current_task, fd, file) < 0) {
         irq_restore(irq_flags);
         kfree(file);
         return -1;
     }
-    current_task->fd_table[l_fd] = file;
+    if (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0) {
+        take_fd(current_task, fd);
+        irq_restore(irq_flags);
+        kfree(file);
+        return -1;
+    }
     irq_restore(irq_flags);
-    return l_fd;
+    return fd;
 }
 
 static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
@@ -327,11 +409,6 @@ static int write_file(struct fs_file* file, const char* data, size_t size, int t
     extern struct fs_driver pipe_fs_driver;
     if (bytes > 0 && file->driver != &pipe_fs_driver) file->offset += bytes;
     return bytes;
-}
-
-static struct fs_file* file_for_fd(int fd) {
-    if (fd < 0 || fd >= FS_FD_LIMIT) return NULL;
-    return current_task->fd_table[fd];
 }
 
 int fs_read(int fd, char* buf, size_t size) {
@@ -380,69 +457,84 @@ struct fs_file* fs_retain_file(int fd) {
     return file;
 }
 
-// Called with interrupts disabled. Detach the descriptor before dropping its reference.
-static void put_file(struct fs_file* file) {
-    if (--file->refcount != 0) return;
-    if (file->driver->close) {
-        file->driver->close(file->offset, file->internal_data, file->mode);
-    }
-    kfree(file);
-}
-
 void fs_release_file(struct fs_file* file) {
     unsigned int flags = irq_save();
     put_file(file);
     irq_restore(flags);
 }
 
-static int close_task_fd(struct task* task, int fd) {
-    if (fd < 0 || fd >= FS_FD_LIMIT) return -1;
+int fs_init_task_files(struct task* task, const struct task* parent) {
+    task->fd_blocks = NULL;
+    if (!parent) return 0;
 
+    // The parent is the calling task. It cannot change its own descriptor
+    // table here, though other tasks can drop references to shared files.
+    struct fd_block** link = &task->fd_blocks;
+    for (const struct fd_block* source = parent->fd_blocks; source; source = source->next) {
+        struct fd_block* block = kmalloc(sizeof(*block));
+        if (!block) {
+            fs_close_task_files(task);
+            return -1;
+        }
+        *block = *source;
+        block->next = NULL;
+
+        unsigned int flags = irq_save();
+        for (unsigned int bits = block->occupied; bits; bits &= bits - 1)
+            block->files[__builtin_ctz(bits)]->refcount++;
+        irq_restore(flags);
+
+        *link = block;
+        link = &block->next;
+    }
+    return 0;
+}
+
+void fs_close_task_files(struct task* task) {
     unsigned int flags = irq_save();
-    struct fs_file* file = task->fd_table[fd];
+    struct fd_block* block = task->fd_blocks;
+    task->fd_blocks = NULL;
+    irq_restore(flags);
+
+    while (block) {
+        struct fd_block* next = block->next;
+        flags = irq_save();
+        for (unsigned int bits = block->occupied; bits; bits &= bits - 1)
+            put_file(block->files[__builtin_ctz(bits)]);
+        irq_restore(flags);
+        kfree(block);
+        block = next;
+    }
+}
+
+int fs_close(int fd) {
+    unsigned int flags = irq_save();
+    struct fs_file* file = take_fd(current_task, fd);
     if (!file) {
         irq_restore(flags);
         return -1;
     }
-    task->fd_table[fd] = NULL;
     put_file(file);
     irq_restore(flags);
     return 0;
 }
 
-void fs_init_task_files(struct task* task, const struct task* parent) {
-    unsigned int flags = irq_save();
-    for (int fd = 0; fd < FS_FD_LIMIT; fd++) {
-        struct fs_file* file = parent ? parent->fd_table[fd] : NULL;
-        task->fd_table[fd] = file;
-        if (file) file->refcount++;
-    }
-    irq_restore(flags);
-}
-
-void fs_close_task_files(struct task* task) {
-    for (int fd = 0; fd < FS_FD_LIMIT; fd++) {
-        close_task_fd(task, fd);
-    }
-}
-
-int fs_close(int fd) {
-    return close_task_fd(current_task, fd);
-}
-
 int fs_dup2(int oldfd, int newfd) {
-    if (oldfd < 0 || oldfd >= FS_FD_LIMIT || newfd < 0 || newfd >= FS_FD_LIMIT) return -1;
-
     unsigned int flags = irq_save();
-    struct fs_file* file = current_task->fd_table[oldfd];
-    if (file && oldfd != newfd) {
-        struct fs_file* replaced = current_task->fd_table[newfd];
+    struct fs_file* file = file_for_fd(oldfd);
+    if (!file || newfd < 0) {
+        irq_restore(flags);
+        return -1;
+    }
+    if (oldfd != newfd) {
         file->refcount++;
-        current_task->fd_table[newfd] = file;
-        if (replaced) put_file(replaced);
+        if (install_fd(current_task, newfd, file) < 0) {
+            put_file(file);
+            newfd = -1;
+        }
     }
     irq_restore(flags);
-    return file ? newfd : -1;
+    return newfd;
 }
 
 int fs_create_file(const char* path) {

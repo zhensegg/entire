@@ -91,6 +91,66 @@ static void test_system_open_files(void) {
     check(status == 0, "file/system-open-files", "two processes could not hold 20 independent files");
 }
 
+static void test_fd_growth(void) {
+    // With stdio open, the last file is fd 94 and the pipe straddles 95/96.
+    enum { FILES = 92, HOLE = 60 };
+    int files[FILES];
+    int count = 0;
+    for (; count < FILES; count++) {
+        files[count] = open("/message.txt");
+        if (files[count] < 0) break;
+    }
+    char byte;
+    int grown = count == FILES && read(files[FILES - 1], &byte, 1) == 1 && byte == 'H';
+    check(grown, "fd/grow-open", "could not use 92 independent file descriptors");
+
+    int ends[2];
+    int piped = grown && pipe(ends) == 0;
+    if (piped) {
+        piped = ends[0] == files[FILES - 1] + 1 && ends[1] == ends[0] + 1 &&
+                write(ends[1], "p", 1) == 1 && read(ends[0], &byte, 1) == 1 && byte == 'p';
+        close(ends[0]);
+        close(ends[1]);
+    }
+    check(piped, "fd/grow-pipe", "pipe could not allocate or use both slots across a boundary");
+
+    int reused = 0;
+    if (grown) {
+        int hole = files[HOLE];
+        if (close(hole) == 0) {
+            files[HOLE] = open("/dev/null");
+            reused = files[HOLE] == hole;
+        }
+    }
+    for (int i = 0; i < count; i++) {
+        if (files[i] >= 0) close(files[i]);
+    }
+    check(reused, "fd/reuse-lowest", "open skipped a free slot in an existing block");
+}
+
+static void test_sparse_fd(void) {
+    int fd = open("/message.txt");
+    int null_fd = open("/dev/null");
+    int high = __INT_MAX__;
+    int duplicated = fd >= 0 && null_fd >= 0 && dup2(null_fd, high) == high && dup2(fd, high) == high;
+    int valid = duplicated && dup2(high, high) == high &&
+                dup2(-1, high) == -1 && dup2(high, -1) == -1;
+    check(valid, "fd/sparse-dup2", "dup2 failed at a sparse index or changed a slot on invalid input");
+
+    int child = valid ? fork() : -1;
+    if (child == 0) {
+        if (close(fd) < 0) exit(1);
+        exec("/bin/alltests.elf", "alltests fd-after-exec");
+        exit(2);
+    }
+    char byte;
+    check(child > 0 && wait(child) == 0 && read(fd, &byte, 1) == 1 && byte == 'e',
+          "fd/inherit-exec", "fork or exec lost the sparse descriptor or its shared offset");
+    close(high);
+    if (null_fd >= 0) close(null_fd);
+    if (fd >= 0) close(fd);
+}
+
 // ---- T3: directories and cwd -----------------------------------------
 static void test_dirs(void) {
     check(mkdir("/t_dir") == 0, "dir/mkdir", "mkdir failed");
@@ -897,8 +957,17 @@ static void test_uring(void) {
     check(submitted && uring_wait(ring, &cqe, 1, 0) == 1 && cqe.res == 1 && cqe.uarg == 41,
           "uring/write-completion", "queued write completion was missing");
 
+    const int high_fd = 1 << 20;
+    if (dup2(p[0], high_fd) != high_fd) {
+        fail("uring/sparse-fd", "could not move the pipe to a sparse descriptor");
+        close(p[0]);
+        close(p[1]);
+        uring_free(ring);
+        return;
+    }
+    close(p[0]);
     sqe = (struct uring_sqe){
-        .op = URING_OP_READ, .fd = p[0], .buf = buffer, .len = sizeof(buffer), .uarg = 42
+        .op = URING_OP_READ, .fd = high_fd, .buf = buffer, .len = sizeof(buffer), .uarg = 42
     };
     check(uring_submit(ring, &sqe) == 0, "uring/submit", "could not queue read");
 
@@ -912,17 +981,19 @@ static void test_uring(void) {
     check(uring_submit(ring, &sqe) < 0, "uring/capacity", "accepted request beyond capacity");
     check(uring_wait(ring, &cqe, 1, 20) == 0, "uring/timeout", "empty pipe completed or blocked");
 
-    close(p[0]);
+    close(high_fd);
     int replacement = open("/dev/null");
-    check(replacement == p[0], "uring/reuse-fixture", "descriptor was not reused");
+    check(replacement >= 0 && dup2(replacement, high_fd) == high_fd,
+          "uring/reuse-fixture", "could not reuse the sparse descriptor");
     check(write(p[1], "PING", 4) == 4, "uring/retained", "queued read lost its pipe endpoint");
     for (int i = 0; i < 10 && *(volatile char*)buffer != 'P'; i++) sleep(10);
     check(memcmp(buffer, "PING", 4) == 0, "uring/read-before-wait",
           "queued read did not fill the buffer before waiting");
     check(uring_wait(ring, &cqe, 1, 100) == 1 && cqe.res == 4
-              && cqe.fd == (unsigned int)p[0] && cqe.uarg == 42 && memcmp(buffer, "PING", 4) == 0,
+              && cqe.fd == (unsigned int)high_fd && cqe.uarg == 42 && memcmp(buffer, "PING", 4) == 0,
           "uring/completion", "queued read did not return data from the original pipe");
 
+    close(high_fd);
     if (replacement >= 0) close(replacement);
     close(p[1]);
     check(uring_free(ring) == 0, "uring/free", "could not free ring");
@@ -937,9 +1008,12 @@ static void test_uring_exit_cleanup(void) {
 
     int child = fork();
     if (child == 0) {
+        const int high_fd = 1 << 20;
+        if (dup2(p[0], high_fd) != high_fd || dup2(p[0], __INT_MAX__) != __INT_MAX__ ||
+            close(p[0]) < 0) exit(1);
         char buffer;
         struct uring_sqe sqe = {
-            .op = URING_OP_READ, .fd = p[0], .buf = &buffer, .len = sizeof(buffer)
+            .op = URING_OP_READ, .fd = high_fd, .buf = &buffer, .len = sizeof(buffer)
         };
         int ring = uring_create(1);
         exit(ring >= 0 && uring_submit(ring, &sqe) == 0 ? 0 : 1);
@@ -964,11 +1038,18 @@ int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "fpu-after-exec") == 0)
         return x87_initial() && (!cpu_has_sse() || sse_matches(0x1f80, 0)) ? 0 : 1;
 
+    if (argc == 2 && strcmp(argv[1], "fd-after-exec") == 0) {
+        char byte;
+        return read(__INT_MAX__, &byte, 1) == 1 && byte == 'H' ? 0 : 1;
+    }
+
     print("=== Entire userland test suite ===\n");
 
     test_identity();
     test_file_io();
     test_system_open_files();
+    test_fd_growth();
+    test_sparse_fd();
     test_dirs();
     test_large_ext2_dir();
     test_exec_status();
