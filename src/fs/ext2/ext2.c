@@ -219,6 +219,40 @@ static uint32_t ext2_get_file_block(ext2_inode_t* inode, uint32_t file_block) {
     return 0;
 }
 
+// Allocate a missing data block and attach it to the inode. The current
+// driver supports direct and singly indirect block addressing.
+static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index) {
+    if (index >= 12 + block_size / sizeof(uint32_t)) return 0;
+    uint32_t data = ext2_allocate_block();
+    if (!data) return 0;
+    if (index < 12) {
+        inode->i_block[index] = data;
+    } else {
+        uint32_t* entries = kmalloc(block_size);
+        if (!entries) {
+            ext2_free_block(data);
+            return 0;
+        }
+        if (inode->i_block[12]) {
+            ext2_read_block(inode->i_block[12], (uint8_t*)entries);
+        } else {
+            inode->i_block[12] = ext2_allocate_block();
+            if (!inode->i_block[12]) {
+                kfree(entries);
+                ext2_free_block(data);
+                return 0;
+            }
+            inode->i_blocks += block_size / 512;
+            memset(entries, 0, block_size);
+        }
+        entries[index - 12] = data;
+        ext2_write_block(inode->i_block[12], (uint8_t*)entries);
+        kfree(entries);
+    }
+    inode->i_blocks += block_size / 512;
+    return data;
+}
+
 static int ext2_find_in_dir(ext2_inode_t* dir_inode, const char* name, ext2_inode_t* out_inode, uint32_t* out_inode_num) {
     if (!(dir_inode->i_mode & EXT2_S_IFDIR)) return -1;
     
@@ -407,10 +441,11 @@ int ext2_read_file(const char* path, char* buf, size_t size, unsigned int offset
     
     if (offset >= inode.i_size) return 0;
     uint32_t to_read = size;
-    if (offset + size > inode.i_size) to_read = inode.i_size - offset;
+    if (size > inode.i_size - offset) to_read = inode.i_size - offset;
     if (to_read == 0) return 0;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) return -1;
     uint32_t bytes_read = 0;
     
     while (bytes_read < to_read) {
@@ -453,9 +488,10 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
         }
     }
     
-    // Removed the check that prevents file expansion
+    if (offset + size < offset) return -1;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
+    if (!block_buf) return -1;
     uint32_t bytes_written = 0;
     
     while (bytes_written < size) {
@@ -465,16 +501,8 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
         
         uint32_t pblock = ext2_get_file_block(&inode, block_index);
         if (pblock == 0) {
-            pblock = ext2_allocate_block();
-            if (!pblock) break; // Out of space
-            
-            if (block_index < 12) {
-                inode.i_block[block_index] = pblock;
-                inode.i_blocks += block_size / 512;
-            } else {
-                ext2_free_block(pblock);
-                break; // Indirect blocks not supported for appending
-            }
+            pblock = ext2_add_file_block(&inode, block_index);
+            if (!pblock) break;
             memset(block_buf, 0, block_size);
         } else {
             ext2_read_block(pblock, block_buf);
@@ -785,6 +813,18 @@ int ext2_delete_file(const char* path) {
     uint32_t target_inum;
     if (ext2_resolve_path(path, &target_inode, &target_inum) < 0) return -1;
     
+    if (target_inode.i_block[12]) {
+        uint32_t* entries = kmalloc(block_size);
+        if (!entries) return -1;
+        ext2_read_block(target_inode.i_block[12], (uint8_t*)entries);
+        for (unsigned int i = 0; i < block_size / sizeof(*entries); i++) {
+            if (entries[i]) ext2_free_block(entries[i]);
+        }
+        kfree(entries);
+        ext2_free_block(target_inode.i_block[12]);
+        target_inode.i_block[12] = 0;
+    }
+
     for (int i = 0; i < 12; i++) {
         if (target_inode.i_block[i] != 0) {
             ext2_free_block(target_inode.i_block[i]);

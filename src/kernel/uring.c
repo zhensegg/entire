@@ -25,7 +25,6 @@ struct uring {
 
 static struct uring rings[URING_MAX_RINGS];
 static struct uring* disk_ring;
-static char disk_buffer[PAGE_SIZE];
 
 
 static struct uring* owned_ring(int id) {
@@ -134,20 +133,31 @@ void uring_poll(void) {
     }
 }
 
-// Copy between the worker's bounce buffer and the owner's address space
-// while the caller holds interrupts disabled.
-static int copy_disk_buffer(const struct task* owner, void* user, unsigned int size, int to_user) {
-    if (!size) return 0;
-    unsigned int saved_cr3;
-    asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
-    asm volatile("mov %0, %%cr3" :: "r"(owner->page_dir) : "memory");
-    int valid = validate_user_buffer(user, size, to_user);
-    if (valid) {
-        if (to_user) memcpy(user, disk_buffer, size);
-        else memcpy(disk_buffer, user, size);
+// Copy in page-sized batches so interrupts can run between address-space
+// switches. Closing the queue or replacing the address space cancels the copy.
+static int copy_disk_buffer(char* buffer, char* user, unsigned int size, int to_user) {
+    for (unsigned int offset = 0; offset < size;) {
+        unsigned int chunk = size - offset;
+        if (chunk > PAGE_SIZE) chunk = PAGE_SIZE;
+        unsigned int flags = irq_save();
+        if (!disk_ring) {
+            irq_restore(flags);
+            return -1;
+        }
+        unsigned int saved_cr3;
+        asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
+        asm volatile("mov %0, %%cr3" :: "r"(disk_ring->owner->page_dir) : "memory");
+        int valid = validate_user_buffer(user + offset, chunk, to_user);
+        if (valid) {
+            if (to_user) memcpy(user + offset, buffer + offset, chunk);
+            else memcpy(buffer + offset, user + offset, chunk);
+        }
+        asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
+        irq_restore(flags);
+        if (!valid) return -1;
+        offset += chunk;
     }
-    asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
-    return valid ? 0 : -1;
+    return 0;
 }
 
 static struct uring_req* next_disk_request(void) {
@@ -180,23 +190,25 @@ void uring_disk_worker(void) {
         req->running = 1;
         struct uring_sqe sqe = req->sqe;
         struct fs_file* file = req->file;
-        unsigned int size = sqe.len > sizeof(disk_buffer) ? sizeof(disk_buffer) : sqe.len;
         current_task->euid = disk_ring->owner->euid;
         current_task->egid = disk_ring->owner->egid;
-        int result = sqe.op == URING_OP_WRITE
-            ? copy_disk_buffer(disk_ring->owner, sqe.buf, size, 0) : 0;
         irq_restore(flags);
 
-        if (result == 0 && size) {
-            result = sqe.op == URING_OP_WRITE
-                ? fs_disk_write_file(file, disk_buffer, size)
-                : fs_disk_read_file(file, disk_buffer, size);
+        char* buffer = sqe.len ? kmalloc(sqe.len) : NULL;
+        int result = 0;
+        if (sqe.len && !buffer) {
+            result = -1;
+        } else if (sqe.len && sqe.op == URING_OP_WRITE) {
+            result = copy_disk_buffer(buffer, sqe.buf, sqe.len, 0);
+            if (result == 0) result = fs_disk_write_file(file, buffer, sqe.len);
+        } else if (sqe.len) {
+            result = fs_disk_read_file(file, buffer, sqe.len);
+            if (result > 0 && copy_disk_buffer(buffer, sqe.buf, result, 1) < 0) result = -1;
         }
+        if (buffer) kfree(buffer);
 
         flags = irq_save();
         if (disk_ring) {
-            if (sqe.op == URING_OP_READ && result > 0 &&
-                copy_disk_buffer(disk_ring->owner, sqe.buf, result, 1) < 0) result = -1;
             // A wait may have compacted the queue while the disk was busy.
             for (unsigned int j = 0; j < disk_ring->count; j++) {
                 req = &disk_ring->queue[j];
