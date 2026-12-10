@@ -201,56 +201,98 @@ static void ext2_free_inode(uint32_t inode_num) {
     irq_restore(irq_flags);
 }
 
-static uint32_t ext2_get_file_block(ext2_inode_t* inode, uint32_t file_block) {
-    if (file_block < 12) {
-        return inode->i_block[file_block];
+// Translate a logical block into the inode slot and at most two table indices.
+static int ext2_block_path(uint32_t index, uint32_t path[3]) {
+    uint32_t entries = block_size / sizeof(uint32_t);
+    if (index < 12) {
+        path[0] = index;
+        return 0;
     }
-    
-    if (file_block < 12 + (block_size / 4)) {
-        uint32_t indirect_block = inode->i_block[12];
-        if (!indirect_block) return 0;
-        uint32_t* buf = (uint32_t*)kmalloc(block_size);
-        ext2_read_block(indirect_block, (uint8_t*)buf);
-        uint32_t res = buf[file_block - 12];
-        kfree(buf);
-        return res;
+    index -= 12;
+    if (index < entries) {
+        path[0] = 12;
+        path[1] = index;
+        return 1;
     }
-    // Doubly and triply indirect are too complex for a basic implementation right now
-    return 0;
+    index -= entries;
+    if (index / entries >= entries) return -1;
+    path[0] = 13;
+    path[1] = index / entries;
+    path[2] = index % entries;
+    return 2;
 }
 
-// Allocate a missing data block and attach it to the inode. The current
-// driver supports direct and singly indirect block addressing.
-static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index) {
-    if (index >= 12 + block_size / sizeof(uint32_t)) return 0;
-    uint32_t data = ext2_allocate_block();
-    if (!data) return 0;
-    if (index < 12) {
-        inode->i_block[index] = data;
-    } else {
-        uint32_t* entries = kmalloc(block_size);
-        if (!entries) {
-            ext2_free_block(data);
-            return 0;
-        }
-        if (inode->i_block[12]) {
-            ext2_read_block(inode->i_block[12], (uint8_t*)entries);
-        } else {
-            inode->i_block[12] = ext2_allocate_block();
-            if (!inode->i_block[12]) {
-                kfree(entries);
-                ext2_free_block(data);
-                return 0;
-            }
-            inode->i_blocks += block_size / 512;
-            memset(entries, 0, block_size);
-        }
-        entries[index - 12] = data;
-        ext2_write_block(inode->i_block[12], (uint8_t*)entries);
-        kfree(entries);
+static uint32_t ext2_get_file_block(ext2_inode_t* inode, uint32_t file_block) {
+    uint32_t path[3];
+    int depth = ext2_block_path(file_block, path);
+    if (depth < 0) return 0;
+    uint32_t block = inode->i_block[path[0]];
+    if (!depth || !block) return block;
+
+    uint32_t* entries = kmalloc(block_size);
+    if (!entries) return 0;
+    for (int level = 1; level <= depth && block; level++) {
+        ext2_read_block(block, (uint8_t*)entries);
+        block = entries[path[level]];
     }
-    inode->i_blocks += block_size / 512;
+    kfree(entries);
+    return block;
+}
+
+static uint32_t ext2_attach_block(ext2_inode_t* inode, uint32_t* slot,
+                                   const uint32_t* path, int depth, uint32_t* scratch) {
+    if (!depth) {
+        *slot = ext2_allocate_block();
+        if (*slot) inode->i_blocks += block_size / 512;
+        return *slot;
+    }
+
+    uint32_t table = *slot;
+    if (table) {
+        ext2_read_block(table, (uint8_t*)scratch);
+    } else {
+        table = ext2_allocate_block();
+        if (!table) return 0;
+        memset(scratch, 0, block_size);
+    }
+    uint32_t previous = scratch[*path];
+    uint32_t data = ext2_attach_block(inode, &scratch[*path], path + 1,
+                                      depth - 1, scratch + block_size / sizeof(*scratch));
+    if (!data) {
+        if (!*slot) ext2_free_block(table);
+        return 0;
+    }
+    if (!*slot || scratch[*path] != previous) ext2_write_block(table, (uint8_t*)scratch);
+    if (!*slot) {
+        *slot = table;
+        inode->i_blocks += block_size / 512;
+    }
     return data;
+}
+
+static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index) {
+    uint32_t path[3];
+    int depth = ext2_block_path(index, path);
+    if (depth < 0) return 0;
+    uint32_t* scratch = depth ? kmalloc(depth * block_size) : NULL;
+    if (depth && !scratch) return 0;
+    uint32_t root = inode->i_block[path[0]];
+    uint32_t data = ext2_attach_block(inode, &root, path + 1, depth, scratch);
+    inode->i_block[path[0]] = root;
+    if (scratch) kfree(scratch);
+    return data;
+}
+
+static void ext2_free_block_tree(uint32_t block, int depth, uint32_t* scratch) {
+    if (!block) return;
+    if (depth) {
+        unsigned int count = block_size / sizeof(*scratch);
+        ext2_read_block(block, (uint8_t*)scratch);
+        for (unsigned int i = 0; i < count; i++) {
+            ext2_free_block_tree(scratch[i], depth - 1, scratch + count);
+        }
+    }
+    ext2_free_block(block);
 }
 
 static int ext2_find_in_dir(ext2_inode_t* dir_inode, const char* name, ext2_inode_t* out_inode, uint32_t* out_inode_num) {
@@ -440,6 +482,10 @@ int ext2_read_file(const char* path, char* buf, size_t size, unsigned int offset
     if (ext2_resolve_path(path, &inode, NULL) < 0) return -1;
     
     if (offset >= inode.i_size) return 0;
+    uint32_t entries = block_size / sizeof(uint32_t);
+    uint32_t supported = (12 + entries + entries * entries) * block_size;
+    if (offset >= supported) return -1;
+    if (size > supported - offset) size = supported - offset;
     uint32_t to_read = size;
     if (size > inode.i_size - offset) to_read = inode.i_size - offset;
     if (to_read == 0) return 0;
@@ -813,24 +859,15 @@ int ext2_delete_file(const char* path) {
     uint32_t target_inum;
     if (ext2_resolve_path(path, &target_inode, &target_inum) < 0) return -1;
     
-    if (target_inode.i_block[12]) {
-        uint32_t* entries = kmalloc(block_size);
-        if (!entries) return -1;
-        ext2_read_block(target_inode.i_block[12], (uint8_t*)entries);
-        for (unsigned int i = 0; i < block_size / sizeof(*entries); i++) {
-            if (entries[i]) ext2_free_block(entries[i]);
-        }
-        kfree(entries);
-        ext2_free_block(target_inode.i_block[12]);
-        target_inode.i_block[12] = 0;
-    }
-
-    for (int i = 0; i < 12; i++) {
-        if (target_inode.i_block[i] != 0) {
-            ext2_free_block(target_inode.i_block[i]);
-            target_inode.i_block[i] = 0;
-        }
-    }
+    if (target_inode.i_block[14]) return -1;
+    int depth = target_inode.i_block[13] ? 2 : (target_inode.i_block[12] ? 1 : 0);
+    uint32_t* scratch = depth ? kmalloc(depth * block_size) : NULL;
+    if (depth && !scratch) return -1;
+    for (int i = 0; i < 12; i++) ext2_free_block_tree(target_inode.i_block[i], 0, NULL);
+    ext2_free_block_tree(target_inode.i_block[12], 1, scratch);
+    ext2_free_block_tree(target_inode.i_block[13], 2, scratch);
+    if (scratch) kfree(scratch);
+    memset(target_inode.i_block, 0, sizeof(target_inode.i_block));
     
     target_inode.i_size = 0;
     target_inode.i_blocks = 0;
