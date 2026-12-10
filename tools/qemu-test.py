@@ -3,7 +3,10 @@
 import argparse
 import subprocess
 import sys
+import time
 from contextlib import nullcontext
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from disk_test_image import disk_test_image
 from net_faults import frame_faults
@@ -22,9 +25,53 @@ def boot(command, mode, marker, disk_options, timeout):
         raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}, expected {marker}")
 
 
+def tty_test(command, image, timeout):
+    with TemporaryDirectory(prefix="entire-tty-") as workdir:
+        log = Path(workdir) / "serial.log"
+        with subprocess.Popen(
+            command + ["-serial", f"file:{log}", "-monitor", "stdio", "-snapshot",
+                       "-append", "ttytests", "-hda", image],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        ) as qemu:
+            deadline = time.monotonic() + timeout
+
+            def wait_for(marker):
+                while qemu.poll() is None and time.monotonic() < deadline:
+                    if log.exists() and marker in log.read_bytes().splitlines():
+                        return
+                    time.sleep(0.01)
+                raise RuntimeError(f"ttytests: guest did not report {marker.decode()}")
+
+            try:
+                wait_for(b"TTYTEST_FOREGROUND_READY")
+                qemu.stdin.write(b"sendkey ctrl-c\n")
+                qemu.stdin.flush()
+                wait_for(b"TTYTEST_IDLE_READY")
+                qemu.stdin.write(b"sendkey ctrl-c\n")
+                qemu.stdin.flush()
+                time.sleep(0.25)
+                qemu.stdin.write(b"sendkey x\n")
+                qemu.stdin.flush()
+                wait_for(b"TTYTEST_PIPELINE_READY")
+                qemu.stdin.write(b"sendkey ctrl-c\n")
+                qemu.stdin.flush()
+                status = qemu.wait(timeout=max(0, deadline - time.monotonic()))
+                lines = log.read_bytes().splitlines()
+                if status != 33 or b"TTYTEST_OK" not in lines or b"ALLTESTS_EXIT status=0" not in lines:
+                    raise RuntimeError(f"ttytests: unexpected guest result (QEMU exit status {status})")
+            finally:
+                if qemu.poll() is None:
+                    qemu.kill()
+                    qemu.wait()
+                if log.exists():
+                    sys.stdout.buffer.write(log.read_bytes())
+                    sys.stdout.buffer.flush()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults"))
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
+                                         "ttytests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
@@ -36,6 +83,7 @@ def main():
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
         "smoketest": ("test_all", "BOOT_SMOKE_OK"),
         "alltests": ("alltests", "ALLTESTS_EXIT status=0"),
+        "ttytests": ("ttytests", "TTYTEST_OK"),
     }[args.test]
 
     stress = args.test == "netstress"
@@ -46,9 +94,12 @@ def main():
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-device", "e1000,netdev=u0", "-netdev", network,
         "-kernel", args.kernel,
-        "-serial", "stdio", "-monitor", "none",
     ]
     try:
+        if args.test == "ttytests":
+            tty_test(command, args.image, args.timeout)
+            return 0
+        command.extend(["-serial", "stdio", "-monitor", "none"])
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
         disk_faults = args.test == "diskfaults"

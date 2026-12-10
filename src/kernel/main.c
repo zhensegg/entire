@@ -80,6 +80,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     int disk_remount = has_boot_option(cmdline, "diskremount");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
+    int tty_suite = has_boot_option(cmdline, "ttytests");
     int file_suite = has_boot_option(cmdline, "filetests");
     int network_stress = has_boot_option(cmdline, "netstress");
     int network_suite = network_stress || has_boot_option(cmdline, "nettests");
@@ -135,9 +136,10 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (disk_remount || disk_faults || file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
+    if (disk_remount || disk_faults || tty_suite || file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
         serial_write(disk_remount ? "entire: disk remount tests\n" :
                      disk_faults ? "entire: disk fault tests\n" :
+                     tty_suite ? "entire: console tests\n" :
                      file_suite ? "entire: file tests\n" :
                      network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
@@ -149,11 +151,13 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
         int pid = elf_load(disk_remount ? "/bin/diskremount.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :
+                           tty_suite ? "/bin/ttytests.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {
+            if (tty_suite) task_set_console_root((unsigned int)pid);
             status = wait_for_task((unsigned int)pid);
             serial_write("ALLTESTS_EXIT status=");
             { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
@@ -181,9 +185,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
 #endif
     if (pid < 0) {
         vga_print("login.elf not found, falling back to shell.elf\n");
-        elf_load("/shell.elf");
+        pid = elf_load("/shell.elf");
     }
     
+    if (pid >= 0) task_set_console_root((unsigned int)pid);
+
     // Shell execution is temporarily bypassed to verify thread functionality.
     // shell_run();
     

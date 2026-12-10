@@ -28,6 +28,12 @@ int fork(void) {
     return pid;
 }
 
+int fork_foreground(void) {
+    int pid;
+    asm volatile("int $0x80" : "=a"(pid) : "a"(34) : "memory");
+    return pid;
+}
+
 int exec(const char* path, const char* args) {
     int ret;
     asm volatile("int $0x80" : "=a"(ret) : "a"(19), "b"(path), "c"(args) : "memory");

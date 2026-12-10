@@ -11,6 +11,7 @@ void exit(int status);
 int read(int fd, char* buf, int count);
 // Process management
 int fork(void);
+int fork_foreground(void);
 int exec(const char* filename, const char* args);
 int spawn(const char* path, const char* args);
 int wait(int pid);

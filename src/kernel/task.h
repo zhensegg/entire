@@ -36,6 +36,7 @@ struct task {
     struct fs_file* fd_table[FS_FD_LIMIT];
     char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
+    int foreground_child;
     unsigned int heap_start;
     unsigned int heap_end;
     char name[32];
@@ -61,7 +62,9 @@ void yield(void);
 int task_kill(unsigned int pid, int signal);
 int task_get_processes(void* buf, int max_count);
 void task_mark_current_dead(void);
-int task_is_alive(struct task* t);
+int task_fork(unsigned int esp, int foreground);
+void task_set_console_root(unsigned int pid);
+void task_interrupt_console(void);
 struct task* task_get_by_id(unsigned int pid);
 
 unsigned int timer_handler(unsigned int esp);

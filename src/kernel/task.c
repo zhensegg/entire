@@ -11,6 +11,7 @@ extern volatile unsigned int timer_ticks;
 struct task* current_task = NULL;
 static struct task* ready_queue = NULL;
 static unsigned int next_task_id = 1;
+static unsigned int console_root_pid;
 static struct task* exited_tasks = NULL;
 // Tasks that exited but still hold their struct for wait() reaping.
 // Singly linked through ->znext (they are outside the ready ring).
@@ -39,6 +40,7 @@ void tasking_init(void) {
     main_task->waiting_for_io = NULL;
     main_task->znext = NULL;
     main_task->pending_signals = 0;
+    main_task->foreground_child = 0;
     main_task->ppid = 0;
     main_task->exit_status = 0;
     main_task->uid = 0;
@@ -109,6 +111,7 @@ struct task* create_task(void (*entry_point)(void)) {
     new_task->waiting_for_io = NULL;
     new_task->znext = NULL;
     new_task->pending_signals = 0;
+    new_task->foreground_child = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
     if (current_task) {
@@ -177,6 +180,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     new_task->waiting_for_io = NULL;
     new_task->znext = NULL;
     new_task->pending_signals = 0;
+    new_task->foreground_child = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
     extern struct task* current_task;
@@ -251,18 +255,6 @@ static void unlink_task_from_queue(struct task* t) {
     if (ready_queue == t) {
         ready_queue = t->next;
     }
-}
-
-// True while the task is still linked into the ready queue. Used to make
-// cached task pointers (e.g. the foreground TTY reader) safe to touch.
-int task_is_alive(struct task* t) {
-    if (!t || !ready_queue) return 0;
-    struct task* iter = ready_queue;
-    do {
-        if (iter == t) return 1;
-        iter = iter->next;
-    } while (iter != ready_queue);
-    return 0;
 }
 
 static struct task* find_task_any(unsigned int pid) {
@@ -358,6 +350,7 @@ static void orphan_sweep(unsigned int ppid) {
 // Must be called with t == current_task and interrupts disabled.
 static void task_exit_common(struct task* t, int status) {
     t->pending_signals = 0;
+    if (t->id == console_root_pid) console_root_pid = 0;
     t->exit_status = status;
     uring_release_task(t);
     fs_close_task_files(t);
@@ -540,7 +533,7 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
     irq_restore(flags);
 }
 
-int task_fork(unsigned int esp) {
+int task_fork(unsigned int esp, int foreground) {
     unsigned int flags = irq_save();
     struct task* parent = current_task;
     unsigned int start = parent->kernel_stack - KERNEL_STACK_SIZE;
@@ -569,6 +562,7 @@ int task_fork(unsigned int esp) {
     child->waiting_for_io = NULL;
     child->znext = NULL;
     child->pending_signals = 0;
+    child->foreground_child = foreground;
     child->ppid = parent->id;
     child->exit_status = 0;
     child->uid = parent->uid;
@@ -598,6 +592,50 @@ int task_fork(unsigned int esp) {
     return child->id;
 }
 
+// The keyboard IRQ and kill() share the same wakeup for terminating signals.
+static void signal_task(struct task* task, int signal) {
+    task->pending_signals |= 1u << signal;
+    if (task->state == TASK_SLEEPING) {
+        task->waiting_for_io = NULL;
+        task->waiting_for_pid = 0;
+        task->state = TASK_READY;
+    }
+}
+
+void task_set_console_root(unsigned int pid) {
+    unsigned int flags = irq_save();
+    struct task* task = find_task_any(pid);
+    if (task && task->page_dir) console_root_pid = pid;
+    irq_restore(flags);
+}
+
+static int is_console_foreground(struct task* task) {
+    while (task && task->foreground_child && task->page_dir && task->state != TASK_ZOMBIE) {
+        if (task->ppid == console_root_pid) return 1;
+        task = find_task_any(task->ppid);
+    }
+    return 0;
+}
+
+void task_interrupt_console(void) {
+    if (!console_root_pid || !ready_queue) return;
+
+    struct task* task = ready_queue;
+    do {
+        if (is_console_foreground(task)) {
+            // While a nested shell waits for a job, interrupt its commands.
+            struct task* child = ready_queue;
+            do {
+                if (child->ppid == task->id && child->foreground_child) break;
+                child = child->next;
+            } while (child != ready_queue);
+            if (child->ppid != task->id || !child->foreground_child)
+                signal_task(task, 2);
+        }
+        task = task->next;
+    } while (task != ready_queue);
+}
+
 int task_kill(unsigned int pid, int signal) {
     if (pid == 0) return -1;
     if (signal != 0 && signal != 2 && signal != 9) return -1;
@@ -615,12 +653,7 @@ int task_kill(unsigned int pid, int signal) {
             }
             if (signal == 0) return 0;
             unsigned int flags = irq_save();
-            iter->pending_signals |= (1u << signal);
-            if ((signal == 2 || signal == 9) && iter->state == TASK_SLEEPING) {
-                iter->waiting_for_io = NULL;
-                iter->waiting_for_pid = 0;
-                iter->state = TASK_READY;
-            }
+            signal_task(iter, signal);
             irq_restore(flags);
             return 0;
         }

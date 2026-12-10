@@ -27,11 +27,6 @@ static int key_write_pos = 0;
 static int shift_pressed = 0;
 static int caps_lock = 0;
 int ctrl_pressed = 0;
-// Task currently blocked reading the console, so Ctrl+C reaches the
-// foreground process instead of whichever task happens to be scheduled.
-static struct task* fg_reader = NULL;
-
-
 void keyboard_init(void) {
     key_read_pos = 0;
     key_write_pos = 0;
@@ -116,13 +111,7 @@ void keyboard_handler_main(void) {
             }
             
             if (character == 3) { // Ctrl+C
-                extern struct task* current_task;
-                struct task* target = fg_reader;
-                if (target && !task_is_alive(target)) target = NULL;
-                if (!target && current_task && current_task->page_dir != 0) target = current_task;
-                if (target && target->page_dir != 0) { // user task
-                    target->pending_signals |= (1u << 2); // SIGINT: bit N = signal N
-                }
+                task_interrupt_console();
             } else if (character != 0) {
                 int next = (key_write_pos + 1) % KEY_BUFFER_SIZE;
                 if (next != key_read_pos) {
@@ -147,11 +136,7 @@ void keyboard_handler_main(void) {
 char keyboard_getchar(void) {
     while (!keyboard_has_char()) {
         // Block instead of busy-polling: the IRQ handler wakes us up.
-        fg_reader = current_task;
         sleep_on_io(&key_buffer);
-        if (fg_reader == current_task) {
-            fg_reader = NULL;
-        }
     }
     
     char c = key_buffer[key_read_pos];

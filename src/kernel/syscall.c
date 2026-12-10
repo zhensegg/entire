@@ -7,7 +7,6 @@
 #include "../drivers/rtc/rtc.h"
 #include "uring.h"
 
-extern int task_fork(unsigned int esp);
 extern int elf_exec(const char* filename, const char* args, struct registers* regs);
 extern void sleep(unsigned int ms);
 extern int task_kill(unsigned int pid, int signal);
@@ -224,7 +223,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = fs_pipe((int*)arg1);
             break;
         case 18:
-            regs->eax = task_fork(esp);
+            regs->eax = task_fork(esp, 0);
             break;
         case 19:
             if (!validate_user_string((const char*)arg1)) {
@@ -311,6 +310,9 @@ void syscall_handler(unsigned int esp) {
             break;
         case 33: // sys_geteuid
             regs->eax = current_task->euid;
+            break;
+        case 34: // fork a foreground command
+            regs->eax = task_fork(esp, 1);
             break;
         case 100: // sys_uring_create(entries)
             regs->eax = sys_uring_create(arg1);
