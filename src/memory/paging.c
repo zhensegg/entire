@@ -235,11 +235,7 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
         
         vga_print("\n\033[91m[SIGSEGV] Page fault in user process, terminating it.\033[0m\n");
         
-        task_mark_current_dead();
-        asm volatile("int $129"); // Reschedule without simulating a timer tick.
-        while(1) {
-            asm volatile("hlt");
-        }
+        destroy_current_process(139);
     }
     
     vga_print("\nPAGE FAULT! Address: 0x");

@@ -84,6 +84,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     int disk_faults = has_boot_option(cmdline, "diskfaults");
     int tty_suite = has_boot_option(cmdline, "ttytests");
     int file_suite = has_boot_option(cmdline, "filetests");
+    int xm_suite = has_boot_option(cmdline, "xmtests");
     int network_stress = has_boot_option(cmdline, "netstress");
     int network_suite = network_stress || has_boot_option(cmdline, "nettests");
     if (net_init() == 0) {
@@ -138,11 +139,13 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (disk_remount || disk_faults || tty_suite || file_suite || network_suite || has_boot_option(cmdline, "alltests")) {
+    if (disk_remount || disk_faults || tty_suite || file_suite || xm_suite ||
+        network_suite || has_boot_option(cmdline, "alltests")) {
         serial_write(disk_remount ? "entire: disk remount tests\n" :
                      disk_faults ? "entire: disk fault tests\n" :
                      tty_suite ? "entire: console tests\n" :
                      file_suite ? "entire: file tests\n" :
+                     xm_suite ? "entire: SIMD exception tests\n" :
                      network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
         if (sfd < 0 || fs_dup2(sfd, 1) < 0 || fs_dup2(sfd, 2) < 0) {
@@ -155,6 +158,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
                            disk_faults ? "/bin/diskfaults.elf" :
                            tty_suite ? "/bin/ttytests.elf" :
                            file_suite ? "/bin/filetests.elf" :
+                           xm_suite ? "/bin/xmtests.elf" :
                            network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;

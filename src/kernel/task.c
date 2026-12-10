@@ -432,17 +432,6 @@ static void task_exit_common(struct task* t, int status) {
     exited_tasks = t;
 }
 
-void task_mark_current_dead(void) {
-    struct task* dying = current_task;
-    if (!dying) return;
-
-    // 139 = 128 + SIGSEGV, matching Unix exit status conventions.
-    task_exit_common(dying, 139);
-
-    // Drop the dying address space before anyone else gets scheduled.
-    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
-}
-
 static int termination_signal(const struct task* task) {
     if (task->pending_signals & (1u << 9)) return 9;
     if (task->pending_signals & (1u << 2)) return 2;
@@ -547,11 +536,11 @@ void yield(void) {
 }
 
 void destroy_current_process(int status) {
-    asm volatile("cli");
+    asm volatile("cli" ::: "memory");
     task_exit_common(current_task, status);
-    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir));
-    asm volatile("int $129");
-    while(1);
+    asm volatile("mov %0, %%cr3" :: "r"(kernel_page_dir) : "memory");
+    asm volatile("int $129" ::: "memory");
+    for (;;) asm volatile("hlt");
 }
 
 // wait(pid): blocks until the child exits and reaps it, returning its

@@ -3,6 +3,12 @@
 #include "../drivers/serial/serial.h"
 #include "../drivers/vga/vga.h"
 
+enum {
+    SIMD_EXCEPTION_VECTOR = 19,
+    SIGFPE = 8,
+    SIGSEGV = 11
+};
+
 static const char* exception_names[32] = {
     "Divide Error", NULL, NULL, "Breakpoint", "Overflow", "Bound Range",
     "Invalid Opcode", "Device Not Available", "Double Fault", NULL,
@@ -50,10 +56,12 @@ void exception_handler_c(unsigned int vector, unsigned int frame_ptr) {
     
     if ((f->cs & 3) == 3 && current_task && current_task->page_dir) {
         serial_write(" -> terminating user process\n");
+        if (vector == SIMD_EXCEPTION_VECTOR) {
+            vga_print("\n\033[91m[SIGFPE] SIMD floating-point exception in user process.\033[0m\n");
+            destroy_current_process(128 + SIGFPE);
+        }
         vga_print("\n\033[91m[SIGSEGV] CPU exception in user process, terminating it.\033[0m\n");
-        task_mark_current_dead();
-        asm volatile("int $129");
-        while (1) asm volatile("hlt");
+        destroy_current_process(128 + SIGSEGV);
     }
     
     // Ring 0 exception: kernel bug, halt with diagnostics.
