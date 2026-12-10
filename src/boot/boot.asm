@@ -20,6 +20,7 @@
 .set IDT_ENTRY_FLAGS, 5
 .set IDT_ENTRY_OFFSET_HIGH, 6
 .set IDT_ENTRY_SIZE, 8
+.set SAVED_REGS_SIZE, 48
 
 .section .text
 
@@ -62,46 +63,68 @@ tss_flush:
 
 .extern syscall_handler
 
-syscall_interrupt:
+# Keep this frame in sync with struct registers in syscall.h.
+.macro ENTER_KERNEL
     pusha
-    # We will pass registers to syscall_handler
+    pushl %ds
+    pushl %es
+    pushl %fs
+    pushl %gs
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %fs
+    movw %ax, %gs
+    cld
+.endm
+
+.macro RESTORE_REGS
+    popl %gs
+    popl %fs
+    popl %es
+    popl %ds
+    popa
+.endm
+
+syscall_interrupt:
+    ENTER_KERNEL
     pushl %esp
     call syscall_handler
     addl $4, %esp
-    popa
+    RESTORE_REGS
     iret
 
 timer_interrupt:
+    ENTER_KERNEL
     incl timer_ticks
-    pushl %eax
     movb $0x20, %al
     outb %al, $0x20
-    popl %eax
+    jmp schedule
 schedule_interrupt:
-    pusha
+    ENTER_KERNEL
+schedule:
     pushl %esp
     call timer_handler
     movl %eax, %esp
-    popa
+    RESTORE_REGS
     iret
 
 keyboard_interrupt:
-    pusha
+    ENTER_KERNEL
     call keyboard_handler_main
-    popa
+    RESTORE_REGS
     iret
 
 page_fault_interrupt:
-    pusha
-    movl 36(%esp), %eax
-    pushl %eax
+    ENTER_KERNEL
+    leal SAVED_REGS_SIZE(%esp), %edx
+    pushl 4(%edx)
     movl %cr2, %eax
     pushl %eax
-    movl 40(%esp), %eax
-    pushl %eax
+    pushl (%edx)
     call page_fault_handler
     addl $12, %esp
-    popa
+    RESTORE_REGS
     addl $4, %esp
     iret
 
@@ -111,46 +134,45 @@ page_fault_interrupt:
 # independent of whether the fault came from ring 0 or ring 3.
 .macro EXCSTUB num has_err
 exc_\num:
-    pusha
-.if \has_err
-.else
+.if !\has_err
     pushl $0
 .endif
-    pushl %esp
+    ENTER_KERNEL
+    leal SAVED_REGS_SIZE(%esp), %eax
+    pushl %eax
     pushl $\num
     call exception_handler_c
     addl $8, %esp
-.if \has_err
-.else
+    RESTORE_REGS
     addl $4, %esp
-.endif
-    popa
     iret
 .endm
 
 EXCSTUB 0  0   # 0  #DE divide error
 EXCSTUB 6  0   # 6  #UD invalid opcode
+EXCSTUB 7  0   # 7  #NM device not available
 EXCSTUB 8  1   # 8  #DF double fault
 EXCSTUB 10 1   # 10 #T invalid TSS
 EXCSTUB 11 1   # 11 #NP segment not present
 EXCSTUB 12 1   # 12 #SS stack fault
 EXCSTUB 13 1   # 13 #GP general protection
 EXCSTUB 16 0   # 16 #MF x87 FPU error
+EXCSTUB 19 0   # 19 #XM SIMD floating-point exception
 
 default_interrupt:
     iret
 
 # Generic IRQ stubs (IRQ 2..15 -> vectors 34..47). They push the IRQ number
-# and a pointer to the pusha frame, then call the C dispatcher which invokes a
+# and a pointer to the saved frame, then call the C dispatcher which invokes a
 # registered handler for that IRQ and EOI's the PIC.
 .macro IRQSTUB num
 irq_stub\num:
-    pusha
-    pushl $\num
+    ENTER_KERNEL
     pushl %esp
+    pushl $\num
     call irq_handler_c
     addl $8, %esp
-    popa
+    RESTORE_REGS
     iret
 .endm
 
@@ -181,6 +203,7 @@ idt_descriptor:
 .section .text
 start:
     cli
+    cld
     movl $stack_top, %esp
     
     movl %eax, multiboot_magic
@@ -246,7 +269,7 @@ start:
     shrl $16, %eax
     movw %ax, IDT_ENTRY_OFFSET_HIGH(%edi)
 
-    # CPU exception gates (ring 0): #DE #UD #DF #T #NP #SS #GP #MF
+    # CPU exception gates (ring 0): #DE #UD #NM #DF #T #NP #SS #GP #MF #XM
     .macro SETEXC vec
     movl $exc_\vec, %eax
     movl $idt, %edi
@@ -263,12 +286,14 @@ start:
 
     SETEXC 0
     SETEXC 6
+    SETEXC 7
     SETEXC 8
     SETEXC 10
     SETEXC 11
     SETEXC 12
     SETEXC 13
     SETEXC 16
+    SETEXC 19
     
     # Generic IRQ gates (IRQ 2..15 -> vectors 34..47)
     .macro SETIRQ n
@@ -306,8 +331,6 @@ start:
     addl $4, %esp
     
     call remap_pic
-    
-    sti
     
     pushl multiboot_info
     pushl multiboot_magic

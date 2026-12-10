@@ -31,7 +31,7 @@ void paging_init(void);
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 unsigned int* create_address_space(void);
-unsigned int* clone_address_space(unsigned int* current_pd);
+unsigned int* clone_address_space(const unsigned int* current_pd);
 void destroy_address_space(unsigned int* pd);
 void vmm_unmap_page(unsigned int virt_addr);
 void vmm_free_user_page(unsigned int* pd, unsigned int virt_addr);

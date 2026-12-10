@@ -397,6 +397,145 @@ static void test_memory_isolation(void) {
           "the heap break can move into the stack guard");
 }
 
+static void test_large_fork(void) {
+    enum { SIZE = 4 * 1024 * 1024 };
+    unsigned int base = set_test_break(0);
+    volatile unsigned char* heap = (volatile unsigned char*)base;
+    if (set_test_break(base + SIZE) != (int)(base + SIZE)) {
+        fail("fork/large-copy", "could not allocate the test heap");
+        return;
+    }
+
+    for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) heap[i] = i / PAGE_SIZE;
+    int pid = fork();
+    if (pid == 0) {
+        for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) {
+            if (heap[i] != (unsigned char)(i / PAGE_SIZE)) exit(1);
+            heap[i] ^= 0xff;
+        }
+        exit(0);
+    }
+
+    int copied = pid > 0 && wait(pid) == 0;
+    for (unsigned int i = 0; i < SIZE; i += PAGE_SIZE) {
+        if (heap[i] != (unsigned char)(i / PAGE_SIZE)) copied = 0;
+    }
+    set_test_break(base);
+    check(copied, "fork/large-copy", "child lost pages or modified the parent's copy");
+}
+
+static int fork_with_null_segments(int* context_ok) {
+    int pid = 18;
+    unsigned int flags, segments;
+    // Keep all addressing in registers or on SS until the data segments are
+    // restored. Both fork return paths must preserve the selectors and DF.
+    asm volatile(
+        "xorl %%edx, %%edx\n\t"
+        "movw %%dx, %%ds\n\tmovw %%dx, %%es\n\t"
+        "movw %%dx, %%fs\n\tmovw %%dx, %%gs\n\t"
+        "std\n\tint $0x80\n\tpushfl\n\tpopl %%ecx\n\tcld\n\t"
+        "movw %%ds, %%dx\n\t"
+        "movw %%es, %%bx\n\torw %%bx, %%dx\n\t"
+        "movw %%fs, %%bx\n\torw %%bx, %%dx\n\t"
+        "movw %%gs, %%bx\n\torw %%bx, %%dx\n\t"
+        "movw $0x23, %%bx\n\t"
+        "movw %%bx, %%ds\n\tmovw %%bx, %%es\n\t"
+        "movw %%bx, %%fs\n\tmovw %%bx, %%gs"
+        : "+a"(pid), "=c"(flags), "=d"(segments) :: "ebx", "cc", "memory");
+    *context_ok = (flags & (1u << 10)) && (unsigned short)segments == 0;
+    return pid;
+}
+
+static int x87_initial(void) {
+    unsigned short control, status;
+    asm volatile("fnstcw %0; fnstsw %1" : "=m"(control), "=am"(status));
+    return control == 0x037f && status == 0;
+}
+
+static int x87_matches(unsigned short control, int value) {
+    unsigned short actual_control;
+    int actual_value;
+    asm volatile("fnstcw %0; fistl %1" : "=m"(actual_control), "=m"(actual_value));
+    return actual_control == control && actual_value == value;
+}
+
+static int cpu_has_sse(void) {
+    unsigned int eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(1));
+    return (edx & (3u << 24)) == (3u << 24);
+}
+
+static void __attribute__((target("sse"))) sse_set(unsigned int control, unsigned int value) {
+    asm volatile("ldmxcsr %0; movss %1, %%xmm0" :: "m"(control), "m"(value) : "xmm0");
+}
+
+static int sse_matches(unsigned int control, unsigned int value) {
+    unsigned int actual_control, actual_value;
+    asm volatile("stmxcsr %0; movss %%xmm0, %1" : "=m"(actual_control), "=m"(actual_value));
+    return actual_control == control && actual_value == value;
+}
+
+static void test_sse_context(void) {
+    if (!cpu_has_sse()) return;
+
+    sse_set(0x3f80, 0x3f800000);
+    int pid = fork();
+    if (pid == 0) {
+        if (!sse_matches(0x3f80, 0x3f800000)) exit(1);
+        sse_set(0x5f80, 0x40000000);
+        sleep(30);
+        if (!sse_matches(0x5f80, 0x40000000)) exit(2);
+        exec("/bin/alltests.elf", "alltests fpu-after-exec");
+        exit(3);
+    }
+    int status = pid > 0 ? wait(pid) : -1;
+    check(status == 0 && sse_matches(0x3f80, 0x3f800000), "cpu/sse-context",
+          "fork, switching tasks or exec did not preserve or reset XMM0 and MXCSR");
+    sse_set(0x1f80, 0);
+}
+
+static void test_cpu_context(void) {
+    int restored;
+    int pid = fork_with_null_segments(&restored);
+    if (pid == 0) exit(restored ? 0 : 1);
+    int status = pid > 0 ? wait(pid) : -1;
+    check(restored && status == 0, "cpu/segments-df", "fork did not restore both user frames");
+
+    const unsigned short parent_control = 0x077f, child_control = 0x0b7f;
+    asm volatile("fninit; fldcw %0; fld1" :: "m"(parent_control) : "st");
+    pid = fork();
+    if (pid == 0) {
+        if (!x87_matches(parent_control, 1)) exit(1);
+        asm volatile("fldcw %0; fldz" :: "m"(child_control) : "st");
+        sleep(30);
+        if (!x87_matches(child_control, 0)) exit(2);
+        exit(0);
+    }
+    status = pid > 0 ? wait(pid) : -1;
+    check(status == 0 && x87_matches(parent_control, 1), "cpu/x87-fork-switch",
+          "fork or a task switch changed the x87 stack or control word");
+
+    pid = fork();
+    if (pid == 0) {
+        exec("/bin/alltests.elf", "alltests fpu-after-exec");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 0, "cpu/x87-exec", "exec inherited the previous x87 state");
+    asm volatile("fninit" ::: "st");
+
+    pid = fork();
+    if (pid == 0) {
+        const unsigned short unmask_invalid = 0x037e;
+        asm volatile("fldcw %0; fldz; fldz; fdivp" :: "m"(unmask_invalid) : "st", "st(1)");
+        sleep(30);
+        asm volatile("fwait");
+        exit(1);
+    }
+    check(pid > 0 && wait(pid) == 139 && x87_initial(), "cpu/x87-exception",
+          "a pending x87 exception was lost or reached another process");
+    test_sse_context();
+}
+
 static void test_zombie_memory(unsigned int base, unsigned int peak) {
     int pid = fork();
     if (pid == 0) {
@@ -666,8 +805,8 @@ static void test_uring_exit_cleanup(void) {
 }
 
 int main(int argc, char** argv) {
-    (void)argc;
-    (void)argv;
+    if (argc == 2 && strcmp(argv[1], "fpu-after-exec") == 0)
+        return x87_initial() && (!cpu_has_sse() || sse_matches(0x1f80, 0)) ? 0 : 1;
 
     print("=== Entire userland test suite ===\n");
 
@@ -684,6 +823,8 @@ int main(int argc, char** argv) {
     test_uring_exit_cleanup();
     test_kernel_boundaries();
     test_memory_isolation();
+    test_large_fork();
+    test_cpu_context();
     test_memory_pressure();
     test_signals();
     run_utility("/bin/ps.elf", "ps", "util/ps");

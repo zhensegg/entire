@@ -80,9 +80,6 @@ int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int
             irq_restore(irq_flags);
             return -1;
         }
-        for (int i = 0; i < 1024; i++) {
-            new_pt[i] = 0;
-        }
         page_dir[pd_index] = (unsigned int)new_pt | PAGE_PRESENT | PAGE_WRITE | (flags & PAGE_USER);
     }
     
@@ -135,30 +132,18 @@ unsigned int* create_address_space(void) {
     return new_pd;
 }
 
-unsigned int* clone_address_space(unsigned int* current_pd) {
-    unsigned int* new_pd = (unsigned int*)pmm_alloc_page();
+static void copy_page(void* dest, const void* src) {
+    unsigned int words = PAGE_SIZE / sizeof(unsigned int);
+    asm volatile("rep movsl" : "+D"(dest), "+S"(src), "+c"(words) :: "memory");
+}
+
+unsigned int* clone_address_space(const unsigned int* current_pd) {
+    unsigned int* new_pd = create_address_space();
     if (!new_pd) return NULL;
-    
-    for (int i = 0; i < 1024; i++) {
-        new_pd[i] = 0x02; 
-    }
-    
-    // Copy kernel PDEs
-    for (int i = 0; i < 32; i++) {
-        new_pd[i] = current_pd[i];
-    }
-    
-    // Share the framebuffer and NIC windows (kernel-owned PTs, writable from ring 0
-    // but visible while running on a user CR3).
-    for (unsigned int i = FB_PDE_START; i < DEVICE_PDE_END; i++) {
-        if (current_pd[i] & PAGE_PRESENT) new_pd[i] = current_pd[i];
-    }
-    
-    // Copy user PDEs
-    for (int i = 32; i < 1024; i++) {
-        if (pde_is_device_shared(i)) continue;
+
+    for (unsigned int i = USER_IMAGE_BASE >> 22; i < USER_STACK_TOP >> 22; i++) {
         if (current_pd[i] & PAGE_PRESENT) {
-            unsigned int* parent_pt = (unsigned int*)(current_pd[i] & ~0xFFF);
+            const unsigned int* parent_pt = (const unsigned int*)(current_pd[i] & ~0xFFF);
             unsigned int* new_pt = pmm_alloc_page();
             if (!new_pt) {
                 destroy_address_space(new_pd);
@@ -174,7 +159,7 @@ unsigned int* clone_address_space(unsigned int* current_pd) {
                     return NULL;
                 }
                 new_pt[j] = (unsigned int)page | (parent_pt[j] & 0xFFF);
-                memcpy(page, (void*)(parent_pt[j] & ~0xFFF), PAGE_SIZE);
+                copy_page(page, (const void*)(parent_pt[j] & ~0xFFF));
             }
         }
     }
@@ -249,7 +234,7 @@ void page_fault_handler(unsigned int error_code, unsigned int faulting_address, 
         vga_print("\n\033[91m[SIGSEGV] Page fault in user process, terminating it.\033[0m\n");
         
         task_mark_current_dead();
-        asm volatile("int $32"); // Reschedule; never returns to the dead task.
+        asm volatile("int $129"); // Reschedule without simulating a timer tick.
         while(1) {
             asm volatile("hlt");
         }

@@ -118,7 +118,7 @@ void uring_poll(void) {
             // Keep the owner, queue entry and mappings stable during this
             // nonblocking attempt on the uniprocessor.
             unsigned int flags = irq_save();
-            if (!ring->owner || j >= ring->count) {
+            if (!ring->owner || ring->owner->fork_in_progress || j >= ring->count) {
                 irq_restore(flags);
                 break;
             }
@@ -144,6 +144,11 @@ static int copy_disk_buffer(char* buffer, char* user, unsigned int size, int to_
         if (!disk_ring) {
             irq_restore(flags);
             return -1;
+        }
+        if (to_user && disk_ring->owner->fork_in_progress) {
+            irq_restore(flags);
+            sleep(10);
+            continue;
         }
         unsigned int saved_cr3;
         asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));

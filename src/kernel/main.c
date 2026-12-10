@@ -58,6 +58,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
         ? (const char*)mbi->cmdline : NULL;
 
     gdt_init();
+    asm volatile("sti" ::: "memory");
     memory_init(mbi);
     paging_init();
     gdt_install_double_fault_handler((unsigned int)kernel_page_dir);

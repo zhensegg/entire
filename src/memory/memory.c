@@ -9,6 +9,8 @@ static unsigned int bitmap[MAX_BITMAP_SIZE];
 static size_t total_memory = 16 * 1024 * 1024; // Default size is 16MB
 static size_t used_memory = 0;
 static size_t bitmap_size = (16 * 1024 * 1024) / PAGE_SIZE;
+// All words below this index are full. Freeing a lower page moves it back.
+static size_t first_free_word;
 
 static void memory_reserve_range(unsigned int start, unsigned int end) {
     unsigned int first_page = start / PAGE_SIZE;
@@ -31,8 +33,8 @@ void memory_init(struct multiboot_info* mbi) {
     bitmap_size = total_memory / PAGE_SIZE;
     if (bitmap_size > MAX_BITMAP_SIZE * 32) {
         bitmap_size = MAX_BITMAP_SIZE * 32;
-        total_memory = bitmap_size * PAGE_SIZE;
     }
+    total_memory = bitmap_size * PAGE_SIZE;
 
     for (size_t i = 0; i < MAX_BITMAP_SIZE; i++) {
         bitmap[i] = 0;
@@ -62,27 +64,34 @@ void memory_init(struct multiboot_info* mbi) {
     }
 }
 
+static void clear_pages(void* ptr, unsigned int count) {
+    unsigned int words = count * PAGE_SIZE / sizeof(unsigned int);
+    asm volatile("rep stosl" : "+D"(ptr), "+c"(words) : "a"(0) : "memory");
+}
+
 void* pmm_alloc_page(void) {
-    // The bitmap is also mutated from interrupt context (deferred task
-    // cleanup), so allocation must be atomic with respect to interrupts.
     unsigned int flags = irq_save();
-    for (size_t i = 0; i < bitmap_size; i++) {
-        size_t word = i / 32;
-        size_t bit = i % 32;
-        
-        if ((bitmap[word] & (1u << bit)) == 0) {
-            bitmap[word] |= (1u << bit);
-            used_memory += PAGE_SIZE;
-            
-            unsigned int* ptr = (unsigned int*)(i * PAGE_SIZE);
-            for(int j = 0; j < 1024; j++) ptr[j] = 0;
-            
-            irq_restore(flags);
-            return (void*)ptr;
-        }
+    while (first_free_word * 32 < bitmap_size && bitmap[first_free_word] == ~0u)
+        first_free_word++;
+    if (first_free_word * 32 >= bitmap_size) {
+        irq_restore(flags);
+        return NULL;
     }
+
+    unsigned int bit = __builtin_ctz(~bitmap[first_free_word]);
+    unsigned int page = first_free_word * 32 + bit;
+    if (page >= bitmap_size) {
+        irq_restore(flags);
+        return NULL;
+    }
+    bitmap[first_free_word] |= 1u << bit;
+    used_memory += PAGE_SIZE;
     irq_restore(flags);
-    return NULL;
+
+    // The frame is private as soon as its bit is set.
+    void* ptr = (void*)(page * PAGE_SIZE);
+    clear_pages(ptr, 1);
+    return ptr;
 }
 
 void* pmm_alloc_pages(unsigned int count) {
@@ -91,7 +100,7 @@ void* pmm_alloc_pages(unsigned int count) {
     unsigned int flags = irq_save();
     unsigned int start = 0;
     unsigned int run = 0;
-    for (size_t i = 0; i < bitmap_size; i++) {
+    for (size_t i = first_free_word * 32; i < bitmap_size; i++) {
         if ((bitmap[i / 32] & (1u << (i % 32))) == 0) {
             if (run == 0) start = i;
             run++;
@@ -99,11 +108,11 @@ void* pmm_alloc_pages(unsigned int count) {
                 for (unsigned int p = start; p < start + count; p++) {
                     bitmap[p / 32] |= (1u << (p % 32));
                     used_memory += PAGE_SIZE;
-                    unsigned int* ptr = (unsigned int*)(p * PAGE_SIZE);
-                    for (int j = 0; j < 1024; j++) ptr[j] = 0;
                 }
                 irq_restore(flags);
-                return (void*)(start * PAGE_SIZE);
+                void* ptr = (void*)(start * PAGE_SIZE);
+                clear_pages(ptr, count);
+                return ptr;
             }
         } else {
             run = 0;
@@ -125,6 +134,7 @@ void pmm_free_page(void* ptr) {
         if (bitmap[word] & (1u << bit)) {
             bitmap[word] &= ~(1u << bit);
             used_memory -= PAGE_SIZE;
+            if (word < first_free_word) first_free_word = word;
         }
         irq_restore(flags);
     }
@@ -182,7 +192,7 @@ void* kmalloc(size_t size) {
         unsigned int start_page = 0;
         unsigned int count = 0;
         
-        for (size_t i = 0; i < bitmap_size; i++) {
+        for (size_t i = first_free_word * 32; i < bitmap_size; i++) {
             size_t word = i / 32;
             size_t bit = i % 32;
             if ((bitmap[word] & (1u << bit)) == 0) {

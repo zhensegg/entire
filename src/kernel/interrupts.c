@@ -7,7 +7,7 @@ static const char* exception_names[32] = {
     "Divide Error", NULL, NULL, "Breakpoint", "Overflow", "Bound Range",
     "Invalid Opcode", "Device Not Available", "Double Fault", NULL,
     "Invalid TSS", "Segment Not Present", "Stack Fault", "General Protection",
-    "Page Fault", NULL, "x87 FPU Error"
+    "Page Fault", NULL, "x87 FPU Error", NULL, NULL, "SIMD Floating-Point Error"
 };
 
 struct exc_frame {

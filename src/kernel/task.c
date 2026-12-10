@@ -17,6 +17,98 @@ static struct task* exited_tasks = NULL;
 // Singly linked through ->znext (they are outside the ready ring).
 static struct task* zombie_list = NULL;
 
+#define CPU_FXSR (1u << 24)
+#define CPU_SSE  (1u << 25)
+#define CR4_OSFXSR     (1u << 9)
+#define CR4_OSXMMEXCPT (1u << 10)
+#define CR4_OSXSAVE    (1u << 18)
+
+typedef unsigned char fpu_state_t[FPU_STATE_SIZE];
+static fpu_state_t initial_fpu __attribute__((aligned(FPU_STATE_ALIGN)));
+static int use_fxsave;
+static int amd_fpu_pointers;
+
+static fpu_state_t* task_fpu_state(struct task* task) {
+    unsigned int address = (unsigned int)task->fpu_storage;
+    return (fpu_state_t*)((address + FPU_STATE_ALIGN - 1) & ~(FPU_STATE_ALIGN - 1));
+}
+
+static void save_fpu(fpu_state_t* state) {
+    if (use_fxsave) asm volatile("fxsave %0" : "=m"(*state));
+    else asm volatile("fnsave %0" : "=m"(*state));
+}
+
+static void restore_fpu(const fpu_state_t* state) {
+    if (use_fxsave) {
+        if (amd_fpu_pointers) {
+            // Some AMD CPUs restore x87 pointers only for pending exceptions.
+            // Give the live pointers a known value before loading another task.
+            static const int zero;
+            asm volatile("fnclex; ffree %%st(7); fildl %0" :: "m"(zero));
+        }
+        asm volatile("fxrstor %0" :: "m"(*state));
+    } else {
+        asm volatile("frstor %0" :: "m"(*state));
+    }
+}
+
+static void init_fpu(void) {
+    unsigned int eax, ebx, ecx, edx;
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(0));
+    amd_fpu_pointers = ebx == 0x68747541 && edx == 0x69746e65 && ecx == 0x444d4163; // AuthenticAMD
+    asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(1));
+    use_fxsave = (edx & CPU_FXSR) != 0;
+
+    unsigned int cr0, cr4;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    cr0 &= ~((1u << 2) | (1u << 3)); // Clear EM and TS.
+    cr0 |= (1u << 1) | (1u << 5);   // Set MP and native x87 exceptions.
+    asm volatile("mov %0, %%cr0" :: "r"(cr0) : "memory");
+
+    // Enable SSE only with a save format that covers it. AVX needs XSAVE.
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    cr4 &= ~(CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE);
+    if (use_fxsave) cr4 |= CR4_OSFXSR;
+    if (use_fxsave && (edx & CPU_SSE)) cr4 |= CR4_OSXMMEXCPT;
+    asm volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
+
+    asm volatile("fninit");
+    if (use_fxsave && (edx & CPU_SSE)) {
+        const unsigned int mxcsr = 0x1f80;
+        asm volatile("ldmxcsr %0" :: "m"(mxcsr));
+    }
+    save_fpu(&initial_fpu);
+    // Keep the initialized control state and clear the pointers and registers.
+    if (use_fxsave) {
+        memset(initial_fpu + 6, 0, 18);
+        memset(initial_fpu + 32, 0, FPU_STATE_SIZE - 32);
+    } else {
+        memset(initial_fpu + 12, 0, FPU_STATE_SIZE - 12);
+    }
+}
+
+void task_reset_fpu(void) {
+    asm volatile("fninit");
+    restore_fpu(&initial_fpu);
+}
+
+static unsigned int start_frame(unsigned int top, unsigned int entry, unsigned int user_stack) {
+    unsigned int size = user_stack ? sizeof(struct registers) :
+                                    offsetof(struct registers, useresp);
+    struct registers* frame = (struct registers*)(top - size);
+    unsigned int data = user_stack ? GDT_USER_DATA | 3 : GDT_KERNEL_DATA;
+    memset(frame, 0, size);
+    frame->gs = frame->fs = frame->es = frame->ds = data;
+    frame->eip = entry;
+    frame->cs = user_stack ? GDT_USER_CODE | 3 : GDT_KERNEL_CODE;
+    frame->eflags = 0x202;
+    if (user_stack) {
+        frame->useresp = user_stack;
+        frame->ss = data;
+    }
+    return (unsigned int)frame;
+}
+
 // Kernel idle thread: keeps the scheduler's "find a runnable task" loop
 // finite and parks the CPU with hlt when nothing else is ready.
 static void idle_task_entry(void) {
@@ -28,6 +120,7 @@ static void idle_task_entry(void) {
 }
 
 void tasking_init(void) {
+    init_fpu();
     // Initialize the currently executing main thread.
     struct task* main_task = (struct task*)kmalloc(sizeof(struct task));
     main_task->id = 0;
@@ -40,6 +133,7 @@ void tasking_init(void) {
     main_task->waiting_for_io = NULL;
     main_task->znext = NULL;
     main_task->pending_signals = 0;
+    main_task->fork_in_progress = 0;
     main_task->foreground_child = 0;
     main_task->ppid = 0;
     main_task->exit_status = 0;
@@ -111,6 +205,7 @@ struct task* create_task(void (*entry_point)(void)) {
     new_task->waiting_for_io = NULL;
     new_task->znext = NULL;
     new_task->pending_signals = 0;
+    new_task->fork_in_progress = 0;
     new_task->foreground_child = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
@@ -130,27 +225,8 @@ struct task* create_task(void (*entry_point)(void)) {
     strcpy(new_task->cwd, fs_get_cwd());
     fs_init_task_files(new_task, NULL);
     new_task->name[0] = '\0';
-    
-    
-    unsigned int* stack_top = (unsigned int*)((unsigned int)stack + KERNEL_STACK_SIZE);
-    
-    // Simulate an interrupt context by pushing processor state and registers onto the stack.
-    
-    *(--stack_top) = 0x202;         // Enable interrupts via EFLAGS IF bit.
-    *(--stack_top) = 0x08;         
-    *(--stack_top) = (unsigned int)entry_point;
-    
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    
-    new_task->esp = (unsigned int)stack_top;
     new_task->kernel_stack = (unsigned int)stack + KERNEL_STACK_SIZE;
+    new_task->esp = start_frame(new_task->kernel_stack, (unsigned int)entry_point, 0);
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -180,6 +256,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     new_task->waiting_for_io = NULL;
     new_task->znext = NULL;
     new_task->pending_signals = 0;
+    new_task->fork_in_progress = 0;
     new_task->foreground_child = 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
@@ -200,26 +277,9 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     strcpy(new_task->cwd, fs_get_cwd());
     fs_init_task_files(new_task, current_task);
     new_task->name[0] = '\0';
-    
-    unsigned int* stack_top = (unsigned int*)((unsigned int)kstack + KERNEL_STACK_SIZE);
-    
-    *(--stack_top) = 0x23;         
-    *(--stack_top) = ustack_top;   
-    *(--stack_top) = 0x202;        
-    *(--stack_top) = 0x1B;
-    *(--stack_top) = entry_point;  
-    
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    *(--stack_top) = 0;
-    
-    new_task->esp = (unsigned int)stack_top;
     new_task->kernel_stack = (unsigned int)kstack + KERNEL_STACK_SIZE;
+    new_task->esp = start_frame(new_task->kernel_stack, entry_point, ustack_top);
+    memcpy(task_fpu_state(new_task), initial_fpu, sizeof(initial_fpu));
     
     struct task* last = ready_queue;
     while (last->next != ready_queue) {
@@ -395,7 +455,7 @@ unsigned int timer_handler(unsigned int esp) {
     }
     
     int signal = termination_signal(current_task);
-    if (signal) {
+    if (signal && !current_task->fork_in_progress) {
         // Fully detach the dying task here: close its descriptors, wake up
         // waiters and remove it from the ready queue. Freeing the struct
         // while it is still linked would leave dangling next pointers.
@@ -440,6 +500,10 @@ unsigned int timer_handler(unsigned int esp) {
         return esp;
     }
     
+    if (current_task != next_task) {
+        if (current_task->page_dir) save_fpu(task_fpu_state(current_task));
+        if (next_task->page_dir) restore_fpu(task_fpu_state(next_task));
+    }
     if (current_task->state == TASK_RUNNING) current_task->state = TASK_READY;
     next_task->state = TASK_RUNNING;
     current_task = next_task;
@@ -477,7 +541,7 @@ void sleep(unsigned int ms) {
 void yield(void) {
     asm volatile("int $129"); // Trigger a software interrupt to invoke the scheduler.
     int signal = termination_signal(current_task);
-    if (signal) destroy_current_process(128 + signal);
+    if (signal && !current_task->fork_in_progress) destroy_current_process(128 + signal);
 }
 
 void destroy_current_process(int status) {
@@ -533,23 +597,34 @@ void wakeup_tasks_waiting_for_io(void* io_obj) {
     irq_restore(flags);
 }
 
-int task_fork(unsigned int esp, int foreground) {
+int task_fork(const struct registers* regs, int foreground) {
     unsigned int flags = irq_save();
     struct task* parent = current_task;
     unsigned int start = parent->kernel_stack - KERNEL_STACK_SIZE;
-    if (!parent->page_dir || esp < start || esp >= parent->kernel_stack) {
+    if (!parent->page_dir || (unsigned int)regs < start ||
+        (unsigned int)regs > parent->kernel_stack - sizeof(*regs) || (regs->cs & 3) != 3) {
         irq_restore(flags);
         return -1;
     }
 
+    // The parent has one thread. Pause asynchronous writes into its
+    // address space and defer termination until the private clone is freed
+    // or published. The timer may otherwise preempt the whole copy.
+    parent->fork_in_progress = 1;
+    asm volatile("sti" ::: "memory");
     struct task* child = kmalloc(sizeof(*child));
-    if (!child) { irq_restore(flags); return -1; }
-    unsigned int* new_pd = clone_address_space(parent->page_dir);
-    if (!new_pd) { kfree(child); irq_restore(flags); return -1; }
-    void* stack = allocate_kernel_stack();
-    if (!stack) {
+    void* stack = child ? allocate_kernel_stack() : NULL;
+    unsigned int* new_pd = stack ? clone_address_space(parent->page_dir) : NULL;
+    asm volatile("cli" ::: "memory");
+    if (!new_pd || termination_signal(parent)) {
+        asm volatile("sti" ::: "memory");
         destroy_address_space(new_pd);
+        if (stack) free_kernel_stack((unsigned int)stack + KERNEL_STACK_SIZE);
         kfree(child);
+        asm volatile("cli" ::: "memory");
+        parent->fork_in_progress = 0;
+        int signal = termination_signal(parent);
+        if (signal) destroy_current_process(128 + signal);
         irq_restore(flags);
         return -1;
     }
@@ -562,6 +637,7 @@ int task_fork(unsigned int esp, int foreground) {
     child->waiting_for_io = NULL;
     child->znext = NULL;
     child->pending_signals = 0;
+    child->fork_in_progress = 0;
     child->foreground_child = foreground;
     child->ppid = parent->id;
     child->exit_status = 0;
@@ -572,11 +648,15 @@ int task_fork(unsigned int esp, int foreground) {
     child->umask = parent->umask;
     child->heap_start = parent->heap_start;
     child->heap_end = parent->heap_end;
-    
-    memcpy(stack, (const void*)start, KERNEL_STACK_SIZE);
     child->kernel_stack = (unsigned int)stack + KERNEL_STACK_SIZE;
-    child->esp = (unsigned int)stack + (esp - start);
-    ((struct registers*)child->esp)->eax = 0;
+    struct registers* frame = (struct registers*)child->kernel_stack - 1;
+    *frame = *regs;
+    frame->eax = 0;
+    child->esp = (unsigned int)frame;
+    fpu_state_t* state = task_fpu_state(child);
+    save_fpu(state);
+    // The legacy save instruction also resets the live hardware state.
+    if (!use_fxsave) restore_fpu(state);
     strcpy(child->name, parent->name);
 
     struct task* last = ready_queue;
@@ -587,9 +667,10 @@ int task_fork(unsigned int esp, int foreground) {
     fs_init_task_files(child, parent);
     last->next = child;
     child->next = ready_queue;
-    
+    parent->fork_in_progress = 0;
+    int pid = child->id;
     irq_restore(flags);
-    return child->id;
+    return pid;
 }
 
 // The keyboard IRQ and kill() share the same wakeup for terminating signals.

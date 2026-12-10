@@ -92,9 +92,7 @@ static unsigned int set_heap_break(unsigned int requested) {
     return requested;
 }
 
-void syscall_handler(unsigned int esp) {
-    struct registers* regs = (struct registers*)esp;
-    
+void syscall_handler(struct registers* regs) {
     unsigned int syscall_no = regs->eax;
     unsigned int arg1 = regs->ebx;
     unsigned int arg2 = regs->ecx;
@@ -226,7 +224,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = fs_pipe((int*)arg1);
             break;
         case 18:
-            regs->eax = task_fork(esp, 0);
+            regs->eax = task_fork(regs, 0);
             break;
         case 19:
             if (!validate_user_string((const char*)arg1)) {
@@ -315,7 +313,7 @@ void syscall_handler(unsigned int esp) {
             regs->eax = current_task->euid;
             break;
         case 34: // fork a foreground command
-            regs->eax = task_fork(esp, 1);
+            regs->eax = task_fork(regs, 1);
             break;
         case 35: { // system information
             struct system_info* info = (struct system_info*)arg1;

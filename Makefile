@@ -72,6 +72,9 @@ $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link
 	@mkdir -p $(dir $@)
 	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
 
+# Only the explicit context-switch code may touch userspace's live FPU state.
+$(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only
+
 $(BUILD_DIR)/src/%.o: src/%.c Makefile
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<

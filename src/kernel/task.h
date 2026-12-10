@@ -20,6 +20,9 @@ typedef enum {
 #define KERNEL_STACK_PAGES 2
 #define KERNEL_STACK_SIZE (KERNEL_STACK_PAGES * 4096)
 
+#define FPU_STATE_SIZE 512
+#define FPU_STATE_ALIGN 16
+
 struct task {
     unsigned int id;
     unsigned int ppid;      // Parent pid; zombies are reaped by this parent.
@@ -36,6 +39,7 @@ struct task {
     struct fs_file* fd_table[FS_FD_LIMIT];
     char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
+    int fork_in_progress; // Defer termination and asynchronous writes during the clone.
     int foreground_child;
     unsigned int heap_start;
     unsigned int heap_end;
@@ -46,6 +50,8 @@ struct task {
     unsigned int egid;
     unsigned int umask;
     int exit_status;        // Valid while in TASK_ZOMBIE.
+    // The heap aligns to 4 bytes. Leave room to align the FXSAVE area.
+    unsigned char fpu_storage[FPU_STATE_SIZE + FPU_STATE_ALIGN - 1];
 };
 
 extern struct task* current_task;
@@ -62,7 +68,9 @@ void yield(void);
 int task_kill(unsigned int pid, int signal);
 int task_get_processes(void* buf, int max_count);
 void task_mark_current_dead(void);
-int task_fork(unsigned int esp, int foreground);
+struct registers;
+int task_fork(const struct registers* regs, int foreground);
+void task_reset_fpu(void);
 void task_set_console_root(unsigned int pid);
 void task_interrupt_console(void);
 struct task* task_get_by_id(unsigned int pid);

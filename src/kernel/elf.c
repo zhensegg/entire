@@ -377,6 +377,9 @@ int elf_exec(const char* filename, const char* args, struct registers* regs) {
     regs->eip = ehdr.e_entry;
     regs->useresp = esp;
     regs->eax = 0;
+    regs->eflags = 0x202;
+    regs->gs = regs->fs = regs->es = regs->ds = GDT_USER_DATA | 3;
+    task_reset_fpu();
     
     if (has_stat) {
         if (st.mode & 0x0800) current_task->euid = st.uid; // SUID
