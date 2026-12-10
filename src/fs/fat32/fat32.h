@@ -72,7 +72,7 @@ int fat32_init(void);
 int fat32_read_file(const char* filename, unsigned char* buffer);
 int fat32_read_file_ex(const char* filename, unsigned char* buffer, size_t size, unsigned int offset);
 int fat32_create_file(const char* filename, unsigned char attr);
-int fat32_write_file(const char* filename, const unsigned char* buffer, unsigned int size);
+int fat32_write_file_ex(const char* filename, const unsigned char* buffer, unsigned int size, unsigned int offset);
 int fat32_delete_file(const char* filename);
 int fat32_list_dir(const char* path, char* output, unsigned int output_size, int detailed);
 int fat32_get_file_size(const char* filename);

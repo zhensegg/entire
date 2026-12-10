@@ -152,15 +152,20 @@ int fat32_init(void) {
     return 0;
 }
 
+// VFS serializes FAT operations. Cache the primary FAT sector for chain walks.
+static unsigned char fat_cache[512];
+static unsigned int fat_cache_sector = 0xFFFFFFFF;
+
 static unsigned int fat32_get_next_cluster(unsigned int cluster) {
-    unsigned char sector[512];
-    unsigned int fat_offset = cluster * 4;
-    unsigned int fat_sector = fat_start + (fat_offset / 512);
-    unsigned int ent_offset = fat_offset % 512;
-    
-    ata_read_sector(fat_sector, sector);
-    unsigned int next_cluster = *((unsigned int*)&sector[ent_offset]) & 0x0FFFFFFF;
-    return next_cluster;
+    unsigned int offset = cluster * 4;
+    unsigned int sector = fat_start + offset / 512;
+    if (fat_cache_sector != sector) {
+        if (ata_read_sector(sector, fat_cache) < 0) return 0x0FFFFFFF;
+        fat_cache_sector = sector;
+    }
+    unsigned int next;
+    memcpy(&next, fat_cache + offset % 512, sizeof(next));
+    return next & 0x0FFFFFFF;
 }
 
 static void fat32_write_fat_entry(unsigned int cluster, unsigned int value) {
@@ -169,6 +174,8 @@ static void fat32_write_fat_entry(unsigned int cluster, unsigned int value) {
     unsigned int fat_sector = fat_start + (fat_offset / 512);
     unsigned int ent_offset = fat_offset % 512;
     
+    if (fat_cache_sector == fat_sector) fat_cache_sector = 0xFFFFFFFF;
+
     // We must update the FAT entry in all FAT copies.
     for (int i = 0; i < bpb.fat_count; i++) {
         unsigned int current_fat_sector = fat_sector + (i * bpb.fat_size_32);
@@ -184,28 +191,15 @@ static void fat32_write_fat_entry(unsigned int cluster, unsigned int value) {
 }
 
 static unsigned int fat32_find_free_cluster(void) {
-    unsigned char sector[512];
-    // Calculate approximate total clusters.
-    unsigned int total_data_sectors = bpb.total_sectors_long - (bpb.reserved_sectors + (bpb.fat_count * bpb.fat_size_32));
-    unsigned int total_clusters = total_data_sectors / bpb.sectors_per_cluster;
-    
-    // Iterate through FAT to find a 0 entry. Cluster 0 and 1 are reserved, start from 2.
-    for (unsigned int cluster = 2; cluster < total_clusters + 2; cluster++) {
-        unsigned int fat_offset = cluster * 4;
-        unsigned int fat_sector = fat_start + (fat_offset / 512);
-        unsigned int ent_offset = fat_offset % 512;
-        
-        // Optimization: read sector once for 128 entries.
-        if (ent_offset == 0 || cluster == 2) {
-            ata_read_sector(fat_sector, sector);
-        }
-        
-        unsigned int entry = *((unsigned int*)&sector[ent_offset]) & 0x0FFFFFFF;
-        if (entry == 0x00000000) {
-            return cluster;
-        }
+    static unsigned int hint = 2;
+    unsigned int overhead = bpb.reserved_sectors + bpb.fat_count * bpb.fat_size_32;
+    unsigned int clusters = (bpb.total_sectors_long - overhead) / bpb.sectors_per_cluster;
+    for (unsigned int scanned = 0; scanned < clusters; scanned++) {
+        unsigned int cluster = hint++;
+        if (hint >= clusters + 2) hint = 2;
+        if (!fat32_get_next_cluster(cluster)) return cluster;
     }
-    return 0; // Disk full
+    return 0;
 }
 
 static unsigned int fat32_allocate_cluster(unsigned int previous_cluster) {
@@ -400,7 +394,7 @@ int fat32_read_file_ex(const char* filename, unsigned char* buffer, size_t size,
         
         if (offset >= file_size) return 0;
         unsigned int to_read = size;
-        if (offset + size > file_size) to_read = file_size - offset;
+        if (size > file_size - offset) to_read = file_size - offset;
         
         unsigned int bytes_read = 0;
         unsigned int current_pos = 0;
@@ -623,112 +617,69 @@ int fat32_create_file(const char* filename, unsigned char attr) {
     return 0;
 }
 
-int fat32_write_file(const char* filename, const unsigned char* buffer, unsigned int size) {
-    char target_name[256];
-    unsigned int cluster = fat32_find_dir_cluster(filename, NULL, target_name);
-    if (cluster == 0xFFFFFFFF) return -1;
-    
+int fat32_write_file_ex(const char* filename, const unsigned char* buffer,
+                        unsigned int size, unsigned int offset) {
+    if (!size) return 0;
+    char name[256];
+    unsigned int folder = fat32_find_dir_cluster(filename, NULL, name);
+    if (folder == 0xFFFFFFFF) return -1;
+
+    struct fat32_dir_entry entry;
+    unsigned int entry_sector, entry_index;
+    if (fat32_find_entry_in_dir(folder, name, &entry, &entry_sector, &entry_index) < 0 ||
+        (entry.attributes & FAT_ATTR_DIRECTORY)) return -1;
+
+    unsigned int first = ((unsigned int)entry.cluster_high << 16) | entry.cluster_low;
+    unsigned int current = first;
+    unsigned int previous = 0;
+    unsigned int cluster_bytes = 512u * bpb.sectors_per_cluster;
+    unsigned int position = offset < entry.size ? offset : entry.size;
+    unsigned int cluster_start = 0;
+    while (cluster_start + cluster_bytes <= position && current >= 2 && current < 0x0FFFFFF8) {
+        previous = current;
+        current = fat32_get_next_cluster(current);
+        cluster_start += cluster_bytes;
+    }
+
+    unsigned int written = 0;
     unsigned char sector[512];
-    unsigned int file_cluster = 0;
-    
-    char formatted_name[11];
-    format_83_name(target_name, formatted_name);
-    
-    int entry_sector = -1;
-    int entry_index = -1;
-    
-    unsigned int search_cluster = cluster;
-    while (search_cluster < 0x0FFFFFF8) {
-        unsigned int first_sector_of_cluster = data_start + (search_cluster - 2) * bpb.sectors_per_cluster;
-        for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            ata_read_sector(first_sector_of_cluster + i, sector);
-            struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
-            for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
-                if (dir[j].name[0] == 0x00) goto create_it;
-                if (dir[j].name[0] == (char)0xE5 || (dir[j].attributes & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
-                if (strncmp_83(dir[j].name, formatted_name) == 0) {
-                    file_cluster = ((unsigned int)dir[j].cluster_high << 16) | dir[j].cluster_low;
-                    entry_sector = first_sector_of_cluster + i;
-                    entry_index = j;
-                    goto found;
-                }
-            }
+    while (written < size) {
+        if (current < 2 || current >= 0x0FFFFFF8) {
+            current = fat32_allocate_cluster(previous);
+            if (!current) break;
+            if (!first) first = current;
         }
-        search_cluster = fat32_get_next_cluster(search_cluster);
+
+        unsigned int within_cluster = position - cluster_start;
+        unsigned int sector_index = data_start + (current - 2) * bpb.sectors_per_cluster
+                                    + within_cluster / 512;
+        unsigned int within_sector = within_cluster % 512;
+        unsigned int count = 512 - within_sector;
+        unsigned int remaining = position < offset ? offset - position : size - written;
+        if (count > remaining) count = remaining;
+        if ((within_sector || count != 512) && ata_read_sector(sector_index, sector) < 0) break;
+        if (position < offset) memset(sector + within_sector, 0, count);
+        else memcpy(sector + within_sector, buffer + written, count);
+        if (ata_write_sector(sector_index, sector) < 0) break;
+        if (position >= offset) written += count;
+        position += count;
+
+        if (position - cluster_start == cluster_bytes) {
+            previous = current;
+            current = fat32_get_next_cluster(current);
+            cluster_start += cluster_bytes;
+        }
     }
 
-create_it:
-    if (fat32_create_file(filename, 0) != 0) return -1;
-    
-    // Re-search to find the newly created entry.
-    search_cluster = cluster;
-    while (search_cluster < 0x0FFFFFF8) {
-        unsigned int first_sector_of_cluster = data_start + (search_cluster - 2) * bpb.sectors_per_cluster;
-        for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            ata_read_sector(first_sector_of_cluster + i, sector);
-            struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
-            for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
-                if (dir[j].name[0] == 0x00) return -1;
-                if (dir[j].name[0] == (char)0xE5 || (dir[j].attributes & FAT_ATTR_LFN) == FAT_ATTR_LFN) continue;
-                if (strncmp_83(dir[j].name, formatted_name) == 0) {
-                    file_cluster = ((unsigned int)dir[j].cluster_high << 16) | dir[j].cluster_low;
-                    entry_sector = first_sector_of_cluster + i;
-                    entry_index = j;
-                    goto found;
-                }
-            }
-        }
-        search_cluster = fat32_get_next_cluster(search_cluster);
+    if (written || first != (((unsigned int)entry.cluster_high << 16) | entry.cluster_low)) {
+        if (ata_read_sector(entry_sector, sector) < 0) return -1;
+        struct fat32_dir_entry* updated = (struct fat32_dir_entry*)sector + entry_index;
+        updated->cluster_high = first >> 16;
+        updated->cluster_low = first & 0xFFFF;
+        if (written && offset + written > entry.size) updated->size = offset + written;
+        if (ata_write_sector(entry_sector, sector) < 0) return -1;
     }
-    return -1;
-
-found:
-    ;
-    unsigned int bytes_written = 0;
-    const unsigned char* ptr = buffer;
-    
-    unsigned int current_cluster = file_cluster;
-    unsigned int prev_cluster = 0;
-    
-    while (bytes_written < size) {
-        if (current_cluster >= 0x0FFFFFF8 || current_cluster == 0) {
-            unsigned int new_cluster = fat32_allocate_cluster(prev_cluster);
-            if (new_cluster == 0) break; // Disk full.
-            if (file_cluster == 0) file_cluster = new_cluster;
-            current_cluster = new_cluster;
-        }
-        
-        unsigned int first_sector_of_cluster = data_start + (current_cluster - 2) * bpb.sectors_per_cluster;
-        for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            unsigned int to_copy = 512;
-            if (size - bytes_written < 512) {
-                to_copy = size - bytes_written;
-            }
-            
-            unsigned char write_sec[512] = {0};
-            memcpy(write_sec, ptr, to_copy);
-            ata_write_sector(first_sector_of_cluster + i, write_sec);
-            
-            ptr += to_copy;
-            bytes_written += to_copy;
-            if (bytes_written >= size) break;
-        }
-        
-        prev_cluster = current_cluster;
-        current_cluster = fat32_get_next_cluster(current_cluster);
-    }
-    
-    // Update file size in directory entry.
-    ata_read_sector(entry_sector, sector);
-    struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
-    if (file_cluster != 0) {
-        dir[entry_index].cluster_high = (unsigned short)(file_cluster >> 16);
-        dir[entry_index].cluster_low = (unsigned short)(file_cluster & 0xFFFF);
-    }
-    dir[entry_index].size = bytes_written;
-    ata_write_sector(entry_sector, sector);
-    
-    return bytes_written;
+    return written ? (int)written : -1;
 }
 
 int fat32_delete_file(const char* filename) {

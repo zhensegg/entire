@@ -24,7 +24,8 @@ struct uring {
 };
 
 static struct uring rings[URING_MAX_RINGS];
-static struct uring* disk_ring;
+static struct uring* volatile disk_ring;
+static char disk_buffer[32 * 1024];
 
 
 static struct uring* owned_ring(int id) {
@@ -194,18 +195,32 @@ void uring_disk_worker(void) {
         current_task->egid = disk_ring->owner->egid;
         irq_restore(flags);
 
-        char* buffer = sqe.len ? kmalloc(sqe.len) : NULL;
         int result = 0;
-        if (sqe.len && !buffer) {
-            result = -1;
-        } else if (sqe.len && sqe.op == URING_OP_WRITE) {
-            result = copy_disk_buffer(buffer, sqe.buf, sqe.len, 0);
-            if (result == 0) result = fs_disk_write_file(file, buffer, sqe.len);
-        } else if (sqe.len) {
-            result = fs_disk_read_file(file, buffer, sqe.len);
-            if (result > 0 && copy_disk_buffer(buffer, sqe.buf, result, 1) < 0) result = -1;
+        // Hold the shared file offset across chunks. The disk lock still
+        // allows scheduling, network polling and waits on other rings.
+        if (sqe.len) fs_lock_disk();
+        while (disk_ring && result >= 0 && (unsigned int)result < sqe.len) {
+            unsigned int chunk = sqe.len - result;
+            if (chunk > sizeof(disk_buffer)) chunk = sizeof(disk_buffer);
+            char* user = (char*)sqe.buf + result;
+            int transferred;
+            if (sqe.op == URING_OP_WRITE) {
+                transferred = copy_disk_buffer(disk_buffer, user, chunk, 0);
+                if (transferred == 0) transferred = fs_disk_write_file(file, disk_buffer, chunk);
+            } else {
+                transferred = fs_disk_read_file(file, disk_buffer, chunk);
+                if (transferred > 0 && copy_disk_buffer(disk_buffer, user, transferred, 1) < 0)
+                    transferred = -1;
+            }
+            if (transferred < 0) {
+                if (!result) result = transferred;
+                break;
+            }
+            result += transferred;
+            if ((unsigned int)transferred < chunk) break;
+            yield();
         }
-        if (buffer) kfree(buffer);
+        if (sqe.len) fs_unlock_disk();
 
         flags = irq_save();
         if (disk_ring) {

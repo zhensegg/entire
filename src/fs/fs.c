@@ -120,29 +120,8 @@ static int fat_read(const char* path, char* buf, size_t size, unsigned int offse
     return read;
 }
 static int fat_write(const char* path, const char* data, size_t size, unsigned int offset) {
-    int file_size = fat32_get_file_size(path);
-    if (file_size < 0) file_size = 0;
-    
-    unsigned int new_size = file_size;
     if (offset + size < offset || offset + size > 0x7fffffffu) return -1;
-    if (offset + size > (unsigned int)file_size) new_size = offset + size;
-    
-    unsigned char* temp_buf = (unsigned char*)kmalloc(new_size + 512);
-    if (!temp_buf) return -1;
-    
-    if (file_size > 0 && fat32_read_file(path, temp_buf) != file_size) {
-        kfree(temp_buf);
-        return -1;
-    }
-    if (offset > (unsigned int)file_size) memset(temp_buf + file_size, 0, offset - file_size);
-    
-    for(size_t i = 0; i < size; i++) temp_buf[offset + i] = data[i];
-    
-    int written = fat32_write_file(path, temp_buf, new_size);
-    kfree(temp_buf);
-    
-    if (written >= 0) return size;
-    return -1;
+    return fat32_write_file_ex(path, (const unsigned char*)data, size, offset);
 }
 static int fat_create_file(const char* path) { return fat32_create_file(path, 0); }
 static int fat_create_dir(const char* path) { return fat32_create_file(path, 0x10); }
