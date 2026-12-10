@@ -6,6 +6,9 @@
 #include "../fs/fs.h"
 #include "../drivers/rtc/rtc.h"
 #include "uring.h"
+#include "gfx/fb.h"
+#include "../abi/system.h"
+#include "../drivers/pit/pit.h"
 
 extern int elf_exec(const char* filename, const char* args, struct registers* regs);
 extern void sleep(unsigned int ms);
@@ -314,6 +317,24 @@ void syscall_handler(unsigned int esp) {
         case 34: // fork a foreground command
             regs->eax = task_fork(esp, 1);
             break;
+        case 35: { // system information
+            struct system_info* info = (struct system_info*)arg1;
+            if (!validate_user_buffer(info, sizeof(*info), 1)) {
+                regs->eax = -1;
+                break;
+            }
+            unsigned int framebuffer = fb_is_active();
+            *info = (struct system_info){
+                .uptime_seconds = get_ticks() / PIT_TICKS_PER_SECOND,
+                .memory_total_kib = memory_get_total() / 1024,
+                .memory_used_kib = memory_get_used() / 1024,
+                .display_width = framebuffer ? fb_width() : VGA_WIDTH,
+                .display_height = framebuffer ? fb_height() : VGA_HEIGHT,
+                .framebuffer = framebuffer,
+            };
+            regs->eax = 0;
+            break;
+        }
         case 100: // sys_uring_create(entries)
             regs->eax = sys_uring_create(arg1);
             break;

@@ -1,6 +1,7 @@
 #include "../../lib/lib.h"
 #include "../../lib/pwd.h"
 #include "../../lib/crypto.h"
+#include "../banner.h"
 
 int main(int argc, char** argv) {
     (void)argc;
@@ -10,11 +11,7 @@ int main(int argc, char** argv) {
     char password[128];
     
     while(1) {
-        print("\033[2J\033[H");
-        print("\033[96m  __ _ _   _ _ __ _   ___  __\033[0m\n");
-        print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
-        print("\033[96m| (_| | |_| | |  | |_| |>  < \033[0m\n");
-        print("\033[96m \\__,_|\\__,_|_|   \\__,_/_/\\_\\\033[0m\n\n");
+        print_entire_banner();
         print("\033[93mWelcome to Entire OS\033[0m\n\n");
         
         print("login: ");

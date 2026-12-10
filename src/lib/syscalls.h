@@ -4,6 +4,7 @@
 #include "../kernel/stddef.h"
 
 #include "../abi/uring.h"
+#include "../abi/system.h"
 
 int write(int fd, const char* data, int size);
 void print(const char* str);
@@ -49,6 +50,7 @@ struct fs_stat {
 
 int stat(const char* path, struct fs_stat* st);
 int geteuid(void);
+int get_system_info(struct system_info* info);
 
 // Async I/O (mini io_uring)
 int uring_create(unsigned int entries);

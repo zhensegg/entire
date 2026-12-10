@@ -1,5 +1,6 @@
 #include "../lib/lib.h"
 #include "../lib/pwd.h"
+#include "banner.h"
 // Syscalls are now included via lib.h -> syscalls.h
 
 static int shell_exec(char* cmd, char* arg, int in_fd, int out_fd, int unused_fd, int background) {
@@ -100,12 +101,8 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     // Optionally use argv later if needed
-    print("\033[2J\033[H");
-    print("\033[96m  __ _ _   _ _ __ _   ___  __\033[0m\n");
-    print("\033[96m / _` | | | | '__| | | \\ \\/ /\033[0m\n");
-    print("\033[96m| (_| | |_| | |  | |_| |>  < \033[0m\n");
-    print("\033[96m \\__,_|\\__,_|_|   \\__,_/_/\\_\\\033[0m\n\n");
-    
+    print_entire_banner();
+
     int time_arr[6]; // Array to store year, month, day, hour, minute, second
     if (gettime(time_arr) == 0) {
         char y_str[8], m_str[4], d_str[4], h_str[4], min_str[4], s_str[4];
@@ -243,6 +240,7 @@ int main(int argc, char** argv) {
             print("  rm [file] - Remove file or directory\n");
             print("  cat [file]- View file contents\n");
             print("  echo      - Echo text or write to file (e.g., echo hi > file.txt)\n");
+            print("  fetch     - Show system information\n");
             print("  exit      - Exit shell\n");
         } else if (strcmp(cmd, "clear") == 0) {
             print("\033[2J\033[H");

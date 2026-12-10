@@ -219,3 +219,10 @@ int uring_free(int ring) {
     return ret;
 }
 
+
+
+int get_system_info(struct system_info* info) {
+    int result;
+    asm volatile("int $0x80" : "=a"(result) : "a"(35), "b"(info) : "memory");
+    return result;
+}

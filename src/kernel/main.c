@@ -1,4 +1,5 @@
 #include "kernel.h"
+#include "../abi/system.h"
 #include "../drivers/vga/vga.h"
 #include "../drivers/keyboard/keyboard.h"
 #include "../drivers/rtc/rtc.h"
@@ -74,7 +75,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     rtc_init();
     
     tasking_init();
-    pit_init(100); // Frequency set to 100 Hz.
+    pit_init(PIT_TICKS_PER_SECOND);
     irq_enable(0); // Unmask IRQ0: hardware preemption at 100 Hz.
     serial_write("entire: tasking and timer ready\n");
     
@@ -97,7 +98,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
         if (network_suite) finish_qemu_test(1);
     }
     
-    vga_print("\033[96mBooting Entire v0.7...\033[0m\n");
+    vga_print("\033[96mBooting Entire v" ENTIRE_VERSION "...\033[0m\n");
 
     if (cmdline) {
         serial_write("entire: cmdline=\"");
