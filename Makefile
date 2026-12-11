@@ -26,7 +26,12 @@ USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
 
 ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
 KERNEL = $(BUILD_DIR)/kernel.bin
+ifeq ($(LOCK_ROOT),1)
+IMAGE = $(BUILD_DIR)/entire-locked.img
+CREDENTIAL_FLAGS = --locked
+else
 IMAGE = $(BUILD_DIR)/entire.img
+endif
 SHELL_ELF = $(BUILD_DIR)/shell.elf
 
 # Output ELFs
@@ -47,7 +52,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	e2mkdir $(IMAGE):/home || true
 	e2cp src/etc/passwd $(IMAGE):/etc/passwd
 	e2cp src/etc/groups $(IMAGE):/etc/groups
-	$(PYTHON) tools/init-credentials.py $(BUILD_DIR)
+	$(PYTHON) tools/init-credentials.py $(BUILD_DIR) $(CREDENTIAL_FLAGS)
 	e2cp $(BUILD_DIR)/shadow $(IMAGE):/etc/shadow
 	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
 	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt

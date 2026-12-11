@@ -21,6 +21,11 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF programs in u
 
 ## Boot in QEMU
 
+Download the QEMU package from [GitHub Releases](https://github.com/zhensegg/entire/releases)
+and follow its [quick-start guide](docs/qemu-release.md) to start without a cross-compiler.
+
+### Build from source
+
 The macOS build uses Homebrew and Python 3.
 
 ```sh
