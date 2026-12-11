@@ -80,14 +80,16 @@ static int ext2_write_inode_sync(uint32_t inode_num, ext2_inode_t* inode) {
     // Read-modify-write of a shared inode table block must be atomic,
     // otherwise concurrent writers to different inodes in the same block
     // overwrite each other's changes.
+    unsigned int offset = offset_in_block % 512;
+    if (offset + sizeof(*inode) > 512) return -1;
+    unsigned int lba = (inode_table_block + block_index) * (block_size / 512) + offset_in_block / 512;
+    unsigned char sector[512];
     unsigned int irq_flags = irq_save();
-    uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
-    int result = -1;
-    if (block_buf && ext2_read_block(inode_table_block + block_index, block_buf) == 0) {
-        memcpy(block_buf + offset_in_block, inode, sizeof(ext2_inode_t));
-        result = ext2_write_block(inode_table_block + block_index, block_buf);
+    int result = ata_read_sector(lba, sector);
+    if (result == 0) {
+        memcpy(sector + offset, inode, sizeof(*inode));
+        result = ata_write_sector(lba, sector);
     }
-    if (block_buf) kfree(block_buf);
     irq_restore(irq_flags);
     return result;
 }
@@ -553,6 +555,12 @@ int ext2_read_file(const char* path, char* buf, size_t size, unsigned int offset
     ext2_inode_t inode;
     if (ext2_resolve_path(path, &inode, NULL) < 0) return -1;
     
+    if (current_task && current_task->euid != 0) {
+        unsigned int shift = inode.i_uid == current_task->euid ? 6 :
+                             inode.i_gid == current_task->egid ? 3 : 0;
+        if (!(inode.i_mode & (4u << shift))) return -1;
+    }
+
     if (offset >= inode.i_size) return 0;
     uint32_t entries = block_size / sizeof(uint32_t);
     uint32_t supported = (12 + entries + entries * entries) * block_size;
@@ -680,6 +688,76 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
     }
     if (result < 0) return -1;
     return bytes_written || !size ? (int)bytes_written : -1;
+}
+
+// Called with the disk lock held. Publish the entire new block map in
+// one inode update, keeping the previous map until the commit succeeds.
+static int ext2_replace_file(const char* path, const char* expected, unsigned int old_size,
+                             const char* data, unsigned int size) {
+    ext2_inode_t original;
+    uint32_t inum;
+    if (ext2_resolve_path(path, &original, &inum) < 0 ||
+        (original.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || original.i_size != old_size ||
+        original.i_block[14] || original.i_file_acl) return -1;
+
+    unsigned int scratch_blocks = original.i_block[13] ? 2 : 1;
+    uint8_t* scratch = kmalloc(scratch_blocks * block_size);
+    if (!scratch) return -1;
+
+    int result = -1;
+    for (unsigned int offset = 0; offset < old_size;) {
+        unsigned int chunk = old_size - offset;
+        if (chunk > block_size) chunk = block_size;
+        if (ext2_read_file(path, (char*)scratch, chunk, offset) != (int)chunk ||
+            memcmp(scratch, expected + offset, chunk)) goto done;
+        offset += chunk;
+    }
+
+    ext2_inode_t replacement = original;
+    memset(replacement.i_block, 0, sizeof(replacement.i_block));
+    replacement.i_size = size;
+    replacement.i_blocks = 0;
+    struct ext2_allocation* allocations = NULL;
+    unsigned int offset = 0;
+    while (offset < size) {
+        struct ext2_allocation* change = kmalloc(sizeof(*change));
+        if (!change) break;
+        memset(change, 0, sizeof(*change));
+        change->next = allocations;
+        allocations = change;
+        uint32_t block = ext2_add_file_block(&replacement, offset / block_size, change);
+        if (!block) break;
+        unsigned int chunk = size - offset;
+        if (chunk > block_size) chunk = block_size;
+        memset(scratch, 0, block_size);
+        memcpy(scratch, data + offset, chunk);
+        if (ext2_write_block(block, scratch) < 0) break;
+        offset += chunk;
+    }
+
+    int discard = offset != size;
+    if (!discard) {
+        result = ext2_write_inode_sync(inum, &replacement);
+        if (result < 0) discard = ext2_inode_mapping_unchanged(inum, &original);
+    }
+    while (allocations) {
+        struct ext2_allocation* change = allocations;
+        allocations = change->next;
+        // All links here are into unpublished tables which will also be freed.
+        if (discard) {
+            change->table = 0;
+            ext2_discard_allocation(change);
+        }
+        kfree(change);
+    }
+    if (!result) {
+        for (int i = 0; i < 12; i++) ext2_free_block_tree(original.i_block[i], 0, NULL);
+        ext2_free_block_tree(original.i_block[12], 1, (uint32_t*)scratch);
+        ext2_free_block_tree(original.i_block[13], 2, (uint32_t*)scratch);
+    }
+done:
+    kfree(scratch);
+    return result;
 }
 
 int ext2_list_dir(const char* path, char* output, unsigned int output_size, int detailed) {
@@ -1086,6 +1164,7 @@ struct fs_driver ext2_fs_driver = {
     .open = ext2_open_file,
     .read = ext2_read_file,
     .write = ext2_write_file,
+    .replace_file = ext2_replace_file,
     .create_file = ext2_create_file,
     .create_dir = ext2_create_dir,
     .delete_file = ext2_delete_file,

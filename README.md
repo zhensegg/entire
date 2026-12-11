@@ -21,15 +21,23 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF programs in u
 
 ## Boot in QEMU
 
-The macOS build uses Homebrew. The headless tests also require Python 3.
+The macOS build uses Homebrew and Python 3.
 
 ```sh
-brew install i686-elf-gcc i686-elf-binutils e2fsprogs e2tools mtools qemu
+brew install i686-elf-gcc i686-elf-binutils e2fsprogs e2tools mtools python qemu
 ./build_macos.sh all
 ./build_macos.sh run
 ```
 
-The build produces `build/kernel.bin` and `build/entire.img`.
+The build produces `build/kernel.bin` and `build/entire.img`. At the QEMU login prompt,
+use `root` and the initial password in `build/root-password.txt`. The build generates
+a new initial password each time it creates an image. Keep the password file private.
+
+Use `useradd <name>` to create an account and `passwd` to change your password.
+`exit` ends the console session and returns to the login prompt.
+New images store password verifiers in root-only `/etc/shadow`. Back up legacy disk
+images before rebuilding, create accounts in the new image, and copy user data across.
+Rebuilding over an existing image replaces its contents.
 
 ## Verify the system
 
@@ -38,6 +46,7 @@ The headless QEMU tests use disk snapshots and report failures through their exi
 | Command | What it verifies |
 | --- | --- |
 | `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |
+| `./build_macos.sh identitytests` | Console authentication, account creation, password changes, and protection of the password database. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
 | `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |

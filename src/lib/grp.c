@@ -1,4 +1,5 @@
 #include "grp.h"
+#include "pwd.h"
 #include "lib.h"
 #include "syscalls.h"
 #define PATH_GROUP "/etc/groups"
@@ -42,12 +43,16 @@ static int parse_group_line(const char* line, struct group* grp) {
     
     if (t < 3) return -1;
     
+    if (!valid_account_name(tokens[0]) || strlen(tokens[1]) >= sizeof(grp->gr_passwd) ||
+        !tokens[2][0]) return -1;
     strcpy(grp->gr_name, tokens[0]);
     strcpy(grp->gr_passwd, tokens[1]);
-    
+
     int gid = 0;
-    for (int i = 0; tokens[2][i] >= '0' && tokens[2][i] <= '9'; i++) {
+    for (int i = 0; tokens[2][i]; i++) {
+        if (tokens[2][i] < '0' || tokens[2][i] > '9') return -1;
         gid = gid * 10 + (tokens[2][i] - '0');
+        if (gid > 65535) return -1;
     }
     grp->gr_gid = gid;
     
@@ -201,26 +206,37 @@ int getgrouplist(const char* user, int group, int* groups, int* ngroups) {
 }
 
 int add_group(const char* name, int gid) {
-    char buf[256];
+    if (geteuid() != 0 || !valid_account_name(name) || gid < 0 || gid > 65535) return -1;
+    struct fs_stat st;
+    // Group readers currently consume at most 2047 bytes.
+    if (stat(PATH_GROUP, &st) < 0 || st.size >= 2047) return -1;
+    char line[64], gid_text[16];
+    int_to_str(gid, gid_text);
+    strcpy(line, name);
+    strcat(line, ":x:");
+    strcat(line, gid_text);
+    strcat(line, ":\n");
+    unsigned int length = strlen(line);
+    if (st.size + length > 2047) return -1;
     int fd = open(PATH_GROUP);
-    if (fd < 0) {
-        if (create_file(PATH_GROUP) < 0) return -1;
-        fd = open(PATH_GROUP);
-        if (fd < 0) return -1;
+    if (fd < 0) return -1;
+    char data[2048], replacement[2048];
+    int n = read(fd, data, sizeof(data));
+    close(fd);
+    if (n != (int)st.size || (n && data[n - 1] != '\n')) return -1;
+    memcpy(replacement, data, st.size);
+    for (char* entry = replacement; entry < replacement + st.size;) {
+        char* newline = entry;
+        while (*newline != '\n') {
+            if (!*newline || ++newline == replacement + st.size) return -1;
+        }
+        *newline = 0;
+        struct group existing;
+        if (parse_group_line(entry, &existing) < 0 || !strcmp(existing.gr_name, name) ||
+            existing.gr_gid == gid) return -1;
+        *newline = '\n';
+        entry = newline + 1;
     }
-    
-    char temp[1024];
-    int len = read(fd, temp, sizeof(temp));
-    close(fd);
-    
-    fd = open(PATH_GROUP);
-    read(fd, temp, len); 
-    
-    strcpy(buf, name); strcat(buf, ":x:");
-    char gid_s[16];
-    int_to_str(gid, gid_s);
-    strcat(buf, gid_s); strcat(buf, ":\n");
-    write(fd, buf, strlen(buf));
-    close(fd);
-    return 0;
+    memcpy(replacement + st.size, line, length);
+    return replace_file(PATH_GROUP, data, st.size, replacement, st.size + length);
 }

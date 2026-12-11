@@ -12,6 +12,7 @@ struct task* current_task = NULL;
 static struct task* ready_queue = NULL;
 static unsigned int next_task_id = 1;
 static unsigned int console_root_pid;
+static void signal_task(struct task* task, int signal);
 static struct task* exited_tasks = NULL;
 // Tasks that exited but still hold their struct for wait() reaping.
 // Singly linked through ->znext (they are outside the ready ring).
@@ -135,6 +136,7 @@ void tasking_init(void) {
     main_task->pending_signals = 0;
     main_task->fork_in_progress = 0;
     main_task->foreground_child = 0;
+    main_task->console_session = 0;
     main_task->ppid = 0;
     main_task->exit_status = 0;
     main_task->uid = 0;
@@ -207,6 +209,7 @@ struct task* create_task(void (*entry_point)(void)) {
     new_task->pending_signals = 0;
     new_task->fork_in_progress = 0;
     new_task->foreground_child = 0;
+    new_task->console_session = current_task ? current_task->console_session : 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
     if (current_task) {
@@ -266,6 +269,7 @@ struct task* create_process(unsigned int* page_dir, unsigned int entry_point, un
     new_task->pending_signals = 0;
     new_task->fork_in_progress = 0;
     new_task->foreground_child = 0;
+    new_task->console_session = current_task ? current_task->console_session : 0;
     new_task->ppid = current_task ? current_task->id : 0;
     new_task->exit_status = 0;
     extern struct task* current_task;
@@ -417,7 +421,14 @@ static void orphan_sweep(unsigned int ppid) {
 // Must be called with t == current_task and interrupts disabled.
 static void task_exit_common(struct task* t, int status) {
     t->pending_signals = 0;
-    if (t->id == console_root_pid) console_root_pid = 0;
+    if (t->id == console_root_pid) {
+        struct task* iter = t->next;
+        while (iter != t) {
+            if (iter->console_session == t->id) signal_task(iter, 9);
+            iter = iter->next;
+        }
+        console_root_pid = 0;
+    }
     t->exit_status = status;
     uring_release_task(t);
     fs_close_task_files(t);
@@ -637,6 +648,7 @@ int task_fork(const struct registers* regs, int foreground) {
     child->pending_signals = 0;
     child->fork_in_progress = 0;
     child->foreground_child = foreground;
+    child->console_session = parent->console_session;
     child->ppid = parent->id;
     child->exit_status = 0;
     child->uid = parent->uid;
@@ -683,7 +695,10 @@ static void signal_task(struct task* task, int signal) {
 void task_set_console_root(unsigned int pid) {
     unsigned int flags = irq_save();
     struct task* task = find_task_any(pid);
-    if (task && task->page_dir) console_root_pid = pid;
+    if (task && task->page_dir) {
+        console_root_pid = pid;
+        task->console_session = pid;
+    }
     irq_restore(flags);
 }
 
@@ -693,6 +708,16 @@ static int is_console_foreground(struct task* task) {
         task = find_task_any(task->ppid);
     }
     return 0;
+}
+
+int task_console_can_read(void) {
+    if (!current_task || !current_task->page_dir) return 1;
+    return console_root_pid && current_task->console_session == console_root_pid &&
+           (current_task->id == console_root_pid || is_console_foreground(current_task));
+}
+
+int task_console_can_write(void) {
+    return !current_task || !current_task->page_dir || current_task->console_session == console_root_pid;
 }
 
 void task_interrupt_console(void) {

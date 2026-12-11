@@ -71,7 +71,20 @@ static int test_shell_pipeline(void) {
 
 int main(void) {
     int background = fork();
-    if (background == 0) read_tty();
+    if (background == 0) {
+        int tty = open("/dev/tty0");
+        char byte;
+        exit(tty >= 0 && read(tty, &byte, 1) < 0 ? 0 : 1);
+    }
+    if (background < 0 || !await_state(background, TASK_ZOMBIE) || wait(background) != 0) {
+        print("TTYTEST_FAIL background process could read console input\n");
+        return 1;
+    }
+    background = fork();
+    if (background == 0) {
+        sleep(60000);
+        exit(3);
+    }
 
     int sleeper = fork_foreground();
     if (sleeper == 0) {
@@ -96,12 +109,16 @@ int main(void) {
     }
 
     print("TTYTEST_IDLE_READY\n");
-    // The host sends a second Ctrl+C with no foreground job, then an ordinary key.
-    // The background reader must remain alive to consume that key.
-    if (!await_state(background, TASK_ZOMBIE) || wait(background) != 0) {
-        print("TTYTEST_FAIL idle console interrupted the background reader\n");
+    // Ctrl+C at the idle console must leave background work alive.
+    int tty = open("/dev/tty0");
+    char byte;
+    if (tty < 0 || read(tty, &byte, 1) != 1 || byte != 'x' ||
+        !has_state(background, TASK_SLEEPING) || kill(background, 9) < 0 ||
+        wait(background) != 137) {
+        print("TTYTEST_FAIL idle console interrupted a background job\n");
         return 1;
     }
+    close(tty);
     if (!test_shell_pipeline()) {
         print("TTYTEST_FAIL shell did not resume after interrupting its pipeline\n");
         return 1;

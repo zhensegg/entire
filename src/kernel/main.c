@@ -156,17 +156,15 @@ void OSmain(unsigned int magic, unsigned int addr) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = elf_load(disk_remount ? "/bin/diskremount.elf" :
+        int pid = tty_suite ? elf_load_console("/bin/ttytests.elf") : elf_load(disk_remount ? "/bin/diskremount.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :
                            identity_suite ? "/bin/identitytests.elf" :
-                           tty_suite ? "/bin/ttytests.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            xm_suite ? "/bin/xmtests.elf" :
                            network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = -1;
         if (pid >= 0) {
-            if (tty_suite) task_set_console_root((unsigned int)pid);
             status = wait_for_task((unsigned int)pid);
             serial_write("ALLTESTS_EXIT status=");
             { int v = status < 0 ? -1 : status; char tmp[12]; int m = 0, n2 = 0;
@@ -187,22 +185,24 @@ void OSmain(unsigned int magic, unsigned int addr) {
         finish_qemu_test(status);
     }
 
-    int pid = elf_load("/bin/login.elf");
-#ifdef CRASH_TEST
-    // Temporary verification path: also start the crash diagnostic.
-    elf_load("/bin/crash.elf");
-#endif
-    if (pid < 0) {
-        vga_print("login.elf not found, falling back to shell.elf\n");
-        pid = elf_load("/shell.elf");
+    for (;;) {
+        struct fs_stat login;
+        if (fs_stat("/bin/login.elf", &login) < 0 || login.uid != 0 ||
+            (login.mode & 0170777u) != 0100755u) {
+            vga_print("Cannot start login: rebuild or repair the system image.\n");
+            break;
+        }
+        keyboard_discard_input();
+        int pid = elf_load_console("/bin/login.elf");
+        if (pid < 0) {
+            vga_print("Cannot load /bin/login.elf.\n");
+            break;
+        }
+        int status = wait_for_task((unsigned int)pid);
+        // Keep a broken login program from spinning or scrolling the console.
+        if (status != 0) sleep(1000);
     }
-    
-    if (pid >= 0) task_set_console_root((unsigned int)pid);
-
-    // Shell execution is temporarily bypassed to verify thread functionality.
-    // shell_run();
-    
-    while (1) {
+    for (;;) {
         yield();
         asm volatile("hlt");
     }

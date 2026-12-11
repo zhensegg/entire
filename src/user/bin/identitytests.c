@@ -1,44 +1,104 @@
 #include "../../lib/lib.h"
 #include "../../lib/pwd.h"
+#include "../../lib/syscalls.h"
 
-// Run on a disposable QEMU snapshot. The test account has no usable password.
-static int run_session(const char *program, const char *args, const char *script) {
+#define FIRST_PASSWORD "initial test passphrase"
+#define NEW_PASSWORD "replacement test passphrase"
+
+static int run_as(int uid, int gid, const char* program, const char* args, const char* script) {
     int input[2];
-    if (pipe(input) < 0) return 0;
+    if (pipe(input) < 0) return -1;
     int pid = fork();
     if (pid == 0) {
         close(input[1]);
-        if (dup2(input[0], 0) < 0) exit(2);
+        if (dup2(input[0], 0) < 0) exit(98);
         close(input[0]);
+        if (setgid(gid) < 0 || setuid(uid) < 0) exit(98);
         exec(program, args);
-        exit(3);
+        exit(99);
     }
     close(input[0]);
     int len = strlen(script);
-    int sent = pid > 0 && write(input[1], script, len) == len;
+    int sent = pid > 0 && (!len || write(input[1], script, len) == len);
     close(input[1]);
-    return pid > 0 && wait(pid) == 0 && sent;
+    int status = pid > 0 ? wait(pid) : -1;
+    return sent ? status : -1;
 }
 
-int main(void) {
-    struct passwd user = {"testuser", "!", 1001, 1002, "/home/testuser", "/bin/shell.elf"};
-    struct passwd existing;
-    if (getuid() != 0 || getpwnam(user.pw_name, &existing) == 0 ||
-        getpwuid(user.pw_uid, &existing) == 0 || mkdir(user.pw_dir) < 0 ||
-        chown(user.pw_dir, user.pw_uid, user.pw_gid) < 0 || add_user(&user) < 0)
-        return 1;
-
-    if (!run_session("/bin/su.elf", "su testuser", "whoami\nwhoami > identity\nexit\n"))
-        return 2;
-    const char *path = "/home/testuser/identity";
+static int read_identity(const char* path) {
     struct fs_stat st;
     char result[16];
     int fd = open(path);
-    if (fd < 0 || read(fd, result, sizeof(result)) != 9 || memcmp(result, "testuser\n", 9))
-        return 3;
+    if (fd < 0) return 0;
+    int n = read(fd, result, sizeof(result));
     close(fd);
-    if (stat(path, &st) < 0 || st.uid != 1001 || st.gid != 1002 || getuid() != 0)
-        return 4;
-    print("[PASS] su/whoami and file ownership\n");
+    return n == 9 && !memcmp(result, "testuser\n", 9) &&
+           stat(path, &st) == 0 && st.uid == 1001 && st.gid == 1002;
+}
+
+int main(void) {
+    char long_password[128];
+    memset(long_password, 'a', 127);
+    long_password[127] = 0;
+    if (!verify_password(long_password, "p1$000102030405060708090a0b0c0d0e0f$"
+                         "681b005378aa7eb88619b2efff7f37bde5138ba0a3018569a4fbd776a64e6ce6"))
+        return 1;
+    print("[PASS] auth/PBKDF2 external vector for a 127-byte password\n");
+
+    struct passwd user = {"testuser", 1001, 1002, "/home/testuser", "/bin/shell.elf"};
+    if (getuid() != 0 || mkdir(user.pw_dir) < 0 ||
+        chown(user.pw_dir, user.pw_uid, user.pw_gid) < 0 || add_user(&user) < 0)
+        return 2;
+
+    if (run_as(0, 0, "/bin/su.elf", "su testuser", "whoami > identity\nexit\n") != 0 ||
+        !read_identity("/home/testuser/identity"))
+        return 3;
+    int child = fork();
+    if (child == 0) {
+        if (setgid(1002) < 0 || setuid(1001) < 0) exit(1);
+        struct passwd current;
+        char verifier[PASSWORD_HASH_SIZE];
+        exit(getpwuid(getuid(), &current) == 0 && !strcmp(current.pw_name, "testuser") &&
+             open("/etc/shadow") < 0 && password_verifier("root", verifier) < 0 &&
+             replace_file("/etc/shadow", "", 0, "", 0) < 0 &&
+             open("/bin/passwd.elf") >= 0 && chmod("/bin/passwd.elf", 0777) < 0 &&
+             unlink("/etc/shadow") < 0 ? 0 : 1);
+    }
+    if (child < 0 || wait(child) != 0) return 4;
+    print("[PASS] auth/shadow and system executables protected\n");
+
+    if (run_as(0, 0, "/bin/login.elf", "login", "testuser\n" FIRST_PASSWORD "\n") != 1 ||
+        run_as(1001, 1002, "/bin/passwd.elf", "passwd root", "") != 1 ||
+        run_as(0, 0, "/bin/passwd.elf", "passwd testuser", FIRST_PASSWORD "\n" FIRST_PASSWORD "\n") != 0)
+        return 5;
+    char before[PASSWORD_HASH_SIZE], after[PASSWORD_HASH_SIZE], root[PASSWORD_HASH_SIZE];
+    if (password_verifier("testuser", before) < 0 || !before[0] ||
+        password_verifier("root", root) < 0 || !root[0]) return 6;
+    if (run_as(1001, 1002, "/bin/passwd.elf", "passwd", "wrong password\n") != 1 ||
+        run_as(1001, 1002, "/bin/passwd.elf", "passwd", FIRST_PASSWORD "\npartial") != 1 ||
+        password_verifier("testuser", after) < 0 || strcmp(before, after)) return 7;
+    // This username exceeds the buffer. Its remaining bytes must stay on the
+    // same input line, leaving the following valid login aligned.
+    if (run_as(0, 0, "/bin/login.elf", "login",
+               "abcdefghijklmnopqrstuvwxyz0123456789\ninvalid\n"
+               "testuser\n" FIRST_PASSWORD "\nwhoami > first\nexit\n") != 0 ||
+        !read_identity("/home/testuser/first")) return 8;
+    if (run_as(1001, 1002, "/bin/passwd.elf", "passwd",
+               FIRST_PASSWORD "\n" NEW_PASSWORD "\n" NEW_PASSWORD "\n") != 0 ||
+        password_verifier("testuser", after) < 0 || !strcmp(before, after) ||
+        update_password("testuser", before, before) >= 0) return 9;
+
+    if (run_as(0, 0, "/bin/login.elf", "login",
+               "testuser\n" FIRST_PASSWORD "\n"
+               "testuser\n" NEW_PASSWORD "\nwhoami > renewed\nexit\n") != 0 ||
+        !read_identity("/home/testuser/renewed") ||
+        password_verifier("root", after) < 0 || strcmp(root, after))
+        return 10;
+    if (run_as(0, 0, "/bin/useradd.elf", "useradd newuser",
+               FIRST_PASSWORD "\n" FIRST_PASSWORD "\n") != 0 ||
+        getpwnam("newuser", &user) < 0 || user.pw_uid != 1002 ||
+        run_as(0, 0, "/bin/login.elf", "login", "newuser\n" FIRST_PASSWORD "\nexit\n") != 0)
+        return 11;
+    print("[PASS] auth/login, account creation and password changes under real UID/GID\n");
     return 0;
 }

@@ -21,34 +21,44 @@ static const unsigned int k[64] = {
     0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
 };
 
-static void sha256_transform(SHA256_CTX *ctx, const unsigned char data[]) {
-    unsigned int a, b, c, d, e, f, g, h, i, j, t1, t2, m[64];
-    for (i = 0, j = 0; i < 16; ++i, j += 4)
-        m[i] = (data[j] << 24) | (data[j + 1] << 16) | (data[j + 2] << 8) | (data[j + 3]);
-    for ( ; i < 64; ++i)
+static void sha256_compress(unsigned int state[8], const unsigned int words[16]) {
+    unsigned int a, b, c, d, e, f, g, h, i, t1, t2, m[64];
+    for (i = 0; i < 16; i++) m[i] = words[i];
+    for (i = 16; i < 64; ++i)
         m[i] = SIG1(m[i - 2]) + m[i - 7] + SIG0(m[i - 15]) + m[i - 16];
-    a = ctx->state[0];
-    b = ctx->state[1];
-    c = ctx->state[2];
-    d = ctx->state[3];
-    e = ctx->state[4];
-    f = ctx->state[5];
-    g = ctx->state[6];
-    h = ctx->state[7];
+    a = state[0];
+    b = state[1];
+    c = state[2];
+    d = state[3];
+    e = state[4];
+    f = state[5];
+    g = state[6];
+    h = state[7];
     for (i = 0; i < 64; ++i) {
         t1 = h + EP1(e) + CH(e,f,g) + k[i] + m[i];
         t2 = EP0(a) + MAJ(a,b,c);
         h = g; g = f; f = e; e = d + t1;
         d = c; c = b; b = a; a = t1 + t2;
     }
-    ctx->state[0] += a;
-    ctx->state[1] += b;
-    ctx->state[2] += c;
-    ctx->state[3] += d;
-    ctx->state[4] += e;
-    ctx->state[5] += f;
-    ctx->state[6] += g;
-    ctx->state[7] += h;
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+static unsigned int load_word(const unsigned char* data) {
+    return ((unsigned int)data[0] << 24) | ((unsigned int)data[1] << 16) |
+           ((unsigned int)data[2] << 8) | data[3];
+}
+
+static void sha256_transform(SHA256_CTX* ctx, const unsigned char data[64]) {
+    unsigned int words[16];
+    for (unsigned int i = 0; i < 16; i++) words[i] = load_word(data + i * 4);
+    sha256_compress(ctx->state, words);
 }
 
 void sha256_init(SHA256_CTX *ctx) {
@@ -67,10 +77,10 @@ void sha256_init(SHA256_CTX *ctx) {
 void sha256_update(SHA256_CTX *ctx, const unsigned char data[], size_t len) {
     unsigned int i;
     for (i = 0; i < len; ++i) {
-        ((unsigned char*)ctx->data)[ctx->datalen] = data[i];
+        ctx->data[ctx->datalen] = data[i];
         ctx->datalen++;
         if (ctx->datalen == 64) {
-            sha256_transform(ctx, (const unsigned char*)ctx->data);
+            sha256_transform(ctx, ctx->data);
             ctx->bitlen += 512;
             ctx->datalen = 0;
         }
@@ -81,24 +91,24 @@ void sha256_final(SHA256_CTX *ctx, unsigned char hash[]) {
     unsigned int i;
     i = ctx->datalen;
     if (ctx->datalen < 56) {
-        ((unsigned char*)ctx->data)[i++] = 0x80;
-        while (i < 56) ((unsigned char*)ctx->data)[i++] = 0x00;
+        ctx->data[i++] = 0x80;
+        while (i < 56) ctx->data[i++] = 0x00;
     } else {
-        ((unsigned char*)ctx->data)[i++] = 0x80;
-        while (i < 64) ((unsigned char*)ctx->data)[i++] = 0x00;
-        sha256_transform(ctx, (const unsigned char*)ctx->data);
+        ctx->data[i++] = 0x80;
+        while (i < 64) ctx->data[i++] = 0x00;
+        sha256_transform(ctx, ctx->data);
         memset(ctx->data, 0, 56);
     }
     ctx->bitlen += ctx->datalen * 8;
-    ((unsigned char*)ctx->data)[63] = ctx->bitlen;
-    ((unsigned char*)ctx->data)[62] = ctx->bitlen >> 8;
-    ((unsigned char*)ctx->data)[61] = ctx->bitlen >> 16;
-    ((unsigned char*)ctx->data)[60] = ctx->bitlen >> 24;
-    ((unsigned char*)ctx->data)[59] = ctx->bitlen >> 32;
-    ((unsigned char*)ctx->data)[58] = ctx->bitlen >> 40;
-    ((unsigned char*)ctx->data)[57] = ctx->bitlen >> 48;
-    ((unsigned char*)ctx->data)[56] = ctx->bitlen >> 56;
-    sha256_transform(ctx, (const unsigned char*)ctx->data);
+    ctx->data[63] = ctx->bitlen;
+    ctx->data[62] = ctx->bitlen >> 8;
+    ctx->data[61] = ctx->bitlen >> 16;
+    ctx->data[60] = ctx->bitlen >> 24;
+    ctx->data[59] = ctx->bitlen >> 32;
+    ctx->data[58] = ctx->bitlen >> 40;
+    ctx->data[57] = ctx->bitlen >> 48;
+    ctx->data[56] = ctx->bitlen >> 56;
+    sha256_transform(ctx, ctx->data);
     for (i = 0; i < 4; ++i) {
         hash[i]      = (ctx->state[0] >> (24 - i * 8)) & 0x000000ff;
         hash[i + 4]  = (ctx->state[1] >> (24 - i * 8)) & 0x000000ff;
@@ -120,46 +130,114 @@ static void bytes_to_hex(const unsigned char* in, int in_len, char* out) {
     out[in_len*2] = '\0';
 }
 
-void hash_password(const char* password, const char* salt, char* output) {
-    SHA256_CTX ctx;
-    unsigned char hash[32];
-    sha256_init(&ctx);
-    sha256_update(&ctx, (const unsigned char*)salt, strlen(salt));
-    sha256_update(&ctx, (const unsigned char*)password, strlen(password));
-    sha256_final(&ctx, hash);
-    
-    strcpy(output, salt);
-    strcat(output, "$");
-    
-    char hex[65];
-    bytes_to_hex(hash, 32, hex);
-    strcat(output, hex);
+void secure_clear(void* buffer, size_t size) {
+    volatile unsigned char* bytes = buffer;
+    while (size--) *bytes++ = 0;
 }
 
-int verify_password(const char* password, const char* stored_hash) {
-    const char* sep = strchr(stored_hash, '$');
-    if (!sep) return 0;
-    int salt_len = sep - stored_hash;
-    char salt[32];
-    if (salt_len > 31) salt_len = 31;
-    strncpy(salt, stored_hash, salt_len);
-    salt[salt_len] = '\0';
-    
-    char computed[100];
-    hash_password(password, salt, computed);
-    
-    return strcmp(computed, stored_hash) == 0;
+static void hmac_pad(SHA256_CTX* ctx, const unsigned char* key, size_t size, unsigned char pad) {
+    unsigned char block[64];
+    memset(block, pad, sizeof(block));
+    for (size_t i = 0; i < size; i++) block[i] ^= key[i];
+    sha256_init(ctx);
+    sha256_update(ctx, block, sizeof(block));
+    secure_clear(block, sizeof(block));
 }
 
-void generate_salt(char* salt, int len) {
-    const char chars[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    // We don't have a strong PRNG, use time-based or simple static for this assignment
-    int time_arr[6];
-    gettime(time_arr);
-    unsigned int seed = (time_arr[3]*3600 + time_arr[4]*60 + time_arr[5]) ^ 0xDEADBEEF;
-    for (int i = 0; i < len; i++) {
-        seed = seed * 1103515245 + 12345;
-        salt[i] = chars[(seed / 65536) % (sizeof(chars)-1)];
+static void pbkdf2(const char* password, const unsigned char salt[16], unsigned char result[32]) {
+    unsigned char key_hash[32];
+    const unsigned char* key = (const unsigned char*)password;
+    size_t size = strlen(password);
+    SHA256_CTX inner, outer;
+    if (size > 64) {
+        sha256_init(&inner);
+        sha256_update(&inner, key, size);
+        sha256_final(&inner, key_hash);
+        key = key_hash;
+        size = sizeof(key_hash);
     }
-    salt[len] = '\0';
+    hmac_pad(&inner, key, size, 0x36);
+    hmac_pad(&outer, key, size, 0x5c);
+    secure_clear(key_hash, sizeof(key_hash));
+
+    // The HMAC pads are already compressed. Each remaining inner and
+    // outer message fits one padded SHA-256 block. Keep digests in words
+    // between rounds to avoid serializing and parsing them 600,000 times.
+    unsigned int first[16] = {0};
+    for (unsigned int i = 0; i < 4; i++) first[i] = load_word(salt + i * 4);
+    first[4] = 1;
+    first[5] = 0x80000000u;
+    first[15] = (64 + 20) * 8;
+
+    unsigned int inner_block[16] = {[8] = 0x80000000u, [15] = (64 + 32) * 8};
+    unsigned int outer_block[16] = {[8] = 0x80000000u, [15] = (64 + 32) * 8};
+    unsigned int digest[8] = {0};
+    memcpy(outer_block, inner.state, sizeof(inner.state));
+    sha256_compress(outer_block, first);
+    for (unsigned int i = 0; i < 600000; i++) {
+        memcpy(inner_block, outer.state, sizeof(outer.state));
+        sha256_compress(inner_block, outer_block);
+        for (unsigned int word = 0; word < 8; word++) digest[word] ^= inner_block[word];
+        if (i + 1 == 600000) break;
+        memcpy(outer_block, inner.state, sizeof(inner.state));
+        sha256_compress(outer_block, inner_block);
+    }
+    for (unsigned int i = 0; i < 32; i++) result[i] = digest[i / 4] >> (24 - 8 * (i % 4));
+    secure_clear(digest, sizeof(digest));
+    secure_clear(inner_block, sizeof(inner_block));
+    secure_clear(outer_block, sizeof(outer_block));
+    secure_clear(&inner, sizeof(inner));
+    secure_clear(&outer, sizeof(outer));
+}
+
+static int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return -1;
+}
+
+static void encode_password(const char* password, const unsigned char salt[16],
+                            char output[PASSWORD_HASH_SIZE]) {
+    unsigned char digest[32];
+    pbkdf2(password, salt, digest);
+    memcpy(output, "p1$", 3);
+    bytes_to_hex(salt, 16, output + 3);
+    output[35] = '$';
+    bytes_to_hex(digest, 32, output + 36);
+    secure_clear(digest, sizeof(digest));
+}
+
+void hash_password(const char* password, const char* seed, const char* account,
+                   char output[PASSWORD_HASH_SIZE]) {
+    // The initial root verifier is salted with host-generated random bytes.
+    // Successive changes derive a fresh salt from the previous verifier and
+    // account name, so password changes do not depend on guest clock entropy.
+    SHA256_CTX ctx;
+    unsigned char digest[32];
+    sha256_init(&ctx);
+    sha256_update(&ctx, (const unsigned char*)seed, strlen(seed) + 1);
+    sha256_update(&ctx, (const unsigned char*)account, strlen(account));
+    sha256_final(&ctx, digest);
+    encode_password(password, digest, output);
+    secure_clear(digest, sizeof(digest));
+    secure_clear(&ctx, sizeof(ctx));
+}
+
+int verify_password(const char* password, const char* stored) {
+    if (strlen(stored) != PASSWORD_HASH_SIZE - 1 || strncmp(stored, "p1$", 3) || stored[35] != '$')
+        return 0;
+    unsigned char salt[16];
+    for (unsigned int i = 0; i < sizeof(salt); i++) {
+        int upper = hex_digit(stored[3 + i * 2]);
+        int lower = hex_digit(stored[4 + i * 2]);
+        if (upper < 0 || lower < 0) return 0;
+        salt[i] = (unsigned char)((upper << 4) | lower);
+    }
+    char computed[PASSWORD_HASH_SIZE];
+    encode_password(password, salt, computed);
+    unsigned int differing = 0;
+    for (unsigned int i = 36; i < sizeof(computed) - 1; i++)
+        differing |= (unsigned char)computed[i] ^ (unsigned char)stored[i];
+    secure_clear(computed, sizeof(computed));
+    return differing == 0;
 }

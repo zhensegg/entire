@@ -77,9 +77,11 @@ def main():
                                          "identitytests", "ttytests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
-    parser.add_argument("--timeout", type=float, default=30)
+    parser.add_argument("--timeout", type=float, help="timeout in seconds (default: 30, or 240 for identitytests)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
+    if args.timeout is None:
+        args.timeout = 240 if args.test == "identitytests" else 30
     mode, marker = {
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),

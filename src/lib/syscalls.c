@@ -226,3 +226,11 @@ int get_system_info(struct system_info* info) {
     asm volatile("int $0x80" : "=a"(result) : "a"(35), "b"(info) : "memory");
     return result;
 }
+
+int replace_file(const char* path, const char* expected, unsigned int old_size,
+                 const char* data, unsigned int size) {
+    int result;
+    asm volatile("int $0x80" : "=a"(result) : "a"(36), "b"(path), "c"(expected),
+                 "d"(old_size), "S"(data), "D"(size) : "memory");
+    return result;
+}

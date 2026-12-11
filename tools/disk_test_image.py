@@ -51,6 +51,13 @@ def disk_test_image(image, write_faults=False):
                 r"located at block (\d+), offset (0x[0-9a-fA-F]+)", mapping
             ).groups()
             fault_sectors.append(int(block_number) * 2 + int(inode_offset, 16) // 512)
+            mapping = subprocess.check_output(
+                ["debugfs", "-R", "imap /etc/shadow", str(boot)], text=True
+            )
+            block_number, inode_offset = re.search(
+                r"located at block (\d+), offset (0x[0-9a-fA-F]+)", mapping
+            ).groups()
+            fault_sectors.append(int(block_number) * 2 + int(inode_offset, 16) // 512)
             subprocess.run(["mcopy", "-i", str(fat), str(fixture), "::fault.bin"], check=True)
             subprocess.run(["mcopy", "-i", str(fat), str(small), "::size.bin"], check=True)
             neighbor = Path(work) / "neighbor"

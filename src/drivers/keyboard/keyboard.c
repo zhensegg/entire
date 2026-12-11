@@ -133,17 +133,27 @@ void keyboard_handler_main(void) {
 }
 
 
-char keyboard_getchar(void) {
-    while (!keyboard_has_char()) {
-        // Block instead of busy-polling: the IRQ handler wakes us up.
+int keyboard_getchar(void) {
+    unsigned int flags = irq_save();
+    for (;;) {
+        if (!task_console_can_read()) {
+            irq_restore(flags);
+            return -1;
+        }
+        if (keyboard_has_char()) {
+            unsigned char c = keyboard_getchar_nb();
+            irq_restore(flags);
+            return c;
+        }
         sleep_on_io(&key_buffer);
     }
-    
-    char c = key_buffer[key_read_pos];
-    key_read_pos = (key_read_pos + 1) % KEY_BUFFER_SIZE;
-    return c;
 }
 
+void keyboard_discard_input(void) {
+    unsigned int flags = irq_save();
+    key_read_pos = key_write_pos;
+    irq_restore(flags);
+}
 
 int keyboard_has_char(void) {
     return key_read_pos != key_write_pos;

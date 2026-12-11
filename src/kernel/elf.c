@@ -78,7 +78,7 @@ static unsigned int write_entry_frame(unsigned int esp, unsigned int argc, char*
     return (unsigned int)frame;
 }
 
-int elf_load(const char* filename) {
+static int load_process(const char* filename, int console) {
     // The load syscall can receive a path from the caller's user address space.
     char load_path[FS_PATH_MAX];
     size_t path_len = strnlen(filename, sizeof(load_path));
@@ -189,11 +189,20 @@ int elf_load(const char* filename) {
     if (t) {
         if (st.mode & 0x0800) t->euid = st.uid;
         if (st.mode & 0x0400) t->egid = st.gid;
+        if (console) task_set_console_root(t->id);
     }
     irq_restore(flags);
     if (!t) destroy_address_space(new_pd);
 
     return t ? (int)t->id : -1;
+}
+
+int elf_load(const char* filename) {
+    return load_process(filename, 0);
+}
+
+int elf_load_console(const char* filename) {
+    return load_process(filename, 1);
 }
 
 int elf_exec(const char* filename, const char* args, struct registers* regs) {

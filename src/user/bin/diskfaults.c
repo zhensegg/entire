@@ -1,4 +1,5 @@
 #include "../../lib/lib.h"
+#include "../../lib/pwd.h"
 
 #define FILE_BYTES 2048
 #define GOOD_BYTES 1024
@@ -72,6 +73,14 @@ int main(void) {
     result = check_metadata_errors("/size.bin");
     if (result) return 30 + result;
     print("EXT2_METADATA_WRITE_FAULT_OK\n");
+    char verifier[PASSWORD_HASH_SIZE], after[PASSWORD_HASH_SIZE];
+    const char* replacement = "p1$00000000000000000000000000000000$"
+                              "0000000000000000000000000000000000000000000000000000000000000000";
+    if (password_verifier("root", verifier) < 0 || !verifier[0] ||
+        update_password("root", verifier, replacement) != -1 ||
+        password_verifier("root", after) < 0 || strcmp(verifier, after)) return 34;
+    print("SHADOW_INODE_WRITE_FAULT_OK\n");
+
     result = check_failure("/fat32/fault.bin");
     if (result) return 20 + result;
     if (check_size_error("/fat32/size.bin") < 0) return 28;

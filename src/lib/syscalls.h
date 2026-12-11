@@ -46,6 +46,9 @@ struct fs_stat {
     unsigned int gid;
     unsigned int size;
 };
+int replace_file(const char* path, const char* expected, unsigned int old_size,
+                 const char* data, unsigned int size);
+
 #endif
 
 int stat(const char* path, struct fs_stat* st);
@@ -57,5 +60,8 @@ int uring_create(unsigned int entries);
 int uring_submit(int ring, const struct uring_sqe* sqe);
 int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_ms);
 int uring_free(int ring);
+
+int replace_file(const char* path, const char* expected, unsigned int old_size,
+                 const char* data, unsigned int size);
 
 #endif

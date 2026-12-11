@@ -27,6 +27,8 @@ struct fs_driver {
     int (*bind_file)(char* path, void** state);
     int (*read)(const char* path, char* buf, size_t size, unsigned int offset);
     int (*write)(const char* path, const char* data, size_t size, unsigned int offset);
+    int (*replace_file)(const char* path, const char* expected, unsigned int old_size,
+                        const char* data, unsigned int size);
     int (*create_file)(const char* path);
     int (*create_dir)(const char* path);
     int (*delete_file)(const char* path);
@@ -64,6 +66,8 @@ int fs_close(int fd);
 int fs_pipe(int fd[2]);
 int fs_dup2(int oldfd, int newfd);
 
+int fs_replace_file(const char* path, const char* expected, unsigned int old_size,
+                    const char* data, unsigned int size);
 int fs_create_file(const char* path);
 int fs_create_dir(const char* path);
 int fs_delete(const char* path);

@@ -121,6 +121,7 @@ void syscall_handler(struct registers* regs) {
     
     switch (syscall_no) {
         case 1:
+            if (!task_console_can_write()) { regs->eax = -1; break; }
             if (!validate_user_string((const char*)arg1)) {
                 vga_print("\n[SIGSEGV] User process tried to access invalid memory!\n");
                 destroy_current_process(139);
@@ -338,6 +339,15 @@ void syscall_handler(struct registers* regs) {
             regs->eax = 0;
             break;
         }
+        case 36: // replace an existing Ext2 file if its contents still match
+            regs->eax = -1;
+            if (current_task->euid != 0 || arg3 > 65536 || regs->edi > 65536 ||
+                !validate_user_string((const char*)arg1) ||
+                (arg3 && !validate_user_buffer((const void*)arg2, arg3, 0)) ||
+                (regs->edi && !validate_user_buffer((const void*)arg4, regs->edi, 0))) break;
+            regs->eax = fs_replace_file((const char*)arg1, (const char*)arg2, arg3,
+                                        (const char*)arg4, regs->edi);
+            break;
         case 100: // sys_uring_create(entries)
             regs->eax = sys_uring_create(arg1);
             break;

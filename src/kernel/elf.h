@@ -43,6 +43,7 @@ typedef struct {
 
 struct registers;
 int elf_load(const char* filename);
+int elf_load_console(const char* filename);
 int elf_exec(const char* filename, const char* args, struct registers* regs);
 
 #endif

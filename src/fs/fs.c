@@ -595,6 +595,17 @@ int fs_dup2(int oldfd, int newfd) {
     return newfd;
 }
 
+int fs_replace_file(const char* path, const char* expected, unsigned int old_size,
+                    const char* data, unsigned int size) {
+    if (current_task->euid != 0) return -1;
+    char absolute[FS_PATH_MAX];
+    if (fs_resolve_path(path, absolute) < 0) return -1;
+    const char* relative;
+    struct fs_driver* driver = fs_get_driver(absolute, &relative);
+    if (!driver || !driver->replace_file) return -1;
+    return FS_CALL(driver, driver->replace_file(relative, expected, old_size, data, size));
+}
+
 int fs_create_file(const char* path) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;

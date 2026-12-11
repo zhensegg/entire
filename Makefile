@@ -6,6 +6,7 @@ AS ?= i686-linux-gnu-as
 LD ?= i686-linux-gnu-ld
 
 MKFS_FAT ?= mkfs.vfat
+PYTHON ?= python3
 
 CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g -m32
 ASFLAGS = --32 --fatal-warnings
@@ -14,8 +15,8 @@ LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map -m elf_i386
 BUILD_DIR = build
 
 # Source files
-KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
-USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c
+KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
+USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
 # Object files (in build/)
@@ -35,7 +36,7 @@ USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
 
 all: $(IMAGE)
 
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups Makefile
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py Makefile
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
 	dd if=/dev/zero of=$(IMAGE) bs=1M count=64
@@ -46,8 +47,8 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	e2mkdir $(IMAGE):/home || true
 	e2cp src/etc/passwd $(IMAGE):/etc/passwd
 	e2cp src/etc/groups $(IMAGE):/etc/groups
-	# Set permissions (root owned)
-	# For simplicity, we just copy them.
+	$(PYTHON) tools/init-credentials.py $(BUILD_DIR)
+	e2cp $(BUILD_DIR)/shadow $(IMAGE):/etc/shadow
 	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
 	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt
 	e2cp $(SHELL_ELF) $(IMAGE):/shell.elf
@@ -58,12 +59,20 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 		e2cp $$elf $(IMAGE):/bin/; \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE) || true; \
 	done
-	# su must acquire guest root privileges regardless of the build host UID.
-	debugfs -w -R 'sif /bin/su.elf uid 0' $(IMAGE)
-	debugfs -w -R 'sif /bin/su.elf gid 0' $(IMAGE)
+	@set -e; for path in / /etc /bin /home /root /shell.elf /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
+		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
+	done
+	@set -e; for path in / /etc /bin /home; do \
+		debugfs -w -R "sif $$path mode 040755" $(IMAGE); \
+	done
+	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
+	rm -f $(BUILD_DIR)/shadow
 	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
-	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE) || true
-	debugfs -w -R 'sif /root mode 040700' $(IMAGE) || true
+	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
+	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 
 $(KERNEL): $(KERNEL_OBJS) $(ASM_OBJ) src/kernel/link.ld
 	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(ASM_OBJ)
@@ -74,6 +83,8 @@ $(SHELL_ELF): $(BUILD_DIR)/src/user/shell.o $(USER_LIB_OBJS) src/user/user_link.
 $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link.ld
 	@mkdir -p $(dir $@)
 	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
+
+$(BUILD_DIR)/src/lib/crypto.o: override CFLAGS += -O2
 
 # Only the explicit context-switch code may touch userspace's live FPU state.
 $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only

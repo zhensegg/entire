@@ -45,6 +45,7 @@ struct task {
     unsigned int pending_signals;
     int fork_in_progress; // Defer termination and asynchronous writes during the clone.
     int foreground_child;
+    unsigned int console_session;
     unsigned int heap_start;
     unsigned int heap_end;
     char name[32];
@@ -76,6 +77,8 @@ int task_fork(const struct registers* regs, int foreground);
 void task_reset_fpu(void);
 void task_set_console_root(unsigned int pid);
 void task_interrupt_console(void);
+int task_console_can_read(void);
+int task_console_can_write(void);
 struct task* task_get_by_id(unsigned int pid);
 
 unsigned int timer_handler(unsigned int esp);
