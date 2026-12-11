@@ -17,8 +17,6 @@
 
 static int netfs_enabled = 0;
 
-static struct socket_binding udp_bindings[MAX_UDP_CONN];
-
 static char icmp_result[64];
 
 static const char* tcp_state_name(int s) {
@@ -87,12 +85,12 @@ static unsigned int parse_num(const char** p) {
 // ---- open ----
 
 static unsigned int binding_index(const struct socket_binding* socket) {
-    return socket->tcp ? MAX_UDP_CONN + socket->id : socket->id;
+    return 2u * socket->id + socket->tcp;
 }
 
 static struct socket_binding* lookup_binding(const char* proto, int id) {
     if (!strcmp(proto, "tcp")) return tcp_binding(id);
-    if (!strcmp(proto, "udp") && id >= 0 && id < MAX_UDP_CONN) return &udp_bindings[id];
+    if (!strcmp(proto, "udp")) return udp_binding(id);
     return NULL;
 }
 
@@ -105,8 +103,7 @@ static int netfs_bind(char* path, void** state) {
     struct socket_binding* socket;
     if (tcp || !strcmp(path, "udp/ctl")) {
         if ((tcp ? tcp_open(&id) : udp_open(&id, 0)) < 0) return -1;
-        socket = tcp ? tcp_binding(id) : &udp_bindings[id];
-        *socket = (struct socket_binding){ .tcp = tcp, .id = id };
+        socket = tcp ? tcp_binding(id) : udp_binding(id);
         sprintf(path, "%s/%d/clone", tcp ? "tcp" : "udp", id);
     } else {
         char proto[16], file[16];
@@ -127,7 +124,7 @@ static int netfs_close(unsigned int offset, void* state, int mode) {
     struct socket_binding* socket = state;
     if (socket && --socket->refs == 0) {
         if (socket->tcp) tcp_release(socket->id);
-        else udp_close(socket->id);
+        else udp_release(socket->id);
     }
     return 0;
 }
@@ -300,7 +297,7 @@ static int write_network_file(const char* path, const char* data, size_t size, i
                 return (int)size;
             }
             if (strcmp(word, "close") == 0) {
-                socket->closed = 1;
+                if (udp_close(id) < 0) return -1;
                 return (int)size;
             }
         }
@@ -330,8 +327,8 @@ static int netfs_try_read(const char* path, char* buf, size_t size, unsigned int
         if (!tcp_rd_ready(id)) return FS_IO_WOULD_BLOCK;
         return tcp_recv(id, buf, size);
     }
-    if (!udp_pending(id, NULL, NULL)) return FS_IO_WOULD_BLOCK;
-    return udp_recv(id, buf, size);
+    int n = udp_recv(id, buf, size);
+    return n < 0 ? FS_IO_WOULD_BLOCK : n;
 }
 
 static int netfs_try_write(const char* path, const char* data, size_t size, unsigned int offset) {
@@ -373,15 +370,12 @@ static int netfs_list_dir(const char* path, char* output, unsigned int output_si
     int tcp = !strcmp(path, "tcp");
     if (!tcp && strcmp(path, "udp")) return -1;
     if (!detailed && append_entry(&output, &output_size, "ctl ") < 0) return -1;
-    int id = tcp ? tcp_next_id(0) : 0;
-    while (tcp ? id >= 0 : id < MAX_UDP_CONN) {
-        if (tcp || udp_valid(id)) {
-            char entry[64];
-            if (detailed) sprintf(entry, "2026-01-01 00:00  0 /net/%s/%d/data\n", path, id);
-            else sprintf(entry, "%d ", id);
-            if (append_entry(&output, &output_size, entry) < 0) return -1;
-        }
-        id = tcp ? tcp_next_id(id + 1) : id + 1;
+    int (*next_id)(int) = tcp ? tcp_next_id : udp_next_id;
+    for (int id = next_id(0); id >= 0; id = next_id(id + 1)) {
+        char entry[64];
+        if (detailed) sprintf(entry, "2026-01-01 00:00  0 /net/%s/%d/data\n", path, id);
+        else sprintf(entry, "%d ", id);
+        if (append_entry(&output, &output_size, entry) < 0) return -1;
     }
     return 0;
 }

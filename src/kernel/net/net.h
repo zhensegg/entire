@@ -12,10 +12,8 @@
 #define ARP_TABLE_SIZE 16
 #define ARP_CACHE_TTL 30           // seconds
 
-#define MAX_UDP_CONN 8
 #define ICMP_SLOTS   1
 
-#define UDP_RX_SIZE 8192
 #define TCP_RX_SIZE 8192
 
 #define ETH_P_ARP 0x0806
@@ -79,10 +77,10 @@ int  udp_connect(int id, unsigned int ip, unsigned int port);
 int udp_try_send(int id, const void* data, int len);
 int  udp_send(int id, const void* data, int len);
 int  udp_recv(int id, void* data, int len);            // -1 if nothing queued
-int  udp_pending(int id, int* next_len, int* complete);
 int  udp_close(int id);
 unsigned int udp_local_port(int id);
-int  udp_valid(int id);
+void udp_release(int id);
+int  udp_next_id(int start);
 
 // -------- TCP sockets -----------------------------------------------------
 enum {
@@ -106,6 +104,7 @@ struct socket_binding {
     int id;
 };
 
+struct socket_binding* udp_binding(int id);
 struct socket_binding* tcp_binding(int id);
 int tcp_next_id(int start);
 int  tcp_open(int* id);

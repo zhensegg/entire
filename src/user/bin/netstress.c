@@ -55,6 +55,63 @@ static int udp_test(int ring) {
     return 0;
 }
 
+#define UDP_FLOWS 32
+#define UDP_PACKETS 18
+
+static int udp_queue_test(int ring) {
+    int sockets[UDP_FLOWS];
+    for (int i = 0; i < UDP_FLOWS; i++) {
+        sockets[i] = connect_socket("udp");
+        char tag = i;
+        if (sockets[i] < 0 || io(ring, URING_OP_WRITE, sockets[i], &tag, 1) != 1) return 1;
+    }
+    int control = connect_socket("udp");
+    if (control < 0 || io(ring, URING_OP_WRITE, control, "queue", 5) != 5) return 2;
+
+    char packet[1472];
+    // The host queues a burst on every socket while the guest waits here.
+    if (io(ring, URING_OP_READ, control, packet, sizeof(packet)) != 1 || packet[0] != 'Q')
+        return 3;
+    for (int i = 0; i < UDP_FLOWS; i++) {
+        for (int seq = 0; seq < UDP_PACKETS; seq++) {
+            int size = seq == 0 ? 0 : (seq == 1 ? 2 : 1200 + seq);
+            int read_size = seq == 2 ? 11 : sizeof(packet);
+            int expected = size < read_size ? size : read_size;
+            int n = read(sockets[i], packet, read_size);
+            if (n != expected) return 4;
+            if (n && (packet[0] != i || packet[1] != seq)) return 5;
+            for (int j = 2; j < n; j++) {
+                if ((unsigned char)packet[j] != (i ^ seq ^ 255)) return 6;
+            }
+        }
+        if (read(sockets[i], packet, sizeof(packet)) >= 0) return 7;
+        if (i) close(sockets[i]);
+    }
+
+    if (io(ring, URING_OP_WRITE, control, "full", 4) != 4 ||
+        io(ring, URING_OP_READ, control, packet, sizeof(packet)) != 1 || packet[0] != 'F')
+        return 8;
+    int count = 0, n;
+    while ((n = read(sockets[0], packet, sizeof(packet))) >= 0) {
+        if (n != sizeof(packet) || (unsigned char)packet[0] != count) return 9;
+        count++;
+    }
+    // 64 pages fit two MTU-sized datagrams each. The rest were dropped.
+    if (count != 128) return 10;
+
+    struct system_info queued, released;
+    if (io(ring, URING_OP_WRITE, control, "again", 5) != 5 ||
+        io(ring, URING_OP_READ, control, packet, sizeof(packet)) != 1 || packet[0] != 'R' ||
+        read(sockets[0], packet, sizeof(packet)) != 1 || packet[0] != 'R')
+        return 11;
+    // The host left a second datagram unread on the same socket.
+    if (get_system_info(&queued) < 0 || close(sockets[0]) < 0 ||
+        get_system_info(&released) < 0 || queued.memory_used_kib != released.memory_used_kib + 4)
+        return 12;
+    close(control);
+    return 0;
+}
+
 static int tcp_test(int ring) {
     int fd = connect_socket("tcp");
     if (fd < 0 || io(ring, URING_OP_WRITE, fd, "go", 2) != 2) return 1;
@@ -134,6 +191,9 @@ int main(void) {
     int status = udp_test(ring);
     if (status) return 10 + status;
     print("UDP_STRESS_OK\n");
+    status = udp_queue_test(ring);
+    if (status) return 50 + status;
+    print("UDP_QUEUE_OK\n");
     status = tcp_test(ring);
     if (status) return 20 + status;
     print("TCP_STRESS_OK\n");

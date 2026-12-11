@@ -84,6 +84,39 @@ def udp_stress(sock):
         if sender != peer or ack != bytes([group]):
             raise RuntimeError(f"missing UDP burst receipt for group {group}")
 
+    peers = {}
+    for _ in range(32):
+        tag, sender = sock.recvfrom(1024)
+        if len(tag) != 1 or tag[0] >= 32 or tag[0] in peers or sender in peers.values():
+            raise RuntimeError(f"invalid UDP flow registration {tag!r} from {sender}")
+        peers[tag[0]] = sender
+    command, control = sock.recvfrom(1024)
+    if command != b"queue":
+        raise RuntimeError(f"unexpected UDP queue request {command!r}")
+
+    for seq in range(18):
+        for tag, sender in peers.items():
+            packet = b"" if seq == 0 else bytes([tag, seq])
+            if seq > 1:
+                packet += bytes([tag ^ seq ^ 255]) * (1198 + seq)
+            sock.sendto(packet, sender)
+            # Give the QEMU frame relay time to forward each batch.
+            if tag % 4 == 3:
+                time.sleep(0.006)
+    sock.sendto(b"Q", control)
+    if sock.recvfrom(1024) != (b"full", control):
+        raise RuntimeError("guest failed to drain its UDP queues")
+    for seq in range(150):
+        sock.sendto(bytes([seq]) * 1472, peers[0])
+        if seq % 4 == 3:
+            time.sleep(0.006)
+    sock.sendto(b"F", control)
+    if sock.recvfrom(1024) != (b"again", control):
+        raise RuntimeError("guest failed to handle UDP queue saturation")
+    sock.sendto(b"R", peers[0])
+    sock.sendto(b"unread", peers[0])
+    sock.sendto(b"R", control)
+
 
 def tcp_stress(listener):
     conn, _ = listener.accept()

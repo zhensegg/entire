@@ -67,42 +67,70 @@ static int exchange(const char* proto) {
 
 // Keep low IDs occupied while exchange exercises fork, dup2 and pending I/O.
 #define HELD_SOCKETS 300
-static int sockets[HELD_SOCKETS];
 static char listing[16384];
 
-static int socket_table_test(void) {
+static int socket_table_test(const char* proto, int* held) {
+    char dir[16] = "/net/", ctl_path[24];
+    strcat(dir, proto);
+    strcpy(ctl_path, dir);
+    strcat(ctl_path, "/ctl");
     for (int i = 0; i < HELD_SOCKETS; i++) {
-        sockets[i] = open("/net/tcp/ctl");
-        if (sockets[i] < 0) return 1;
+        held[i] = open(ctl_path);
+        if (held[i] < 0) return 1;
     }
     char id[24] = {0};
-    int last = sockets[HELD_SOCKETS - 1];
+    int last = held[HELD_SOCKETS - 1];
     if (read(last, id, sizeof(id) - 1) != 7 || strcmp(id, "id=299\n")) return 2;
     char tiny[2] = {'x', 'y'};
-    if (listdir("/net/tcp", tiny, 1, 0) >= 0 || tiny[0] || tiny[1] != 'y') return 3;
-    if (listdir("/net/tcp", listing, sizeof(listing), 1) < 0) return 4;
-    const char* suffix = "/net/tcp/299/data\n";
+    if (listdir(dir, tiny, 1, 0) >= 0 || tiny[0] || tiny[1] != 'y') return 3;
+    if (listdir(dir, listing, sizeof(listing), 1) < 0) return 4;
+    char suffix[32];
+    strcpy(suffix, dir);
+    strcat(suffix, "/299/data\n");
     int n = strlen(listing);
     if (n <= 2048 || strcmp(listing + n - strlen(suffix), suffix)) return 5;
 
     char announce[] = "announce 5555";
-    if (write(sockets[17], announce, sizeof(announce) - 1) < 0 ||
+    if (write(held[17], announce, sizeof(announce) - 1) < 0 ||
         write(last, announce, sizeof(announce) - 1) >= 0) return 6;
-    if (close(sockets[17]) < 0 || write(last, announce, sizeof(announce) - 1) < 0) return 7;
-    sockets[17] = open("/net/tcp/ctl");
-    if (read(sockets[17], id, sizeof(id) - 1) != 6 || memcmp(id, "id=17\n", 6)) return 8;
+    if (!strcmp(proto, "udp")) {
+        // An explicit close unbinds the port. The old ID still belongs to
+        // the control file until its last reference is dropped.
+        if (write(held[17], "close", 5) != 5 || write(last, announce, sizeof(announce) - 1) < 0)
+            return 7;
+        int other = open(ctl_path);
+        if (other < 0 || read(other, id, sizeof(id) - 1) != 7 || strcmp(id, "id=300\n"))
+            return 8;
+        close(other);
+        if (close(held[17]) < 0) return 9;
+    } else {
+        if (close(held[17]) < 0 || write(last, announce, sizeof(announce) - 1) < 0) return 7;
+    }
+    held[17] = open(ctl_path);
+    if (read(held[17], id, sizeof(id) - 1) != 6 || memcmp(id, "id=17\n", 6)) return 9;
     return 0;
 }
 
 int main(void) {
-    int status = exchange("udp");
-    if (status) return status;
-    print("UDP_ROUNDTRIP_OK\n");
-    status = socket_table_test();
+    static int udp[HELD_SOCKETS], tcp[HELD_SOCKETS];
+    int status = socket_table_test("udp", udp);
+    if (status) return 40 + status;
+    status = socket_table_test("tcp", tcp);
     if (status) return 30 + status;
+    int child = fork();
+    if (child == 0) {
+        if (close(udp[8]) < 0 || open("/net/udp/8/data") >= 0) exit(1);
+        exit(open("/net/tcp/0/data") >= 0 ? 0 : 2);
+    }
+    if (child < 0 || wait(child) != 0) return 50;
+    status = exchange("udp");
+    if (status) return status;
+    for (int i = 0; i < HELD_SOCKETS; i++) close(udp[i]);
+    print("UDP_TABLE_OK\n");
+    print("UDP_ROUNDTRIP_OK\n");
     status = exchange("tcp");
     if (status) return 10 + status;
-    for (int i = 0; i < HELD_SOCKETS; i++) close(sockets[i]);
+    for (int i = 0; i < HELD_SOCKETS; i++) close(tcp[i]);
     print("TCP_TABLE_OK\n");
     print("TCP_ROUNDTRIP_OK\n");
     return 0;
