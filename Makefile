@@ -31,7 +31,7 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
 
-.PHONY: all clean run check debug smoketest alltests nettests netstress filetests diskfaults ttytests
+.PHONY: all clean run check debug smoketest alltests nettests netstress filetests diskfaults identitytests ttytests
 
 all: $(IMAGE)
 
@@ -58,7 +58,10 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 		e2cp $$elf $(IMAGE):/bin/; \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE) || true; \
 	done
-	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE) || true
+	# su must acquire guest root privileges regardless of the build host UID.
+	debugfs -w -R 'sif /bin/su.elf uid 0' $(IMAGE)
+	debugfs -w -R 'sif /bin/su.elf gid 0' $(IMAGE)
+	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE) || true
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE) || true
 
@@ -93,7 +96,7 @@ run: $(IMAGE)
 		-kernel $(KERNEL) -hda $(IMAGE)
 
 # Boot checks run against snapshots so they cannot modify the disk image.
-smoketest alltests nettests netstress filetests diskfaults ttytests: $(IMAGE)
+smoketest alltests nettests netstress filetests diskfaults identitytests ttytests: $(IMAGE)
 	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 debug: $(IMAGE)

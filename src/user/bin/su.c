@@ -23,9 +23,9 @@ int main(int argc, char** argv) {
         print("Password: ");
         char password[128];
         int pos = 0;
-        while(pos < 127) {
+        while (1) {
             char c;
-            read(0, &c, 1);
+            if (read(0, &c, 1) != 1) return 1;
             if (c == '\n') {
                 password[pos] = '\0';
                 print("\n");
@@ -33,6 +33,7 @@ int main(int argc, char** argv) {
             } else if (c == '\b') {
                 if (pos > 0) pos--;
             } else {
+                if (!c || pos == (int)sizeof(password) - 1) return 1;
                 password[pos++] = c;
             }
         }
@@ -43,8 +44,11 @@ int main(int argc, char** argv) {
         }
     }
     
-    setuid(pwd.pw_uid);
-    setgid(pwd.pw_gid);
+    // Changing the group still requires root privileges.
+    if (setgid(pwd.pw_gid) < 0 || setuid(pwd.pw_uid) < 0) {
+        print("su: failed to switch credentials\n");
+        return 1;
+    }
     chdir(pwd.pw_dir);
     
     exec(pwd.pw_shell, "");

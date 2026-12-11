@@ -288,6 +288,7 @@ void syscall_handler(struct registers* regs) {
                 break;
             }
             current_task->gid = arg1;
+            current_task->egid = arg1;
             regs->eax = 0;
             break;
         case 29: // sys_chown

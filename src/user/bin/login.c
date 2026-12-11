@@ -68,8 +68,10 @@ int main(int argc, char** argv) {
                 chown(pwd.pw_dir, pwd.pw_uid, pwd.pw_gid);
                 chdir(pwd.pw_dir);
                 
-                setuid(pwd.pw_uid);
-                setgid(pwd.pw_gid);
+                if (setgid(pwd.pw_gid) < 0 || setuid(pwd.pw_uid) < 0) {
+                    print("login: failed to switch credentials\n");
+                    return 1;
+                }
                 
                 // Execute shell
                 if (exec(pwd.pw_shell, "") < 0) {

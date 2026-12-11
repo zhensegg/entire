@@ -74,7 +74,7 @@ def tty_test(command, image, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
-                                         "ttytests"))
+                                         "identitytests", "ttytests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--timeout", type=float, default=30)
@@ -87,6 +87,7 @@ def main():
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
         "smoketest": ("test_all", "BOOT_SMOKE_OK"),
         "alltests": ("alltests", "ALLTESTS_EXIT status=0"),
+        "identitytests": ("identitytests", "ALLTESTS_EXIT status=0"),
         "ttytests": ("ttytests", "TTYTEST_OK"),
     }[args.test]
 

@@ -5,7 +5,7 @@ int main(int argc, char** argv) {
     (void)argc;
     (void)argv;
     
-    int uid = getuid();
+    int uid = geteuid();
     struct passwd pwd;
     
     if (getpwuid(uid, &pwd) == 0) {

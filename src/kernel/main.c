@@ -82,6 +82,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
     
     int disk_remount = has_boot_option(cmdline, "diskremount");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
+    int identity_suite = has_boot_option(cmdline, "identitytests");
     int tty_suite = has_boot_option(cmdline, "ttytests");
     int file_suite = has_boot_option(cmdline, "filetests");
     int xm_suite = has_boot_option(cmdline, "xmtests");
@@ -139,10 +140,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (disk_remount || disk_faults || tty_suite || file_suite || xm_suite ||
+    if (disk_remount || disk_faults || identity_suite || tty_suite || file_suite || xm_suite ||
         network_suite || has_boot_option(cmdline, "alltests")) {
         serial_write(disk_remount ? "entire: disk remount tests\n" :
                      disk_faults ? "entire: disk fault tests\n" :
+                     identity_suite ? "entire: identity tests\n" :
                      tty_suite ? "entire: console tests\n" :
                      file_suite ? "entire: file tests\n" :
                      xm_suite ? "entire: SIMD exception tests\n" :
@@ -156,6 +158,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
 
         int pid = elf_load(disk_remount ? "/bin/diskremount.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :
+                           identity_suite ? "/bin/identitytests.elf" :
                            tty_suite ? "/bin/ttytests.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            xm_suite ? "/bin/xmtests.elf" :
