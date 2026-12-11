@@ -12,7 +12,7 @@ import tempfile
 
 def provision(package, state):
     if state.exists():
-        if not (state / "entire.img").is_file() or not (state / "root-password.txt").is_file():
+        if not (state / "entire.img").is_file():
             raise RuntimeError(f"Incomplete VM directory: {state}")
         return
 
@@ -64,10 +64,13 @@ def main():
         provision(package, state)
         if args.setup_only:
             return 0
-        print(f"Login as root. The initial password is in {state / 'root-password.txt'}.", flush=True)
+        password_file = state / "root-password.txt"
+        if password_file.is_file():
+            print(f"Login as root. The initial password is in {password_file}.", flush=True)
+        disk = str(state / "entire.img").replace(",", ",,")
         return subprocess.call([
             "qemu-system-i386", "-name", "Zhensegg Entire", "-m", "128",
-            "-kernel", str(package / "kernel.bin"), "-hda", str(state / "entire.img"),
+            "-kernel", str(package / "kernel.bin"), "-drive", f"file={disk},format=raw,if=ide",
             "-device", "e1000,netdev=u0", "-netdev", "user,id=u0",
         ])
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
