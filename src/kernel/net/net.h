@@ -13,12 +13,10 @@
 #define ARP_CACHE_TTL 30           // seconds
 
 #define MAX_UDP_CONN 8
-#define MAX_TCP_CONN 8
 #define ICMP_SLOTS   1
 
 #define UDP_RX_SIZE 8192
 #define TCP_RX_SIZE 8192
-#define TCP_TX_SIZE 8192
 
 #define ETH_P_ARP 0x0806
 #define ETH_P_IP  0x0800
@@ -100,6 +98,16 @@ enum {
     TCP_CLOSING
 };
 
+// Shared by the clone, control and data files of a /net socket.
+struct socket_binding {
+    int refs;
+    int closed;
+    int tcp;
+    int id;
+};
+
+struct socket_binding* tcp_binding(int id);
+int tcp_next_id(int start);
 int  tcp_open(int* id);
 int  tcp_listen(int id, unsigned int port);
 int tcp_try_connect(int id, unsigned int ip, unsigned int port);
@@ -111,7 +119,6 @@ int  tcp_recv(int id, void* data, int len);            // n>0 data, 0 EOF, -1 em
 int  tcp_close(int id);
 void tcp_release(int id);
 int  tcp_peer(int id, unsigned int* ip, unsigned int* port);
-int  tcp_valid(int id);
 int  tcp_rd_ready(int id);          // 1 if a read would not block / EOF reached
 void* tcp_sleep_obj(int id);        // stable address used for sleep_on_io/wake
 

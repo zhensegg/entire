@@ -65,12 +65,45 @@ static int exchange(const char* proto) {
     return 0;
 }
 
+// Keep low IDs occupied while exchange exercises fork, dup2 and pending I/O.
+#define HELD_SOCKETS 300
+static int sockets[HELD_SOCKETS];
+static char listing[16384];
+
+static int socket_table_test(void) {
+    for (int i = 0; i < HELD_SOCKETS; i++) {
+        sockets[i] = open("/net/tcp/ctl");
+        if (sockets[i] < 0) return 1;
+    }
+    char id[24] = {0};
+    int last = sockets[HELD_SOCKETS - 1];
+    if (read(last, id, sizeof(id) - 1) != 7 || strcmp(id, "id=299\n")) return 2;
+    char tiny[2] = {'x', 'y'};
+    if (listdir("/net/tcp", tiny, 1, 0) >= 0 || tiny[0] || tiny[1] != 'y') return 3;
+    if (listdir("/net/tcp", listing, sizeof(listing), 1) < 0) return 4;
+    const char* suffix = "/net/tcp/299/data\n";
+    int n = strlen(listing);
+    if (n <= 2048 || strcmp(listing + n - strlen(suffix), suffix)) return 5;
+
+    char announce[] = "announce 5555";
+    if (write(sockets[17], announce, sizeof(announce) - 1) < 0 ||
+        write(last, announce, sizeof(announce) - 1) >= 0) return 6;
+    if (close(sockets[17]) < 0 || write(last, announce, sizeof(announce) - 1) < 0) return 7;
+    sockets[17] = open("/net/tcp/ctl");
+    if (read(sockets[17], id, sizeof(id) - 1) != 6 || memcmp(id, "id=17\n", 6)) return 8;
+    return 0;
+}
+
 int main(void) {
     int status = exchange("udp");
     if (status) return status;
     print("UDP_ROUNDTRIP_OK\n");
+    status = socket_table_test();
+    if (status) return 30 + status;
     status = exchange("tcp");
     if (status) return 10 + status;
+    for (int i = 0; i < HELD_SOCKETS; i++) close(sockets[i]);
+    print("TCP_TABLE_OK\n");
     print("TCP_ROUNDTRIP_OK\n");
     return 0;
 }

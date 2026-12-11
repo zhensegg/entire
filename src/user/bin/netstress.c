@@ -67,14 +67,64 @@ static int tcp_test(int ring) {
         }
         offset += n;
     }
-    for (int offset = 0; offset < STREAM_BYTES;) {
-        int n = io(ring, URING_OP_WRITE, fd, stream + offset, STREAM_BYTES - offset);
-        if (n <= 0) return 4;
-        offset += n;
-    }
+    if (io(ring, URING_OP_WRITE, fd, stream, STREAM_BYTES) != STREAM_BYTES) return 4;
     char byte;
     if (io(ring, URING_OP_READ, fd, &byte, 1) != 0) return 5;
     close(fd);
+    return 0;
+}
+
+#define CONNECTIONS 32
+#define FLOW_BYTES (32 * 1024 + 37)
+
+static int set_break(unsigned int address) {
+    int result;
+    asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
+    return result;
+}
+
+static int write_under_pressure(int fd) {
+    unsigned int base = set_break(0);
+    unsigned int end = base;
+    // Leave only a few frames for a send queue that needs more than thirty.
+    while (set_break(end + 1024 * 1024) != -1) end += 1024 * 1024;
+    while (set_break(end + 4096) != -1) end += 4096;
+    if (end < base + 4 * 4096 || set_break(end - 4 * 4096) < 0) return -1;
+
+    int prefix = write(fd, stream, 4093);
+    int partial = prefix == 4093 ? write(fd, stream + prefix, STREAM_BYTES - prefix) : -1;
+    if (set_break(base) < 0 || partial <= 0 || partial >= STREAM_BYTES - prefix) return -1;
+    int accepted = prefix + partial;
+    return write(fd, stream + accepted, STREAM_BYTES - accepted) == STREAM_BYTES - accepted ? 0 : -1;
+}
+
+static int concurrent_tcp_test(int ring) {
+    int sockets[CONNECTIONS];
+    for (int i = 0; i < CONNECTIONS; i++) {
+        sockets[i] = connect_socket("tcp");
+        char tag = i;
+        if (sockets[i] < 0 || io(ring, URING_OP_WRITE, sockets[i], &tag, 1) != 1) return 1;
+    }
+    for (int i = 0; i < CONNECTIONS; i++) {
+        char ready;
+        if (io(ring, URING_OP_READ, sockets[i], &ready, 1) != 1 || ready != i) return 2;
+        stream[0] = i;
+        if (write(sockets[i], stream, FLOW_BYTES) != FLOW_BYTES) return 3;
+    }
+    for (int i = 0; i < CONNECTIONS; i++) {
+        char receipt;
+        if (io(ring, URING_OP_READ, sockets[i], &receipt, 1) != 1 || receipt != i + 32) return 4;
+        if (i) close(sockets[i]);
+    }
+    int drain = connect_socket("tcp");
+    if (drain < 0 || io(ring, URING_OP_WRITE, drain, "go", 2) != 2) return 5;
+    // Append across a partially filled page, then drop the last file reference.
+    stream[0] = 0;
+    if (write_under_pressure(drain) < 0 || close(drain) < 0) return 6;
+    // Keep the guest running until the host sees the full stream and its FIN.
+    char receipt;
+    if (io(ring, URING_OP_READ, sockets[0], &receipt, 1) != 1 || receipt != 'D') return 7;
+    close(sockets[0]);
     return 0;
 }
 
@@ -87,6 +137,9 @@ int main(void) {
     status = tcp_test(ring);
     if (status) return 20 + status;
     print("TCP_STRESS_OK\n");
+    status = concurrent_tcp_test(ring);
+    if (status) return 30 + status;
+    print("TCP_CONCURRENT_OK\n");
     uring_free(ring);
     return 0;
 }

@@ -2,7 +2,6 @@
 #define TASK_H
 
 #include "kernel.h"
-#include "net/net.h"
 #include "../memory/memory.h"
 #include "../memory/paging.h"
 #include "gdt.h"
@@ -40,7 +39,8 @@ struct task {
     struct task* znext; // Separate chain link for TASK_ZOMBIE: reusing ->next
                         // would break the scheduler's ring-successor invariant.
     struct fd_node* fd_root;
-    unsigned int socket_fds[MAX_TCP_CONN + MAX_UDP_CONN];
+    unsigned int* socket_fds;
+    unsigned int socket_capacity;
     char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
     int fork_in_progress; // Defer termination and asynchronous writes during the clone.

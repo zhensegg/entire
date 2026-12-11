@@ -3,7 +3,7 @@
 import socket
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 
 
 def receive_exact(conn, size):
@@ -55,7 +55,7 @@ def network_peers(timeout, stress=False):
         for sock in (udp, tcp):
             sock.bind(("127.0.0.1", 15555))
             sock.settimeout(timeout)
-        tcp.listen(1)
+        tcp.listen(32 if stress else 1)
         with ThreadPoolExecutor(2) as pool:
             futures = [pool.submit(udp_stress if stress else udp_exchange, udp),
                        pool.submit(tcp_stress if stress else tcp_exchange, tcp)]
@@ -96,3 +96,30 @@ def tcp_stress(listener):
         if receive_exact(conn, len(pattern)) != pattern:
             raise RuntimeError("TCP echo differed from the original stream")
         conn.shutdown(socket.SHUT_WR)
+
+    # Hold all peers open before releasing the guest to write on any of them.
+    with ExitStack() as stack:
+        peers = {}
+        for _ in range(32):
+            conn = stack.enter_context(listener.accept()[0])
+            conn.settimeout(12)
+            tag = receive_exact(conn, 1)
+            if not tag or tag[0] >= 32 or tag in peers:
+                raise RuntimeError(f"unexpected concurrent TCP tag {tag!r}")
+            peers[tag] = conn
+        for tag, conn in peers.items():
+            conn.sendall(tag)
+        size = 32 * 1024 + 37
+        for tag, conn in peers.items():
+            if receive_exact(conn, size) != tag + pattern[1:size]:
+                raise RuntimeError(f"corrupt TCP stream for peer {tag[0]}")
+        for tag, conn in peers.items():
+            conn.sendall(bytes([tag[0] + 32]))
+
+        drain = stack.enter_context(listener.accept()[0])
+        drain.settimeout(12)
+        if receive_exact(drain, 2) != b"go" or receive_exact(drain, len(pattern)) != pattern:
+            raise RuntimeError("TCP close discarded queued bytes")
+        if drain.recv(1):
+            raise RuntimeError("expected EOF after the queued data")
+        peers[b"\x00"].sendall(b"D")

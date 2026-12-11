@@ -123,6 +123,7 @@ static struct mount_point mount_points[MAX_MOUNT_POINTS];
 
 static struct fs_driver fat32_fs_driver;
 extern struct fs_driver ext2_fs_driver;
+extern struct fs_driver netfs_fs_driver;
 static int disk_fs_busy;
 static struct task* disk_fs_owner;
 static unsigned int disk_fs_depth;
@@ -367,6 +368,21 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     return 0;
 }
 
+static int reserve_socket_fds(struct task* task, unsigned int needed) {
+    if (needed <= task->socket_capacity) return 0;
+    unsigned int count = task->socket_capacity ? task->socket_capacity : 16;
+    while (count < needed) count *= 2;
+    unsigned int* counts = kmalloc(count * sizeof(*counts));
+    if (!counts) return -1;
+    unsigned int old = task->socket_capacity;
+    if (old) memcpy(counts, task->socket_fds, old * sizeof(*counts));
+    memset(counts + old, 0, (count - old) * sizeof(*counts));
+    kfree(task->socket_fds);
+    task->socket_fds = counts;
+    task->socket_capacity = count;
+    return 0;
+}
+
 int fs_open(const char* path) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
@@ -396,6 +412,12 @@ int fs_open(const char* path) {
             take_fd(current_task, fd);
             irq_restore(irq_flags);
             kfree(file);
+            return -1;
+        }
+        if (reserve_socket_fds(current_task, key) < 0) {
+            take_fd(current_task, fd);
+            put_file(file);
+            irq_restore(irq_flags);
             return -1;
         }
         file->socket_key = key;
@@ -518,11 +540,17 @@ static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
 
 int fs_init_task_files(struct task* task, const struct task* parent) {
     task->fd_root = NULL;
-    memset(task->socket_fds, 0, sizeof(task->socket_fds));
+    task->socket_fds = NULL;
+    task->socket_capacity = 0;
     if (!parent || !parent->fd_root) return 0;
     task->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT);
     if (!task->fd_root) return -1;
-    memcpy(task->socket_fds, parent->socket_fds, sizeof(task->socket_fds));
+    if (reserve_socket_fds(task, parent->socket_capacity) < 0) {
+        fs_close_task_files(task);
+        return -1;
+    }
+    if (parent->socket_capacity)
+        memcpy(task->socket_fds, parent->socket_fds, parent->socket_capacity * sizeof(*task->socket_fds));
     return 0;
 }
 
@@ -530,7 +558,9 @@ void fs_close_task_files(struct task* task) {
     unsigned int flags = irq_save();
     struct fd_node* root = task->fd_root;
     task->fd_root = NULL;
-    memset(task->socket_fds, 0, sizeof(task->socket_fds));
+    kfree(task->socket_fds);
+    task->socket_fds = NULL;
+    task->socket_capacity = 0;
     irq_restore(flags);
     free_fd_tree(root, FD_ROOT_SHIFT);
 }
@@ -607,7 +637,7 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         if (strlen(dev) < output_size) strcpy(output, dev);
     }
     
-    if (driver == &ext2_fs_driver) {
+    if (driver == &ext2_fs_driver || driver == &netfs_fs_driver) {
         unsigned int prefix = strlen(output);
         int result = FS_CALL(driver, driver->list_dir(rel_path, output + prefix,
                                                     output_size - prefix, detailed));
