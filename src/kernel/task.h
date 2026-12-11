@@ -2,6 +2,7 @@
 #define TASK_H
 
 #include "kernel.h"
+#include "net/net.h"
 #include "../memory/memory.h"
 #include "../memory/paging.h"
 #include "gdt.h"
@@ -23,7 +24,7 @@ typedef enum {
 #define FPU_STATE_SIZE 512
 #define FPU_STATE_ALIGN 16
 
-struct fd_block;
+struct fd_node;
 
 struct task {
     unsigned int id;
@@ -38,7 +39,8 @@ struct task {
     struct task* next;
     struct task* znext; // Separate chain link for TASK_ZOMBIE: reusing ->next
                         // would break the scheduler's ring-successor invariant.
-    struct fd_block* fd_blocks;
+    struct fd_node* fd_root;
+    unsigned int socket_fds[MAX_TCP_CONN + MAX_UDP_CONN];
     char cwd[FS_PATH_MAX];
     unsigned int pending_signals;
     int fork_in_progress; // Defer termination and asynchronous writes during the clone.

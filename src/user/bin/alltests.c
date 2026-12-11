@@ -128,6 +128,48 @@ static void test_fd_growth(void) {
     check(reused, "fd/reuse-lowest", "open skipped a free slot in an existing block");
 }
 
+static int exercise_many_fds(void) {
+    enum { COUNT = 4096, FIRST_HOLE = 1024, END_HOLE = 2048 };
+    int first = open("/dev/null");
+    if (first < 0 || first >= FIRST_HOLE) return 1;
+    for (int i = 1; i < COUNT; i++) {
+        if (open("/dev/null") != first + i) return 2;
+    }
+
+    // Visit every open description in a permutation, including those near
+    // the end of the dense range. The sparse alias must survive pruning.
+    int high = __INT_MAX__;
+    if (dup2(first, high) != high) return 3;
+    for (int i = 0; i < COUNT; i++) {
+        int fd = first + ((i * 2053) & (COUNT - 1));
+        if (write(fd, "x", 1) != 1) return 4;
+    }
+
+    for (int fd = END_HOLE - 1; fd >= FIRST_HOLE; fd--) {
+        if (close(fd) < 0) return 5;
+    }
+    int child = fork();
+    if (child == 0) {
+        if (close(first) < 0 || open("/dev/null") != first) exit(1);
+        for (int fd = FIRST_HOLE; fd < END_HOLE; fd++) {
+            if (open("/dev/null") != fd) exit(2);
+        }
+        exit(open("/dev/null") == first + COUNT && write(high, "x", 1) == 1 ? 0 : 3);
+    }
+    if (child < 0 || wait(child) != 0) return 6;
+    if (close(FIRST_HOLE) != -1 || write(first, "x", 1) != 1) return 7;
+    int ends[2];
+    if (pipe(ends) < 0 || ends[0] != FIRST_HOLE || ends[1] != FIRST_HOLE + 1) return 8;
+    return close(high) == 0 && close(high) == -1 ? 0 : 9;
+}
+
+static void test_many_fds(void) {
+    int worker = fork();
+    if (worker == 0) exit(exercise_many_fds());
+    check(worker > 0 && wait(worker) == 0, "fd/4096-open",
+          "lookup, lowest free slot or inheritance failed with 4096 independent opens");
+}
+
 static void test_sparse_fd(void) {
     int fd = open("/message.txt");
     int null_fd = open("/dev/null");
@@ -832,6 +874,32 @@ static void test_fork_at_limit(unsigned int base, int alternate_stack) {
           "the first successful fork could not return safely to both callers");
 }
 
+static void test_fd_at_limit(unsigned int base) {
+    int runner = fork();
+    if (runner == 0) {
+        int ends[2];
+        if (pipe(ends) < 0 || set_test_break(base) != (int)base) exit(1);
+        unsigned int top = base;
+        while (set_test_break(top + PAGE_SIZE) != -1) top += PAGE_SIZE;
+
+        // Exhaust the remaining kernel heap with sparse aliases. A failed
+        // expansion must leave both the old slots and the refcounts intact.
+        int fd = 1024;
+        while (fd < 1024 * 1024 && dup2(ends[0], fd) == fd) fd += 1024;
+        if (fd == 1024 * 1024 || close(fd) != -1) exit(2);
+        if (set_test_break(base) != (int)base || dup2(ends[0], fd) != fd) exit(3);
+        char byte;
+        if (write(ends[1], "x", 1) != 1 || read(fd, &byte, 1) != 1 || byte != 'x') exit(4);
+        for (; fd >= 1024; fd -= 1024) {
+            if (close(fd) < 0) exit(5);
+        }
+        close(ends[0]);
+        exit(write(ends[1], "x", 1) == -1 ? 0 : 6);
+    }
+    check(runner > 0 && wait(runner) == 0, "fd/oom-recovery",
+          "failed descriptor growth leaked a reader or prevented reuse");
+}
+
 static void test_memory_pressure(void) {
     enum { CHUNK = 4 * 1024 * 1024, HEADROOM = 1024 * 1024 };
     struct system_info info;
@@ -867,6 +935,7 @@ static void test_memory_pressure(void) {
     check(pid > 0 && wait(pid) == 0 && *(volatile char*)base == 0,
           "fork/cow-under-pressure", "fork needed a full second heap or failed to isolate a write");
 
+    test_fd_at_limit(base);
     test_fork_at_limit(base, 0);
     test_fork_at_limit(base, 1);
 
@@ -1118,6 +1187,7 @@ int main(int argc, char** argv) {
     run_utility("/bin/cat.elf", "cat /etc/passwd", "util/cat");
     test_zombies_reaped();
     test_privileges_negative();
+    test_many_fds();
 
     print("=== done: ");
     int v = passed, n = 0;

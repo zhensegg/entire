@@ -8,6 +8,7 @@
 
 struct fs_file {
     int refcount;
+    unsigned int socket_key; // One-based netfs binding, zero for other files.
     char path[FS_PATH_MAX];
     unsigned int offset;
     struct fs_driver* driver;
@@ -24,79 +25,98 @@ static void put_file(struct fs_file* file) {
     kfree(file);
 }
 
-// Keep blocks in descriptor order. A high dup2 target needs only one block.
-#define FD_BLOCK_SIZE 32u
+// A signed descriptor has 31 usable bits. Consume five at a time, with
+// only two legal children at the root. Allocate paths only for occupied fds.
+#define FD_ROOT_SHIFT 30
+#define FD_BITS 5
+#define FD_FANOUT (1u << FD_BITS)
+#define FD_MASK (FD_FANOUT - 1)
 
-struct fd_block {
-    struct fd_block* next;
-    unsigned int base;
-    unsigned int occupied;
-    struct fs_file* files[FD_BLOCK_SIZE];
+struct fd_node {
+    unsigned int used;
+    unsigned int full; // Set for an occupied leaf slot or a full child subtree.
+    union {
+        struct fd_node* children[FD_FANOUT];
+        struct fs_file* files[FD_FANOUT];
+    };
 };
 
-static struct fd_block** fd_block_link(struct task* task, unsigned int base) {
-    struct fd_block** link = &task->fd_blocks;
-    while (*link && (*link)->base < base) link = &(*link)->next;
-    return link;
-}
-
 static int lowest_free_fd(const struct task* task) {
-    unsigned int base = 0;
-    for (const struct fd_block* block = task->fd_blocks;
-         block && block->base == base; block = block->next) {
-        if (block->occupied != ~0u) return base + __builtin_ctz(~block->occupied);
-        base += FD_BLOCK_SIZE;
+    const struct fd_node* node = task->fd_root;
+    unsigned int fd = 0;
+    for (int shift = FD_ROOT_SHIFT; node; shift -= FD_BITS) {
+        unsigned int available = ~node->full;
+        if (shift == FD_ROOT_SHIFT) available &= 3u;
+        if (!available) return -1;
+        unsigned int slot = __builtin_ctz(available);
+        fd |= slot << shift;
+        if (!shift) break;
+        node = node->children[slot];
     }
-    return base <= __INT_MAX__ ? (int)base : -1;
+    return fd;
 }
 
 static struct fs_file* file_for_fd(int fd) {
     if (fd < 0) return NULL;
-    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
-    struct fd_block* block = *fd_block_link(current_task, base);
-    if (!block || block->base != base) return NULL;
-    return block->files[fd - base];
+    struct fd_node* node = current_task->fd_root;
+    for (int shift = FD_ROOT_SHIFT; node && shift; shift -= FD_BITS)
+        node = node->children[((unsigned int)fd >> shift) & FD_MASK];
+    return node ? node->files[fd & FD_MASK] : NULL;
 }
 
-// The caller owns a file reference. Successful installation transfers it to
-// the descriptor and drops any replaced reference with interrupts disabled.
-static int install_fd(struct task* task, int fd, struct fs_file* file) {
-    if (fd < 0) return -1;
-    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
-    struct fd_block** link = fd_block_link(task, base);
-    struct fd_block* block = *link;
-    if (!block || block->base != base) {
-        block = kmalloc(sizeof(*block));
-        if (!block) return -1;
-        *block = (struct fd_block){ .next = *link, .base = base };
-        *link = block;
+// Replace one slot and return its old reference. NULL removes a slot.
+// On allocation failure, unwind any empty nodes created for this path.
+static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
+                        struct fs_file* file, struct fs_file** old) {
+    struct fd_node* node = *link;
+    if (!node) {
+        if (!file) return -1;
+        node = kmalloc(sizeof(*node));
+        if (!node) return -1;
+        *node = (struct fd_node){0};
+        *link = node;
     }
-    unsigned int index = fd - base;
-    struct fs_file* replaced = block->files[index];
-    block->files[index] = file;
-    block->occupied |= 1u << index;
-    if (replaced) put_file(replaced);
+
+    unsigned int slot = (fd >> shift) & FD_MASK;
+    unsigned int bit = 1u << slot;
+    int result = 0;
+    if (shift) {
+        struct fd_node** child = &node->children[slot];
+        int existed = *child != NULL;
+        result = replace_slot(child, fd, shift - FD_BITS, file, old);
+        node->used += (*child != NULL) - existed;
+        if (*child && (*child)->full == ~0u) node->full |= bit;
+        else node->full &= ~bit;
+    } else {
+        *old = node->files[slot];
+        node->files[slot] = file;
+        node->used += (file != NULL) - (*old != NULL);
+        if (file) node->full |= bit;
+        else node->full &= ~bit;
+    }
+    if (!node->used) {
+        *link = NULL;
+        kfree(node);
+    }
+    return result;
+}
+
+static int install_fd(struct task* task, int fd, struct fs_file* file) {
+    struct fs_file* old = NULL;
+    if (fd < 0 || replace_slot(&task->fd_root, fd, FD_ROOT_SHIFT, file, &old) < 0) return -1;
+    if (file->socket_key) task->socket_fds[file->socket_key - 1]++;
+    if (old) {
+        if (old->socket_key) task->socket_fds[old->socket_key - 1]--;
+        put_file(old);
+    }
     return 0;
 }
 
-// Detach first, so closing the file cannot observe a stale descriptor.
 static struct fs_file* take_fd(struct task* task, int fd) {
-    if (fd < 0) return NULL;
-    unsigned int base = (unsigned int)fd & ~(FD_BLOCK_SIZE - 1);
-    struct fd_block** link = fd_block_link(task, base);
-    struct fd_block* block = *link;
-    if (!block || block->base != base) return NULL;
-    unsigned int index = fd - base;
-    struct fs_file* file = block->files[index];
-    if (!file) return NULL;
-
-    block->files[index] = NULL;
-    block->occupied &= ~(1u << index);
-    if (!block->occupied) {
-        *link = block->next;
-        kfree(block);
-    }
-    return file;
+    struct fs_file* old = NULL;
+    if (fd >= 0) replace_slot(&task->fd_root, fd, FD_ROOT_SHIFT, NULL, &old);
+    if (old && old->socket_key) task->socket_fds[old->socket_key - 1]--;
+    return old;
 }
 
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
@@ -347,15 +367,6 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     return 0;
 }
 
-int fs_has_file_state(const void* state) {
-    for (const struct fd_block* block = current_task->fd_blocks; block; block = block->next) {
-        for (unsigned int bits = block->occupied; bits; bits &= bits - 1) {
-            if (block->files[__builtin_ctz(bits)]->internal_data == state) return 1;
-        }
-    }
-    return 0;
-}
-
 int fs_open(const char* path) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
@@ -379,11 +390,16 @@ int fs_open(const char* path) {
         kfree(file);
         return -1;
     }
-    if (driver->bind_file && driver->bind_file(file->path, &file->internal_data) < 0) {
-        take_fd(current_task, fd);
-        irq_restore(irq_flags);
-        kfree(file);
-        return -1;
+    if (driver->bind_file) {
+        int key = driver->bind_file(file->path, &file->internal_data);
+        if (key < 0) {
+            take_fd(current_task, fd);
+            irq_restore(irq_flags);
+            kfree(file);
+            return -1;
+        }
+        file->socket_key = key;
+        if (key) current_task->socket_fds[key - 1]++;
     }
     irq_restore(irq_flags);
     return fd;
@@ -463,48 +479,60 @@ void fs_release_file(struct fs_file* file) {
     irq_restore(flags);
 }
 
-int fs_init_task_files(struct task* task, const struct task* parent) {
-    task->fd_blocks = NULL;
-    if (!parent) return 0;
-
-    // The parent is the calling task. It cannot change its own descriptor
-    // table here, though other tasks can drop references to shared files.
-    struct fd_block** link = &task->fd_blocks;
-    for (const struct fd_block* source = parent->fd_blocks; source; source = source->next) {
-        struct fd_block* block = kmalloc(sizeof(*block));
-        if (!block) {
-            fs_close_task_files(task);
-            return -1;
-        }
-        *block = *source;
-        block->next = NULL;
-
+static void free_fd_tree(struct fd_node* node, int shift) {
+    if (!node) return;
+    if (shift) {
+        for (unsigned int i = 0; i < FD_FANOUT; i++)
+            free_fd_tree(node->children[i], shift - FD_BITS);
+    } else {
         unsigned int flags = irq_save();
-        for (unsigned int bits = block->occupied; bits; bits &= bits - 1)
-            block->files[__builtin_ctz(bits)]->refcount++;
+        for (unsigned int bits = node->full; bits; bits &= bits - 1)
+            put_file(node->files[__builtin_ctz(bits)]);
         irq_restore(flags);
-
-        *link = block;
-        link = &block->next;
     }
+    kfree(node);
+}
+
+static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
+    struct fd_node* copy = kmalloc(sizeof(*copy));
+    if (!copy) return NULL;
+    *copy = *source;
+    if (shift) {
+        memset(copy->children, 0, sizeof(copy->children));
+        for (unsigned int i = 0; i < FD_FANOUT; i++) {
+            if (!source->children[i]) continue;
+            copy->children[i] = copy_fd_tree(source->children[i], shift - FD_BITS);
+            if (!copy->children[i]) {
+                free_fd_tree(copy, shift);
+                return NULL;
+            }
+        }
+    } else {
+        unsigned int flags = irq_save();
+        for (unsigned int bits = copy->full; bits; bits &= bits - 1)
+            copy->files[__builtin_ctz(bits)]->refcount++;
+        irq_restore(flags);
+    }
+    return copy;
+}
+
+int fs_init_task_files(struct task* task, const struct task* parent) {
+    task->fd_root = NULL;
+    memset(task->socket_fds, 0, sizeof(task->socket_fds));
+    if (!parent || !parent->fd_root) return 0;
+    task->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT);
+    if (!task->fd_root) return -1;
+    memcpy(task->socket_fds, parent->socket_fds, sizeof(task->socket_fds));
     return 0;
 }
 
 void fs_close_task_files(struct task* task) {
     unsigned int flags = irq_save();
-    struct fd_block* block = task->fd_blocks;
-    task->fd_blocks = NULL;
+    struct fd_node* root = task->fd_root;
+    task->fd_root = NULL;
+    memset(task->socket_fds, 0, sizeof(task->socket_fds));
     irq_restore(flags);
-
-    while (block) {
-        struct fd_block* next = block->next;
-        flags = irq_save();
-        for (unsigned int bits = block->occupied; bits; bits &= bits - 1)
-            put_file(block->files[__builtin_ctz(bits)]);
-        irq_restore(flags);
-        kfree(block);
-        block = next;
-    }
+    free_fd_tree(root, FD_ROOT_SHIFT);
 }
 
 int fs_close(int fd) {

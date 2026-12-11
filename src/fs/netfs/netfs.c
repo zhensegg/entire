@@ -93,6 +93,10 @@ static unsigned int parse_num(const char** p) {
 
 // ---- open ----
 
+static unsigned int binding_index(const struct socket_binding* socket) {
+    return socket->tcp ? socket->id : MAX_TCP_CONN + socket->id;
+}
+
 static int netfs_bind(char* path, void** state) {
     if (!netfs_enabled) return -1;
     if (!strcmp(path, "eth0/status") || !strcmp(path, "arp") || !strcmp(path, "icmp/ctl")) return 0;
@@ -111,11 +115,11 @@ static int netfs_bind(char* path, void** state) {
         if (!strcmp(proto, "tcp") && id < MAX_TCP_CONN) socket = &tcp_bindings[id];
         else if (!strcmp(proto, "udp") && id < MAX_UDP_CONN) socket = &udp_bindings[id];
         else return -1;
-        if (!socket->refs || socket->closed || !fs_has_file_state(socket)) return -1;
+        if (!socket->refs || socket->closed || !current_task->socket_fds[binding_index(socket)]) return -1;
     }
     socket->refs++;
     *state = socket;
-    return 0;
+    return 1 + binding_index(socket);
 }
 
 static int netfs_close(unsigned int offset, void* state, int mode) {
