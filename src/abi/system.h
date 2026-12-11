@@ -1,7 +1,7 @@
 #ifndef ABI_SYSTEM_H
 #define ABI_SYSTEM_H
 
-#define ENTIRE_VERSION "0.7"
+#define ENTIRE_VERSION "1.0.0"
 
 struct system_info {
     unsigned int uptime_seconds;
