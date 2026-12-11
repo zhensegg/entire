@@ -134,7 +134,7 @@ static void copy_page(void* dest, const void* src) {
     asm volatile("rep movsl" : "+D"(dest), "+S"(src), "+c"(words) :: "memory");
 }
 
-unsigned int* clone_address_space(unsigned int* current_pd,
+unsigned int* clone_address_space(unsigned int* current_pd, unsigned int user_sp,
                                   const volatile unsigned int* pending_signals) {
     if (*pending_signals) return NULL;
     unsigned int* new_pd = create_address_space();
@@ -151,11 +151,26 @@ unsigned int* clone_address_space(unsigned int* current_pd,
         for (unsigned int j = 0; j < 1024; j++) {
             unsigned int entry = parent_pt[j];
             if (!(entry & PAGE_PRESENT)) continue;
+            unsigned int address = (i << 22) | (j << 12);
+            // Both callers need writable stacks as soon as fork returns.
+            // Include the live stack pointer if the program switched stacks.
+            int stack_page = address >= USER_STACK_BASE ||
+                             address == (user_sp & ~(PAGE_SIZE - 1)) ||
+                             address == ((user_sp - 1) & ~(PAGE_SIZE - 1));
+            if (stack_page && (entry & (PAGE_WRITE | PAGE_COW))) {
+                if ((entry & PAGE_COW) && vmm_resolve_cow(current_pd, address) < 0) goto discard;
+                entry = parent_pt[j];
+                void* page = pmm_alloc_page();
+                if (!page) goto discard;
+                copy_page(page, pmm_address(entry & ~0xfffu));
+                new_pt[j] = pmm_physical(page) | (entry & 0xfffu);
+                continue;
+            }
+
             pmm_retain_page(pmm_address(entry & ~0xfffu));
             if (entry & PAGE_WRITE) {
                 entry = (entry & ~PAGE_WRITE) | PAGE_COW;
                 parent_pt[j] = entry;
-                unsigned int address = (i << 22) | (j << 12);
                 asm volatile("invlpg (%0)" :: "r"(address) : "memory");
             }
             new_pt[j] = entry;

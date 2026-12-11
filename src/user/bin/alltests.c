@@ -791,6 +791,47 @@ static void test_orphan_memory(unsigned int base, unsigned int peak) {
     check(recovered, "process/orphan-memory", "orphan exits left pages unreclaimed");
 }
 
+// Enter fork on a page boundary. Test both a local above ESP and the
+// first push below ESP before switching back to the regular stack.
+static int fork_on_stack_boundary(unsigned int sp) {
+    int pid;
+    asm volatile("xchgl %%esp, %1\n\t"
+                 "int $0x80\n\t"
+                 "movl %%eax, (%%esp)\n\t"
+                 "pushl %%eax\n\t"
+                 "addl $4, %%esp\n\t"
+                 "xchgl %%esp, %1"
+                 : "=a"(pid), "+&r"(sp) : "0"(18) : "cc", "memory");
+    return pid;
+}
+
+// The parent keeps most RAM mapped. Give the worker a small address space
+// so that even a large guest can exercise each allocation boundary in fork.
+static void test_fork_at_limit(unsigned int base, int alternate_stack) {
+    int runner = fork();
+    if (runner == 0) {
+        if (set_test_break(base) != (int)base) exit(1);
+        unsigned int bottom = base + (alternate_stack ? 2 * PAGE_SIZE : 0);
+        if (set_test_break(bottom) != (int)bottom) exit(1);
+        unsigned int top = bottom;
+        while (set_test_break(top + PAGE_SIZE) != -1) top += PAGE_SIZE;
+
+        // Release one frame per attempt. The first successful fork must
+        // let both callers store its result on their own stacks.
+        for (int i = 0; i < 32 && top > bottom; i++) {
+            int result = alternate_stack ? fork_on_stack_boundary(base + PAGE_SIZE) : fork();
+            if (result == 0) exit(42);
+            if (result > 0) exit(wait(result) == 42 ? 0 : 2);
+            top -= PAGE_SIZE;
+            if (set_test_break(top) != (int)top) exit(3);
+        }
+        exit(4);
+    }
+    check(runner > 0 && wait(runner) == 0,
+          alternate_stack ? "fork/alternate-stack-at-limit" : "fork/return-at-limit",
+          "the first successful fork could not return safely to both callers");
+}
+
 static void test_memory_pressure(void) {
     enum { CHUNK = 4 * 1024 * 1024, HEADROOM = 1024 * 1024 };
     struct system_info info;
@@ -817,11 +858,17 @@ static void test_memory_pressure(void) {
     if (end > base && set_test_break(end - HEADROOM) == (int)(end - HEADROOM)) pid = fork();
     if (pid == 0) {
         *(volatile char*)base = 'c';
+        // Remove the identity-address coincidence between the inherited heap
+        // and high physical frames before the loader walks its page tables.
+        if (set_test_break(base) != (int)base) exit(2);
         exec("/bin/echo.elf", "echo cow");
         exit(1);
     }
     check(pid > 0 && wait(pid) == 0 && *(volatile char*)base == 0,
           "fork/cow-under-pressure", "fork needed a full second heap or failed to isolate a write");
+
+    test_fork_at_limit(base, 0);
+    test_fork_at_limit(base, 1);
 
     pid = fork();
     if (pid == 0) {

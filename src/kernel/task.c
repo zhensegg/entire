@@ -610,7 +610,8 @@ int task_fork(const struct registers* regs, int foreground) {
     struct task* child = kmalloc(sizeof(*child));
     int files_ready = child && fs_init_task_files(child, parent) == 0;
     void* stack = files_ready ? allocate_kernel_stack() : NULL;
-    unsigned int* new_pd = stack ? clone_address_space(parent->page_dir, &parent->pending_signals) : NULL;
+    unsigned int* new_pd = stack ? clone_address_space(parent->page_dir, regs->useresp,
+                                                       &parent->pending_signals) : NULL;
     asm volatile("cli" ::: "memory");
     if (!new_pd || termination_signal(parent)) {
         asm volatile("sti" ::: "memory");

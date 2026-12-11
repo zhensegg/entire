@@ -18,7 +18,7 @@ static int valid_elf_header(const Elf32_Ehdr* header) {
 static int prepare_pages(unsigned int* pd, unsigned int start, unsigned int end) {
     for (unsigned int addr = start & ~(PAGE_SIZE - 1); addr < end; addr += PAGE_SIZE) {
         if (pd[addr >> 22] & PAGE_PRESENT) {
-            unsigned int* table = (unsigned int*)(pd[addr >> 22] & ~0xfffu);
+            unsigned int* table = pmm_address(pd[addr >> 22] & ~0xfffu);
             if (table[(addr >> 12) & 1023] & PAGE_PRESENT) continue;
         }
         void* page = pmm_alloc_page();

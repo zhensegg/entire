@@ -40,7 +40,7 @@ void paging_init(void);
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 unsigned int* create_address_space(void);
-unsigned int* clone_address_space(unsigned int* current_pd,
+unsigned int* clone_address_space(unsigned int* current_pd, unsigned int user_sp,
                                   const volatile unsigned int* pending_signals);
 int vmm_resolve_cow(unsigned int* pd, unsigned int address);
 void destroy_address_space(unsigned int* pd);
