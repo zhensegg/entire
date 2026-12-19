@@ -77,7 +77,7 @@ def main():
                                          "identitytests", "ttytests", "longmode", "xmtests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
-    parser.add_argument("--arch", choices=("i386", "x86_64"), default="i386")
+    parser.add_argument("--arch", choices=("i386", "x86_64"), default="x86_64")
     parser.add_argument("--timeout", type=float, help="timeout in seconds (default: 30, or 240 for identitytests)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()

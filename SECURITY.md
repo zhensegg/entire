@@ -1,7 +1,7 @@
 # Security policy
 
 Zhensegg Entire is an experimental x86 operating system. The v1.0 release
-targets 32-bit x86 in QEMU. The x86-64 port is under development. Include
+targets 32-bit x86 in QEMU. Source builds now default to x86-64. Include
 the target architecture and accelerator when reporting a test result.
 Reports against the latest release and the current `main` branch are welcome.
 

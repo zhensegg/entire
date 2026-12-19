@@ -1,7 +1,7 @@
 # Makefile for Entire
 .DEFAULT_GOAL := all
 
-ARCH ?= i386
+ARCH ?= x86_64
 
 ifeq ($(ARCH),i386)
 TARGET_CPU := i686
@@ -104,7 +104,7 @@ run: $(IMAGE)
 
 # Boot checks run against snapshots so they cannot modify the disk image.
 $(QEMU_TESTS): $(IMAGE)
-	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
+	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --arch i386
 
 debug: $(IMAGE)
 	qemu-system-i386 -s -S $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
@@ -171,6 +171,18 @@ check: longmode smoketest
 endif
 
 all: $(IMAGE)
+
+.PHONY: release release-check
+ifeq ($(ARCH),x86_64)
+release:
+	$(PYTHON) tools/release.py
+
+release-check: release
+	$(PYTHON) tools/check-release.py
+else
+release release-check:
+	@echo "The QEMU distribution requires ARCH=x86_64." >&2; exit 1
+endif
 
 .DELETE_ON_ERROR:
 $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py tools/check-image.py Makefile

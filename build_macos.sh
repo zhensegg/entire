@@ -18,7 +18,7 @@ case "$1" in
     test)
         make smoketest
         ;;
-    xmtests|alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests|toolchain-check)
+    release|release-check|longmode|xmtests|alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests|toolchain-check)
         make "$1"
         ;;
     clean)

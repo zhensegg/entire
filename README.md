@@ -5,76 +5,72 @@
 <h1 align="center">Zhensegg Entire</h1>
 
 <p align="center">
-  An x86 operating system built around its own kernel, drivers, and user space.
+  An x86-64 operating system built around its own kernel, drivers, and user space.
 </p>
 
-Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
+Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
 
 ## Inside Entire
 
 | Subsystem | What it does |
 | --- | --- |
-| **Kernel and user space** | Multiboot entry, x86 paging, user-mode ELF execution, preemptive scheduling, and an `int 0x80` syscall interface. The shell supports pipelines and background jobs. |
+| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and an `int 0x80` syscall interface. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2 and FAT32 support reads and writes over ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
 | **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
 
-Download the QEMU package from [GitHub Releases](https://github.com/zhensegg/entire/releases)
-and follow its [quick-start guide](docs/qemu-release.md) to start without a cross-compiler.
+The default target is x86-64. For a prebuilt package, use the guide bundled
+with your [release](https://github.com/zhensegg/entire/releases). The original
+v1.0.0 package targets i386. Keep its VM separate from x86-64 disks.
 
 ### Build from source
 
-The macOS build uses Homebrew and Python 3.
+On macOS with Homebrew, run
 
 ```sh
-brew install i686-elf-gcc i686-elf-binutils e2fsprogs e2tools mtools python qemu
+brew install x86_64-elf-gcc x86_64-elf-binutils e2fsprogs e2tools mtools python qemu
 ./build_macos.sh all
 ./build_macos.sh run
 ```
 
-The build produces `build/kernel.bin` and `build/entire.img`. At the QEMU login prompt,
-use `root` and the initial password in `build/root-password.txt`. The build generates
-a new initial password each time it creates an image. Keep the password file private.
+On Linux, use `make` and `make run` with the `x86_64-linux-gnu-` toolchain,
+Python 3, QEMU, e2fsprogs and e2tools on PATH. Set `CROSS_COMPILE` to select
+another toolchain prefix.
+
+The build places `kernel.bin`, `kernel.elf` (debug symbols) and `entire.img`
+in `build-x86_64/`. Log in as `root` with the initial password from
+`build-x86_64/root-password.txt`. Keep that file private. Rebuilding the
+image replaces its contents and generates a new password. Back up your VM
+before rebuilding.
 
 Use `useradd <name>` to create an account and `passwd` to change your password.
 `exit` ends the console session and returns to the login prompt.
-New images store password verifiers in root-only `/etc/shadow`. Back up legacy disk
-images before rebuilding, create accounts in the new image, and copy user data across.
-Rebuilding over an existing image replaces its contents.
 
-### x86-64 port
+The legacy build is available with `make ARCH=i386 run` or
+`ARCH=i386 ./build_macos.sh run`. It uses the i686 toolchain and the separate
+`build/` directory.
 
-The x86-64 build boots from a separate Ext2 image. It loads static ELF64
-programs through the VFS, starting with `/bin/login.elf` and the user's shell.
-Both architectures share the filesystem drivers, pipes, IPv4 stack and
-`uring` workers. The default build still targets i386.
+### Build the QEMU distribution
 
-```sh
-brew install x86_64-elf-gcc x86_64-elf-binutils e2fsprogs e2tools mtools python qemu
-ARCH=x86_64 ./build_macos.sh check
-ARCH=x86_64 ./build_macos.sh run
-```
+Run `make release` or `./build_macos.sh release` to create
+`dist/zhensegg-entire-x86_64-qemu.tar.gz` and `dist/SHA256SUMS`. Packaging
+builds a fresh Ext2 template with root locked. The [release launcher](docs/qemu-release.md)
+creates a private VM and a unique password on first use.
 
-Sign in as `root` in the QEMU window using the initial password in
-`build-x86_64/root-password.txt`. Keep `kernel.bin` and `entire.img` from the
-same architecture together. The matching `kernel.elf` contains debug symbols.
-
-On Linux, use `make ARCH=x86_64 check` with the `x86_64-linux-gnu-`
-toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
-
-The check boots QEMU with 128 MiB, 16 MiB and 5 GiB of RAM. It covers page
-protection, copy-on-write, preemption, x87/SSE state, Ring 3, `fork`, `exec`,
-`wait`, signals and a timed pipe read through `uring`. The small guest tests
-allocation failures. The large guest must access physical memory above 4 GiB.
-For one 128 MiB run, use `make ARCH=x86_64 longmode`.
-
-Prefix any test below with `ARCH=x86_64` to exercise the 64-bit build.
-For example, `ARCH=x86_64 ./build_macos.sh filetests` attaches a temporary
-FAT32 disk alongside the Ext2 root image.
+Run `make release-check` to build, verify and unpack the archive, then boot
+it twice in QEMU. This checks login, `fetch`, a shell pipeline, logout and
+file persistence between launches.
 
 ## Verify the system
+
+Run `make check` or `./build_macos.sh check` to boot QEMU with 128 MiB,
+16 MiB and 5 GiB of RAM. This covers page protection, copy-on-write,
+preemption, x87/SSE state, Ring 3, `fork`, `exec`, `wait`, signals and a
+timed pipe read through `uring`. The small guest tests allocation failures.
+The large guest must access physical memory above 4 GiB. For one 128 MiB
+run, use `make longmode`.
 
 The headless QEMU tests use disk snapshots and report failures through their exit status.
 

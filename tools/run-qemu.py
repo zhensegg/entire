@@ -1,4 +1,4 @@
-"""Prepare and run the Zhensegg Entire QEMU release image."""
+"""Prepare and run the Zhensegg Entire x86-64 QEMU release image."""
 
 import argparse
 import os
@@ -9,11 +9,18 @@ import subprocess
 import sys
 import tempfile
 
+QEMU = "qemu-system-x86_64"
+STATE_DIR = "vm-x86_64"
+
 
 def provision(package, state):
     if state.exists():
         if not (state / "entire.img").is_file():
             raise RuntimeError(f"Incomplete VM directory: {state}")
+        marker = state / "architecture"
+        if not marker.is_file() or marker.read_bytes() != b"x86_64\n":
+            raise RuntimeError(f"Unrecognized or incompatible VM in {state}. "
+                               "Choose a new --state-dir for x86-64.")
         return
 
     debugfs = shutil.which("debugfs")
@@ -45,6 +52,7 @@ def provision(package, state):
                 or debug("-R", "cat /etc/shadow") != (staging / "shadow").read_bytes()):
             raise RuntimeError("Could not provision a private password database.")
         (staging / "shadow").unlink()
+        (staging / "architecture").write_bytes(b"x86_64\n")
         staging.rename(state)
     print(f"Initial root password saved in {state / 'root-password.txt'}", flush=True)
 
@@ -52,15 +60,18 @@ def provision(package, state):
 def main():
     package = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--state-dir", type=Path, default=package / "vm")
-    parser.add_argument("--setup-only", action="store_true", help="prepare the VM without starting QEMU")
+    parser.add_argument("--state-dir", type=Path, default=package / STATE_DIR)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--setup-only", action="store_true", help="prepare the VM without starting QEMU")
+    modes.add_argument("--headless", action="store_true",
+                       help="use the QEMU monitor on stdin and write COM1 to the VM's console.log")
     args = parser.parse_args()
     state = args.state_dir.absolute()
     os.umask(0o077)
 
     try:
-        if not args.setup_only and shutil.which("qemu-system-i386") is None:
-            raise RuntimeError("Install QEMU and add qemu-system-i386 to PATH.")
+        if not args.setup_only and shutil.which(QEMU) is None:
+            raise RuntimeError(f"Install QEMU and add {QEMU} to PATH.")
         provision(package, state)
         if args.setup_only:
             return 0
@@ -68,11 +79,15 @@ def main():
         if password_file.is_file():
             print(f"Login as root. The initial password is in {password_file}.", flush=True)
         disk = str(state / "entire.img").replace(",", ",,")
-        return subprocess.call([
-            "qemu-system-i386", "-name", "Zhensegg Entire", "-m", "128",
+        command = [
+            QEMU, "-name", "Zhensegg Entire", "-m", "128",
             "-kernel", str(package / "kernel.bin"), "-drive", f"file={disk},format=raw,if=ide",
             "-device", "e1000,netdev=u0", "-netdev", "user,id=u0",
-        ])
+        ]
+        if args.headless:
+            command.extend(["-display", "none", "-no-reboot", "-monitor", "stdio",
+                            "-serial", f"file:{state / 'console.log'}"])
+        os.execvp(QEMU, command)
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print(f"Entire: {error}", file=sys.stderr)
         return 1

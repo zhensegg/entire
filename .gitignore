@@ -6,6 +6,7 @@ kernel.map
 message.txt
 build/
 build-x86_64/
+/dist/
 serial.log
 run_qemu_serial.bat
 .DS_Store

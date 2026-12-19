@@ -21,13 +21,14 @@ SUITES = (
 )
 
 
-def console_test(build):
+def console_test(build, command=None, *, reuse=False):
     # Only use the credential generated in this invocation's private directory.
     password = (build / "root-password.txt").read_text(encoding="ascii").strip()
     if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
         raise RuntimeError("unexpected test credential format")
     serial = build / "console.log"
-    command = [
+    serial.unlink(missing_ok=True)
+    command = command or [
         "qemu-system-x86_64", "-m", "128", "-display", "none", "-no-reboot",
         "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
         "-kernel", build / "kernel.bin", "-snapshot", "-hda", build / "entire.img",
@@ -51,16 +52,25 @@ def console_test(build):
                 time.sleep(0.055)
 
         try:
+            wait_for(b"entire: x86_64 long mode active")
             wait_for(b"entire: login started")
             enter("root")
             enter(password)
             enter("whoami > /dev/ttyS0")
             wait_for(b"root")
-            enter("echo console64 > bootfile")
+            enter("fetch > /dev/ttyS0")
+            if not reuse:
+                enter("echo console64 > bootfile")
             enter("cat bootfile | cat > /dev/ttyS0")
             wait_for(b"console64")
+            if b"Zhensegg Entire (x86_64)" not in serial.read_bytes():
+                raise RuntimeError("fetch did not report x86_64")
             enter("exit")
             wait_for(b"entire: login started", 2)
+            vm.stdin.write(b"quit\n")
+            vm.stdin.flush()
+            if vm.wait(timeout=10) != 0:
+                raise RuntimeError("QEMU failed to shut down")
         finally:
             if vm.poll() is None:
                 vm.kill()
