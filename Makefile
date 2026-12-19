@@ -42,6 +42,8 @@ PYTHON ?= python3
 CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
 ASFLAGS = --fatal-warnings
 BUILD_DIR ?= $(DEFAULT_BUILD_DIR)
+KERNEL = $(BUILD_DIR)/kernel.bin
+QEMU_FLAGS ?=
 
 QEMU_TESTS = smoketest alltests nettests netstress filetests diskfaults identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
@@ -70,7 +72,6 @@ USER_LIB_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
 
 ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
-KERNEL = $(BUILD_DIR)/kernel.bin
 ifeq ($(LOCK_ROOT),1)
 IMAGE = $(BUILD_DIR)/entire-locked.img
 CREDENTIAL_FLAGS = --locked
@@ -134,20 +135,7 @@ $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link
 
 $(BUILD_DIR)/src/lib/crypto.o: override CFLAGS += -O2
 
-# Only the explicit context-switch code may touch userspace's live FPU state.
-$(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only
-
-$(BUILD_DIR)/src/%.o: src/%.c Makefile
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -MMD -MP -c -o $@ $<
-
--include $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d) $(BUILD_DIR)/src/user/shell.d
-
-$(BUILD_DIR)/src/boot/boot.o: src/boot/boot.asm
-	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -o $@ $<
-
-QEMU_FLAGS ?=
+-include $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d) $(BUILD_DIR)/src/user/shell.d
 
 run: $(IMAGE)
 	qemu-system-i386 $(QEMU_FLAGS) \
@@ -169,17 +157,51 @@ check:
 		if nm $$f | grep -q " U "; then echo "Undefined symbol in $$f"; nm $$f | grep " U "; exit 1; fi; \
 	done
 	@echo "Running Sparse on all C files..."
-	@for file in $$(find src -name "*.c"); do \
+	@for file in $(sort $(KERNEL_C_SRCS) $(USER_LIB_SRCS) $(USER_BIN_C_SRCS) src/user/shell.c); do \
 		echo "Checking $$file"; \
 		sparse -m32 -Wbitwise -Wcontext -Wdecl -Werror -Isrc -I$$($(CC) -print-file-name=include) $$file || exit 1; \
 	done
 	@echo "All static checks passed perfectly."
 
 else
-all run check debug $(QEMU_TESTS):
-	@echo "The x86_64 port currently supports toolchain-check. Boot requires a long-mode entry and an ELF64 linker script." >&2
+OBJCOPY ?= $(CROSS_COMPILE)objcopy
+KERNEL_OBJS = $(BUILD_DIR)/src/arch/x86_64/main.o $(BUILD_DIR)/src/drivers/serial/serial.o
+ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o
+KERNEL_ELF = $(BUILD_DIR)/kernel.elf
+
+all: $(KERNEL)
+
+$(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
+		-Map=$(BUILD_DIR)/kernel.map -o $@ $(ASM_OBJ) $(KERNEL_OBJS)
+
+$(KERNEL): $(KERNEL_ELF)
+	$(OBJCOPY) -O binary $< $@
+
+debug: QEMU_FLAGS += -s -S
+run debug: $(KERNEL)
+	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL)
+
+check smoketest: $(KERNEL)
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)"
+
+$(filter-out smoketest,$(QEMU_TESTS)):
+	@echo "The x86_64 port supports the boot smoke test only." >&2
 	@exit 1
 endif
+
+# Keep kernel C code independent of the FPU/SSE state.
+$(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only
+
+$(BUILD_DIR)/src/%.o: src/%.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -MMD -MP -c -o $@ $<
+
+-include $(KERNEL_OBJS:.o=.d)
+
+$(BUILD_DIR)/src/%.o: src/%.asm Makefile
+	@mkdir -p $(dir $@)
+	$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -o $@ $<
 
 clean:
 	rm -rf $(BUILD_DIR)

@@ -74,15 +74,19 @@ def tty_test(command, image, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
-                                         "identitytests", "ttytests"))
+                                         "identitytests", "ttytests", "longmode"))
     parser.add_argument("kernel")
-    parser.add_argument("image")
+    parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float, help="timeout in seconds (default: 30, or 240 for identitytests)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
+    long_mode = args.test == "longmode"
+    if not long_mode and not args.image:
+        parser.error("this test requires a disk image")
     if args.timeout is None:
         args.timeout = 240 if args.test == "identitytests" else 30
     mode, marker = {
+        "longmode": ("longmode", "entire: x86_64 long mode active"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
@@ -97,12 +101,17 @@ def main():
     network_test = stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-i386", "-display", "none", "-no-reboot", "-m", str(args.memory),
+        "qemu-system-x86_64" if long_mode else "qemu-system-i386",
+        "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
-        "-device", "e1000,netdev=u0", "-netdev", network,
         "-kernel", args.kernel,
     ]
     try:
+        if long_mode:
+            command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
+            boot(command, mode, marker, [], args.timeout)
+            return 0
+        command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "ttytests":
             tty_test(command, args.image, args.timeout)
             return 0

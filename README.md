@@ -46,17 +46,20 @@ Rebuilding over an existing image replaces its contents.
 
 ### x86-64 port
 
-The x86-64 target currently verifies that the cross-compiler, assembler, and linker
-produce a freestanding ELF64 binary. Bootable builds use the default `ARCH=i386`.
+The x86-64 kernel boots through a 32-bit Multiboot entry, enables long mode, and
+calls C code on a 64-bit stack. The boot test checks the COM1 message
+`entire: x86_64 long mode active` and QEMU's exit status. Use the default
+`ARCH=i386` for the full OS and user programs.
 
 ```sh
-brew install x86_64-elf-gcc x86_64-elf-binutils
-ARCH=x86_64 ./build_macos.sh toolchain-check
+brew install x86_64-elf-gcc x86_64-elf-binutils qemu
+ARCH=x86_64 ./build_macos.sh test
 ```
 
-On Linux, use `make ARCH=x86_64 toolchain-check` with the `x86_64-linux-gnu-`
+On Linux, use `make ARCH=x86_64 smoketest` with the `x86_64-linux-gnu-`
 toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
-The ELF64 probe is written to `build-x86_64/toolchain/probe.elf`.
+QEMU loads `build-x86_64/kernel.bin`. The matching `kernel.elf` contains debug
+symbols. With `make ARCH=x86_64 run`, the CPU halts after the serial message.
 
 ## Verify the system
 
