@@ -50,7 +50,7 @@ only TCG for x86-64.
 | Disk faults and remount | 128 | Passed, including both filesystem checks |
 | Network stress | 128 | Passed |
 | Account and disk worker identity | 128 | Passed, including line input cleanup and denied reads and writes |
-| SIMD exception delivery | 128 | Masked operation passed. Both unmasked operations failed. |
+| SIMD exception delivery in QEMU TCG | 128 | Masked operation passed. Both unmasked operations failed. |
 
 The final runner reported **16 passed, 1 failed**. The image checks run before
 the 17 guest scenarios and are counted separately. The shared i386 paths
@@ -62,22 +62,47 @@ were corrected in the working tree. A separate copy with a mismatched shell
 owner was rejected by the image checker. Previously generated images are
 unchanged. Back up user data before replacing an older image.
 
-### Open check for SIMD exceptions
+### SIMD exception delivery across emulators
 
-Run `ARCH=x86_64 ./build_macos.sh xmtests` on macOS, or
-`make ARCH=x86_64 xmtests` with the toolchain on PATH. The test expects
-the child to terminate with status 136 and the parent's SIMD state to survive.
-In these runs, division by zero and invalid arithmetic set the MXCSR status
-bits and returned to the child. Traces with the qemu64 and max CPU models
-recorded no vector 19 entry. IDT configuration, CR4 and the kernel's exception
-classification passed separate checks. Hardware delivery through the complete
-handler remains unverified. Repeat on an independent x86-64 execution backend
-before marking this case as passed.
+A separate run used the same kernel, test boot sector, initial Ext2 image
+and 128 MiB of RAM on both backends. The Ring 3 test runs each `divss` in
+a child and checks the parent's MXCSR and XMM7 after each wait.
+
+| Backend | Masked 1/0 | Unmasked 1/0 | Unmasked 0/0 |
+| --- | --- | --- | --- |
+| Bochs 3.1, corei7_haswell_4770 | Passed | SIGFPE, status 136 | SIGFPE, status 136 |
+| QEMU 11.0.2 TCG, qemu64 | Passed | Returned with ZE set | Returned with IE set |
+
+In a separate Bochs debugger run, a breakpoint at the kernel's `vector_19`
+stub fired twice. Both saved instruction pointers matched the user-mode
+`divss` with CS `0x2b`. MXCSR was `0x1d84` and `0x1f01` respectively.
+Both backends reported CR4 `0x620`, including OSXMMEXCPT. QEMU's interrupt
+trace recorded system calls and zero vector 19 entries. The children
+continued past the faulting operation and exited with diagnostic status 2.
+This isolates the observed failure to exception delivery in the tested TCG
+configuration. Physical x86-64 hardware and KVM remain untested.
+
+To repeat the check, put the x86-64 build tools and Bochs 3.1 with the
+`nogui` plugin on PATH. Set `BXSHARE` to the directory containing
+`BIOS-bochs-latest` and `VGABIOS-lgpl-latest.bin`. On Apple silicon with
+Homebrew, run the following from the repository root.
+
+```sh
+export PATH="/opt/homebrew/opt/e2fsprogs/bin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
+export BXSHARE="$(brew --prefix bochs)/share/bochs"
+python3 tools/xm-backends.py
+python3 tools/xm-backends.py --compare
+```
+
+By default the script tests Bochs alone. With `--compare` it builds
+once in a private temporary directory and runs both emulators. It requires
+both guests to pass and QEMU's interrupt trace to contain two #XM entries.
+The comparison and the regular QEMU audit therefore still exit nonzero on
+the tested TCG build. No missing exception counts as a pass.
 
 ## Remaining hardening work
 
-1. Confirm real SIMD trap delivery on another backend. Keep the unmasked
-   cases mandatory even where the installed emulator returns without trapping.
+1. Repeat the SIMD checks on physical x86-64 or with hardware virtualization.
 2. The x86-64 build uses fixed-address static programs and disables the
    compiler stack protector. Page guards and non-executable mappings cover
    different properties. Plan stack canaries and a position-independent
@@ -90,7 +115,7 @@ before marking this case as passed.
 
 This is a regression and defensive configuration review. It does not certify
 isolation against arbitrary hostile programs or disk images. The runs used a
-single virtual CPU, a trusted boot path, QEMU's emulated devices and local
+single virtual CPU, a trusted boot path, emulated devices and local
 test peers. Real hardware, SMP, physical power loss and external networks
 remain outside this matrix. FAT32 is tested for data integrity and recovery.
 The Unix ownership checks apply to Ext2. ELF64 permission results apply only

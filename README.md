@@ -83,6 +83,8 @@ Run `./build_macos.sh audit64` or `python3 tools/audit64.py` for the
 in a private temporary directory and leaves existing VM disks alone. Install
 dosfstools for the filesystem checks. The command returns a failure if any
 case fails, including unmasked SIMD exception delivery (`xmtests`).
+For an independent check of that interrupt path, see the
+[Bochs and QEMU comparison](docs/x86_64-validation.md#simd-exception-delivery-across-emulators).
 
 | Command | What it verifies |
 | --- | --- |
