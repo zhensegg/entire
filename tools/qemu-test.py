@@ -74,7 +74,7 @@ def tty_test(command, image, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
-                                         "identitytests", "ttytests", "longmode"))
+                                         "identitytests", "ttytests", "longmode", "xmtests"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--arch", choices=("i386", "x86_64"), default="i386")
@@ -85,6 +85,7 @@ def main():
     if args.timeout is None:
         args.timeout = 240 if args.test == "identitytests" else 30
     mode, marker = {
+        "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
@@ -108,9 +109,11 @@ def main():
     try:
         if long_mode:
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
-            checks = ["PAGING_PROTECTION_OK", "COW_OK", "MEMORY_OK",
+            checks = ["PAGING_PROTECTION_OK", "KERNEL_PAGE_FLAGS_OK", "IDT_TSS_OK", "COW_OK", "MEMORY_OK",
                       "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
-                      "RING3_OK", "URING_TIMEOUT_OK", "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
+                      "RING3_OK", "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
+                      "EXEC_IO_LIFETIME_OK", "INTERRUPTED_IO_OK", "PROCESS_PERMISSIONS_OK",
+                      "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
                       "ELF64_ARG_OK", "EXEC_OK", "SIGNALS_OK"]
             if args.memory == 16:
                 checks.append("COW_OOM_OK")
@@ -130,12 +133,28 @@ def main():
                 if disk_faults or args.test == "filetests" else nullcontext((["-hda", args.image], None, None)))
         if not disk_faults:
             command.append("-snapshot")
-        upper_ram = ("[PASS] memory/above-128m",) if args.test == "alltests" and args.memory >= 160 else ()
+        checks = {
+            "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
+            "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
+            "filetests": ["EXT2_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
+                          "EXT2_OFFSETS_OK", "FAT32_OFFSETS_OK"],
+            "diskfaults": ["EXT2_WRITE_FAULT_OK", "EXT2_METADATA_WRITE_FAULT_OK",
+                           "SHADOW_INODE_WRITE_FAULT_OK", "FAT32_WRITE_FAULT_OK"],
+            "alltests": ["[PASS] access/no-search", "[PASS] access/write-setid",
+                         "[PASS] fork/cow-oom", "[PASS] uring/timeout", "[PASS] fd/4096-open"],
+            "identitytests": ["[PASS] auth/input boundaries and buffer clearing",
+                              "[PASS] auth/worker credentials",
+                              "[PASS] auth/shadow and system executables protected",
+                              "[PASS] auth/login, account creation and password changes under real UID/GID"],
+        }.get(args.test, [])
+        if args.test == "alltests" and args.memory >= 160:
+            checks.append("[PASS] memory/above-128m")
         with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
-            boot(command, mode, marker, disk_options + fault_options, args.timeout, upper_ram)
+            boot(command, mode, marker, disk_options + fault_options, args.timeout, checks)
             if remount:
                 check_disk()
-                boot(command, "diskremount", marker, remount, args.timeout)
+                boot(command, "diskremount", marker, remount, args.timeout,
+                     ["EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()
     except subprocess.TimeoutExpired as error:
         sys.stdout.buffer.write(error.stdout or b"")

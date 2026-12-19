@@ -156,6 +156,115 @@ static void test_async_pipe(void) {
     print("URING_TIMEOUT_OK\n");
 }
 
+static void test_queued_results(void) {
+    // Collect one CQE at a time while the first request is still blocked.
+    int ring = uring_create(3), pipes[3][2];
+    char data[3] = {0};
+    struct uring_cqe result;
+    CHECK(ring >= 0);
+    for (int i = 0; i < 3; i++) {
+        CHECK(pipe(pipes[i]) == 0);
+        struct uring_sqe sqe = {
+            .op = URING_OP_READ, .fd = pipes[i][0], .buf = data + i, .len = 1, .uarg = 10 + i,
+        };
+        CHECK(uring_submit(ring, &sqe) == 0);
+        CHECK(close(pipes[i][0]) == 0);
+    }
+    for (int i = 2; i >= 0; i--) {
+        CHECK(uring_wait(ring, &result, 1, 0) == 0);
+        CHECK(write(pipes[i][1], "abc" + i, 1) == 1);
+        CHECK(uring_wait(ring, &result, 1, 1000) == 1);
+        CHECK(result.res == 1 && result.uarg == 10u + i && result.fd == (unsigned int)pipes[i][0]);
+        CHECK(data[i] == "abc"[i] && close(pipes[i][1]) == 0);
+    }
+    CHECK(uring_wait(ring, &result, 1, 0) == 0 && uring_free(ring) == 0);
+    print("URING_COMPACTION_OK\n");
+}
+
+static void test_exec_io(void) {
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int fds[2], ring = uring_create(1);
+        char byte;
+        CHECK(ring == 0 && pipe(fds) == 0);
+        struct uring_sqe sqe = {.op = URING_OP_READ, .fd = fds[0], .buf = &byte, .len = 1};
+        CHECK(uring_submit(ring, &sqe) == 0 && close(fds[0]) == 0);
+        CHECK(dup2(fds[1], 91) == 91 && close(fds[1]) == 0);
+        CHECK(chdir("/bin") == 0 && exec("/message.txt", "") == -1);
+        struct uring_cqe result;
+        CHECK(uring_wait(ring, &result, 1, 0) == 0);
+        exec("process_tests.elf", "process_tests check-io");
+        exit(1);
+    }
+    CHECK(wait(pid) == 0);
+    char cwd[8];
+    CHECK(getcwd(cwd, sizeof(cwd)) == 0 && !strcmp(cwd, "/"));
+    print("EXEC_IO_LIFETIME_OK\n");
+}
+
+static int blocked(int pid) {
+    for (int attempt = 0; attempt < 100; attempt++) {
+        struct process_info tasks[8];
+        int n = get_processes(tasks, 8);
+        for (int i = 0; i < n; i++)
+            if (tasks[i].id == (unsigned int)pid && tasks[i].state == TASK_SLEEPING) return 1;
+        sleep(10);
+    }
+    return 0;
+}
+
+static void test_interrupt_io(void) {
+    for (int async = 0; async <= 1; async++) {
+        int fds[2];
+        CHECK(pipe(fds) == 0);
+        int pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            char byte;
+            close(fds[1]);
+            if (async) {
+                int ring = uring_create(1);
+                struct uring_sqe sqe = {.op = URING_OP_READ, .fd = fds[0], .buf = &byte, .len = 1};
+                struct uring_cqe cqe;
+                CHECK(ring >= 0 && uring_submit(ring, &sqe) == 0);
+                uring_wait(ring, &cqe, 1, 60000);
+            } else {
+                read(fds[0], &byte, 1);
+            }
+            exit(1);
+        }
+        CHECK(close(fds[0]) == 0 && blocked(pid));
+        CHECK(kill(pid, 9) == 0 && wait(pid) == 137);
+        CHECK(write(fds[1], "x", 1) == -1 && close(fds[1]) == 0);
+    }
+    print("INTERRUPTED_IO_OK\n");
+}
+
+static void test_process_permissions(void) {
+    int target = fork();
+    CHECK(target >= 0);
+    if (!target) {
+        sleep(60000);
+        exit(1);
+    }
+    int peer = fork();
+    CHECK(peer >= 0);
+    if (!peer) {
+        CHECK(setgid(1001) == 0 && setuid(1001) == 0);
+        CHECK(getuid() == 1001 && geteuid() == 1001 && getgid() == 1001);
+        CHECK(setgid(0) == -1 && setuid(0) == -1);
+        CHECK(wait(target) == -1 && kill(target, 0) == -1 && kill(target, 2) == -1);
+        CHECK(open("/etc/shadow") < 0);
+        CHECK(chdir("/root") < 0);
+        exit(0);
+    }
+    CHECK(wait(peer) == 0 && kill(target, 0) == 0);
+    CHECK(kill(target, 9) == 0 && wait(target) == 137);
+    CHECK(getuid() == 0 && getgid() == 0);
+    print("PROCESS_PERMISSIONS_OK\n");
+}
+
 static void test_exception(int signal) {
     int pid = fork();
     CHECK(pid >= 0);
@@ -172,6 +281,12 @@ int main(int argc, char** argv) {
     unsigned short cs;
     asm volatile("mov %%cs, %0" : "=r"(cs));
     CHECK((cs & 3) == 3 && (uintptr_t)main >= 0x100000000ul);
+    if (argc == 2 && !strcmp(argv[1], "check-io")) {
+        char cwd[16];
+        CHECK(getcwd(cwd, sizeof(cwd)) == 0 && !strcmp(cwd, "/bin"));
+        CHECK(uring_free(0) == -1 && write(91, "x", 1) == -1 && close(91) == 0);
+        return 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "check-fx")) {
         unsigned short control, status;
         asm volatile("fnstcw %0; fnstsw %1" : "=m"(control), "=m"(status));
@@ -185,6 +300,10 @@ int main(int argc, char** argv) {
     CHECK(kill(0, 9) == -1 && kill(1, 9) == -1);
     print("RING3_OK\n");
     test_async_pipe();
+    test_queued_results();
+    test_exec_io();
+    test_interrupt_io();
+    test_process_permissions();
     test_fork();
     test_exec();
     test_signal(2);

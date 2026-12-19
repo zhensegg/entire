@@ -1,5 +1,6 @@
 #include "../../lib/lib.h"
 #include "../../lib/pwd.h"
+#include "../../lib/auth.h"
 #include "../../lib/syscalls.h"
 
 #define FIRST_PASSWORD "initial test passphrase"
@@ -36,7 +37,71 @@ static int read_identity(const char* path) {
            stat(path, &st) == 0 && st.uid == 1001 && st.gid == 1002;
 }
 
+static int clean_buffer(const char* line, unsigned int size) {
+    for (unsigned int i = 0; i < size; i++)
+        if (line[i]) return 0;
+    return 1;
+}
+
+// Use a pipe in a child so the console and the test runner's input stay intact.
+static int check_input(void) {
+    if (!valid_account_name("test.user-1") || valid_account_name("") ||
+        valid_account_name("-name") || valid_account_name("a:b") ||
+        valid_account_name("a/b") || valid_account_name("a\nb")) return 0;
+    int ends[2];
+    if (pipe(ends)) return 0;
+    static const char input[] = "1234567\n12345678\nab\bc\nab\001c\npartial";
+    int n = write(ends[1], input, sizeof(input) - 1);
+    close(ends[1]);
+    int pid = fork();
+    if (!pid) {
+        char line[8];
+        if (dup2(ends[0], 0) || close(ends[0])) exit(1);
+        if (auth_read_line(line, sizeof(line), 0) != 1 || strcmp(line, "1234567")) exit(2);
+        if (auth_read_line(line, sizeof(line), 0) != -1 || !clean_buffer(line, sizeof(line))) exit(3);
+        if (auth_read_line(line, sizeof(line), 0) != 1 || strcmp(line, "ac")) exit(4);
+        if (auth_read_line(line, sizeof(line), 0) != -1 || !clean_buffer(line, sizeof(line))) exit(5);
+        if (auth_read_line(line, sizeof(line), 0) || !clean_buffer(line, sizeof(line))) exit(6);
+        exit(0);
+    }
+    close(ends[0]);
+    return pid > 0 && wait(pid) == 0 && n == (int)sizeof(input) - 1;
+}
+
+static int check_worker_identity(void) {
+    // A disk worker must use the submitter's access to this synthetic file.
+    const char* path = "/identity.tmp";
+    if (create_file(path) || chmod(path, 0600)) return 0;
+    int fd = open(path);
+    if (fd < 0 || write(fd, "test", 4) != 4 || close(fd)) return 0;
+    fd = open(path);
+    if (fd < 0) return 0;
+    int pid = fork();
+    if (!pid) {
+        if (setgid(1002) || setuid(1001)) exit(1);
+        char buf[4] = {'k', 'e', 'e', 'p'};
+        int ring = uring_create(1);
+        struct uring_cqe result;
+        struct uring_sqe sqe = {.op = URING_OP_READ, .fd = fd, .buf = buf, .len = sizeof(buf)};
+        if (read(fd, buf, sizeof(buf)) >= 0 || ring < 0 || uring_submit(ring, &sqe) ||
+            uring_wait(ring, &result, 1, 2000) != 1 || result.res >= 0 || memcmp(buf, "keep", 4))
+            exit(2);
+        sqe.op = URING_OP_WRITE;
+        if (uring_submit(ring, &sqe) || uring_wait(ring, &result, 1, 2000) != 1 || result.res >= 0)
+            exit(3);
+        exit(0);
+    }
+    char result[4];
+    int ok = pid > 0 && !wait(pid) && read(fd, result, sizeof(result)) == 4 && !memcmp(result, "test", 4);
+    close(fd);
+    return !unlink(path) && ok;
+}
+
 int main(void) {
+    if (!check_input()) return 12;
+    print("[PASS] auth/input boundaries and buffer clearing\n");
+    if (!check_worker_identity()) return 13;
+    print("[PASS] auth/worker credentials\n");
     char long_password[128];
     memset(long_password, 'a', 127);
     long_password[127] = 0;

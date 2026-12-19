@@ -112,6 +112,8 @@ static int start_worker(struct worker* worker) {
 }
 
 int task_tests(void) {
+    CHECK(interrupt_tests());
+    serial_write("IDT_TSS_OK\n");
     CHECK(timer_test());
     size_t before = memory_get_used();
     static struct worker workers[2];

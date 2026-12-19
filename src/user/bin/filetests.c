@@ -66,6 +66,36 @@ static int background_file(int ring, const char* path, unsigned int length) {
     return unlink(path) == 0 ? 0 : 9;
 }
 
+// Exercise offsets on both sides of sector, page, worker buffer and Ext2
+// block-map boundaries. A duplicated file shares its offset across fork.
+static int seek_to(int fd, unsigned int offset) {
+    int result;
+    asm volatile("int $0x80" : "=a"(result) : "a"(9), "b"(fd), "c"((uintptr_t)offset) : "memory");
+    return result;
+}
+
+static int boundary_io(const char* path) {
+    static const unsigned int boundaries[] = {512, 1024, 4096, 12 * 1024, 32768, 268 * 1024};
+    const unsigned int end = 268 * 1024 + 8;
+    if (create_file(path)) return 1;
+    int fd = open(path);
+    if (fd < 0 || write(fd, payload, end) != (int)end) return 2;
+    for (unsigned int i = 0; i < sizeof(boundaries) / sizeof(*boundaries); i++) {
+        unsigned int offset = boundaries[i] - 1;
+        payload[offset] ^= 0x55;
+        payload[offset + 1] ^= 0x33;
+        if (seek_to(fd, offset) || write(fd, payload + offset, 2) != 2) return 3;
+    }
+    if (seek_to(fd, 0) || dup2(fd, 97) != 97) return 4;
+    int pid = fork();
+    if (!pid) exit(read(97, received, 513) == 513 && !memcmp(received, payload, 513) ? 0 : 1);
+    if (pid < 0 || wait(pid) || close(97)) return 5;
+    if (read(fd, received, end) != (int)end - 513 ||
+        memcmp(received, payload + 513, end - 513) || read(fd, received, 1) != 0) return 6;
+    if (close(fd) || unlink(path)) return 7;
+    return 0;
+}
+
 int main(void) {
     for (unsigned int i = 0; i < sizeof(payload); i++) payload[i] = 1 + ((i ^ (i >> 10) ^ (i >> 18)) % 251);
     int ring = uring_create(2);
@@ -76,5 +106,11 @@ int main(void) {
     status = background_file(ring, "/fat32/ringfile.bin", sizeof(payload));
     if (status) return 20 + status;
     print("FAT32_BACKGROUND_IO_OK\n");
+    status = boundary_io("/edges.bin");
+    if (status) return 30 + status;
+    print("EXT2_OFFSETS_OK\n");
+    status = boundary_io("/fat32/edges.bin");
+    if (status) return 40 + status;
+    print("FAT32_OFFSETS_OK\n");
     return uring_free(ring);
 }

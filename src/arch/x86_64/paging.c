@@ -117,6 +117,7 @@ int paging_init(void) {
 int vmm_map_page_ex(pte_t* root, uintptr_t address, uintptr_t physical, pte_t flags) {
     if (!root || root == kernel_page_dir || !user_address(address) ||
         (address & (PAGE_SIZE - 1)) || !(flags & PAGE_USER) ||
+        ((flags & PAGE_WRITE) && !(flags & PAGE_NX)) ||
         (flags & ~(PAGE_PRESENT | PAGE_USER | PAGE_WRITE | PAGE_NX))) return -1;
     uintptr_t saved = irq_save();
     int result = -1;

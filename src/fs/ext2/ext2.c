@@ -485,6 +485,21 @@ done:
     return result;
 }
 
+// Use exactly one permission class. Directory search (x), listing (r)
+// and changing entries (w+x) are different operations.
+enum { SEARCH = 1, MODIFY = 2, VIEW = 4 };
+
+static int permitted(const ext2_inode_t* inode, unsigned int requested) {
+    if (!current_task || !current_task->euid) return 1;
+    unsigned int shift = inode->i_uid == current_task->euid ? 6 :
+                         inode->i_gid == current_task->egid ? 3 : 0;
+    return ((inode->i_mode >> shift) & requested) == requested;
+}
+
+static int directory_access(const ext2_inode_t* dir, unsigned int requested) {
+    return (dir->i_mode & EXT2_S_IFMT) == EXT2_S_IFDIR && permitted(dir, requested);
+}
+
 static int ext2_resolve_path(const char* path, ext2_inode_t* out_inode, uint32_t* out_inode_num) {
     if (path[0] == '/') path++; // Skip leading slash
     
@@ -512,16 +527,8 @@ static int ext2_resolve_path(const char* path, ext2_inode_t* out_inode, uint32_t
         
         if (strlen(token) == 0) continue;
         
-        if (current_task && current_task->euid != 0) {
-            if (current_inode.i_uid == current_task->euid) {
-                if (!(current_inode.i_mode & EXT2_S_IXUSR)) return -2;
-            } else if (current_inode.i_gid == current_task->egid) {
-                if (!(current_inode.i_mode & EXT2_S_IXGRP)) return -2;
-            } else {
-                if (!(current_inode.i_mode & EXT2_S_IXOTH)) return -2;
-            }
-        }
-        
+        if (!directory_access(&current_inode, SEARCH)) return -2;
+
         if (ext2_find_in_dir(&current_inode, token, &current_inode, &current_inum) < 0) {
             return -1; // Not found
         }
@@ -535,31 +542,16 @@ static int ext2_resolve_path(const char* path, ext2_inode_t* out_inode, uint32_t
 
 int ext2_open_file(const char* path) {
     ext2_inode_t inode;
-    if (ext2_resolve_path(path, &inode, NULL) == 0) {
-        // Permissions check
-        if (current_task && current_task->euid != 0) {
-            if (inode.i_uid == current_task->euid) {
-                if (!(inode.i_mode & EXT2_S_IRUSR)) return -2;
-            } else if (inode.i_gid == current_task->egid) {
-                if (!(inode.i_mode & EXT2_S_IRGRP)) return -2;
-            } else {
-                if (!(inode.i_mode & EXT2_S_IROTH)) return -2;
-            }
-        }
-        return 0;
-    }
-    return -1;
+    if (ext2_resolve_path(path, &inode, NULL) < 0 ||
+        (inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG) return -1;
+    return permitted(&inode, VIEW) ? 0 : -2;
 }
 
 int ext2_read_file(const char* path, char* buf, size_t size, unsigned int offset) {
     ext2_inode_t inode;
     if (ext2_resolve_path(path, &inode, NULL) < 0) return -1;
     
-    if (current_task && current_task->euid != 0) {
-        unsigned int shift = inode.i_uid == current_task->euid ? 6 :
-                             inode.i_gid == current_task->egid ? 3 : 0;
-        if (!(inode.i_mode & (4u << shift))) return -1;
-    }
+    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || !permitted(&inode, VIEW)) return -1;
 
     if (offset >= inode.i_size) return 0;
     uint32_t entries = block_size / sizeof(uint32_t);
@@ -606,19 +598,16 @@ int ext2_write_file(const char* path, const char* data, size_t size, unsigned in
     uint32_t inode_num;
     if (ext2_resolve_path(path, &inode, &inode_num) < 0) return -1;
     
-    // Check permissions
-    if (current_task && current_task->euid != 0) {
-        if (inode.i_uid == current_task->euid) {
-            if (!(inode.i_mode & EXT2_S_IWUSR)) return -1;
-        } else if (inode.i_gid == current_task->egid) {
-            if (!(inode.i_mode & EXT2_S_IWGRP)) return -1;
-        } else {
-            if (!(inode.i_mode & EXT2_S_IWOTH)) return -1;
-        }
+    if ((inode.i_mode & EXT2_S_IFMT) != EXT2_S_IFREG || !permitted(&inode, MODIFY)) return -1;
+    if (size > __UINT32_MAX__ - offset) return -1;
+    // Remove elevated execution bits before an unprivileged data write,
+    // including an in-place overwrite that would not change the inode size.
+    if (size && current_task && current_task->euid &&
+        (inode.i_mode & (EXT2_S_ISUID | EXT2_S_ISGID))) {
+        inode.i_mode &= ~(EXT2_S_ISUID | EXT2_S_ISGID);
+        if (ext2_write_inode_sync(inode_num, &inode) < 0) return -1;
     }
-    
-    if (offset + size < offset) return -1;
-    
+
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
     if (!block_buf) return -1;
     uint32_t bytes_written = 0;
@@ -765,7 +754,7 @@ int ext2_list_dir(const char* path, char* output, unsigned int output_size, int 
     ext2_inode_t dir_inode;
     if (ext2_resolve_path(path, &dir_inode, NULL) < 0) return -1;
     
-    if (!(dir_inode.i_mode & EXT2_S_IFDIR)) return -1;
+    if (!directory_access(&dir_inode, detailed ? VIEW | SEARCH : VIEW)) return -1;
     
     uint8_t* block_buf = (uint8_t*)kmalloc(block_size);
     if (!block_buf) return -1;
@@ -830,7 +819,8 @@ int ext2_get_size(const char* path) {
 int ext2_is_dir(const char* path) {
     ext2_inode_t inode;
     if (ext2_resolve_path(path, &inode, NULL) < 0) return -1;
-    return (inode.i_mode & EXT2_S_IFDIR) ? 1 : 0;
+    // The VFS uses this callback to authorize chdir on the final component.
+    return directory_access(&inode, SEARCH) ? 1 : 0;
 }
 
 int ext2_init(void) {
@@ -941,15 +931,8 @@ int ext2_create_file(const char* path) {
     uint32_t parent_inum;
     if (ext2_resolve_path(parent_path, &parent_inode, &parent_inum) < 0) return -1;
     
-    if (current_task && current_task->euid != 0) {
-        if (parent_inode.i_uid == current_task->euid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWUSR)) return -1;
-        } else if (parent_inode.i_gid == current_task->egid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWGRP)) return -1;
-        } else {
-            if (!(parent_inode.i_mode & EXT2_S_IWOTH)) return -1;
-        }
-    }
+    if (!directory_access(&parent_inode, MODIFY | SEARCH)) return -1;
+    if (current_task && (current_task->euid > 65535 || current_task->egid > 65535)) return -1;
     
     uint32_t new_inum = ext2_allocate_inode();
     if (!new_inum) return -1;
@@ -984,15 +967,8 @@ int ext2_create_dir(const char* path) {
     uint32_t parent_inum;
     if (ext2_resolve_path(parent_path, &parent_inode, &parent_inum) < 0) return -1;
     
-    if (current_task && current_task->euid != 0) {
-        if (parent_inode.i_uid == current_task->euid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWUSR)) return -1;
-        } else if (parent_inode.i_gid == current_task->egid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWGRP)) return -1;
-        } else {
-            if (!(parent_inode.i_mode & EXT2_S_IWOTH)) return -1;
-        }
-    }
+    if (!directory_access(&parent_inode, MODIFY | SEARCH)) return -1;
+    if (current_task && (current_task->euid > 65535 || current_task->egid > 65535)) return -1;
     
     uint32_t new_inum = ext2_allocate_inode();
     if (!new_inum) return -1;
@@ -1076,15 +1052,7 @@ int ext2_delete_file(const char* path) {
     uint32_t parent_inum;
     if (ext2_resolve_path(parent_path, &parent_inode, &parent_inum) < 0) return -1;
     
-    if (current_task && current_task->euid != 0) {
-        if (parent_inode.i_uid == current_task->euid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWUSR)) return -1;
-        } else if (parent_inode.i_gid == current_task->egid) {
-            if (!(parent_inode.i_mode & EXT2_S_IWGRP)) return -1;
-        } else {
-            if (!(parent_inode.i_mode & EXT2_S_IWOTH)) return -1;
-        }
-    }
+    if (!directory_access(&parent_inode, MODIFY | SEARCH)) return -1;
     
     ext2_inode_t target_inode;
     uint32_t target_inum;
@@ -1127,6 +1095,7 @@ int ext2_chown(const char* path, int uid, int gid) {
         return -1;
     }
     
+    if (uid < -1 || uid > 65535 || gid < -1 || gid > 65535) return -1;
     if (uid != -1) inode.i_uid = uid;
     if (gid != -1) inode.i_gid = gid;
     
@@ -1145,6 +1114,8 @@ int ext2_chmod(const char* path, int mode) {
         return -1; // Only owner or root can chmod
     }
     
+    if (current_task && current_task->euid && current_task->egid != inode.i_gid)
+        mode &= ~EXT2_S_ISGID;
     inode.i_mode = (inode.i_mode & EXT2_S_IFMT) | (mode & 07777);
     
     return ext2_write_inode_sync(inum, &inode);

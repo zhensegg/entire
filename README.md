@@ -78,6 +78,12 @@ FAT32 disk alongside the Ext2 root image.
 
 The headless QEMU tests use disk snapshots and report failures through their exit status.
 
+Run `./build_macos.sh audit64` or `python3 tools/audit64.py` for the
+[x86-64 validation matrix](docs/x86_64-validation.md). It builds fresh images
+in a private temporary directory and leaves existing VM disks alone. Install
+dosfstools for the filesystem checks. The command returns a failure if any
+case fails, including unmasked SIMD exception delivery (`xmtests`).
+
 | Command | What it verifies |
 | --- | --- |
 | `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |

@@ -97,8 +97,17 @@ static int address_spaces(void) {
     void* stack_page = pmm_alloc_page();
     CHECK(page && readonly && stack_page);
     uintptr_t physical = pmm_physical(page);
+    size_t unmapped = memory_get_used();
+    CHECK(vmm_map_page_ex(parent, high, physical, PAGE_USER | PAGE_WRITE) < 0);
+    CHECK(vmm_map_page_ex(parent, high, physical, PAGE_WRITE | PAGE_NX) < 0);
+    CHECK(vmm_map_page_ex(parent, high, physical, rw | PAGE_COW) < 0);
+    CHECK(vmm_map_page_ex(parent, high + 1, physical, rw) < 0);
+    CHECK(vmm_map_page_ex(parent, high, physical + 1, rw) < 0);
+    CHECK(vmm_map_page_ex(parent, USER_STACK_TOP, physical, rw) < 0);
+    CHECK(vmm_map_page_ex(parent, DIRECT_BASE, physical, rw) < 0);
     CHECK(vmm_map_page_ex(parent, KERNEL_START, physical, rw) < 0);
     CHECK(vmm_map_page_ex(parent, USER_HEAP_LIMIT, physical, rw) < 0);
+    CHECK(memory_get_used() == unmapped && !vmm_lookup(parent, high));
     CHECK(vmm_map_page_ex(parent, high, physical, rw) == 0);
     CHECK(vmm_map_page_ex(parent, high, physical, rw) < 0);
     CHECK(vmm_map_page_ex(parent, low, pmm_physical(readonly), PAGE_USER) == 0);
@@ -149,9 +158,28 @@ static int address_spaces(void) {
     return 1;
 }
 
+extern char kernel_readonly_end;
+static int page_permissions(void) {
+    const uintptr_t text_end = (uintptr_t)&kernel_text_end;
+    const uintptr_t ro_end = (uintptr_t)&kernel_readonly_end;
+    const pte_t mask = PAGE_USER | PAGE_PRESENT | PAGE_WRITE | PAGE_NX;
+    for (uintptr_t a = KERNEL_START; a < (uintptr_t)&kernel_end; a += PAGE_SIZE) {
+        pte_t expected = PAGE_PRESENT;
+        if (a >= text_end) expected |= PAGE_NX;
+        if (a >= ro_end) expected |= PAGE_WRITE;
+        if (a == (uintptr_t)&boot_stack_guard) expected = 0;
+        CHECK((vmm_lookup(kernel_page_dir, a) & mask) == expected);
+        CHECK(!vmm_lookup(kernel_page_dir, DIRECT_BASE + a));
+    }
+    CHECK((vmm_lookup(kernel_page_dir, VGA_MEMORY) & mask) == (PAGE_PRESENT | PAGE_WRITE | PAGE_NX));
+    serial_write("KERNEL_PAGE_FLAGS_OK\n");
+    return 1;
+}
+
 int memory_tests(void) {
     CHECK(sizeof(size_t) == 8 && sizeof(uintptr_t) == 8 && sizeof(ptrdiff_t) == 8);
     CHECK(protections());
+    CHECK(page_permissions());
     CHECK(address_spaces());
     CHECK(!kmalloc((size_t)-1));
     unsigned char* buffer = kmalloc(PAGE_SIZE + 17);

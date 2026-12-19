@@ -45,7 +45,7 @@ BUILD_DIR ?= $(DEFAULT_BUILD_DIR)
 KERNEL = $(BUILD_DIR)/kernel.bin
 QEMU_FLAGS ?=
 
-QEMU_TESTS = smoketest alltests nettests netstress filetests diskfaults identitytests ttytests
+QEMU_TESTS = smoketest xmtests alltests nettests netstress filetests diskfaults identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.
@@ -172,15 +172,16 @@ endif
 
 all: $(IMAGE)
 
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py Makefile
+.DELETE_ON_ERROR:
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py tools/check-image.py Makefile
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
-	dd if=/dev/zero of=$(IMAGE) bs=1M count=64
+	umask 077; dd if=/dev/zero of=$(IMAGE) bs=1M count=64
 	mke2fs -t ext2 -b 1024 $(IMAGE)
-	e2mkdir $(IMAGE):/bin || true
-	e2mkdir $(IMAGE):/etc || true
-	e2mkdir $(IMAGE):/root || true
-	e2mkdir $(IMAGE):/home || true
+	e2mkdir $(IMAGE):/bin
+	e2mkdir $(IMAGE):/etc
+	e2mkdir $(IMAGE):/root
+	e2mkdir $(IMAGE):/home
 	e2cp src/etc/passwd $(IMAGE):/etc/passwd
 	e2cp src/etc/groups $(IMAGE):/etc/groups
 	$(PYTHON) tools/init-credentials.py $(BUILD_DIR) $(CREDENTIAL_FLAGS)
@@ -188,14 +189,14 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
 	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt
 	e2cp $(SHELL_ELF) $(IMAGE):/shell.elf
-	debugfs -w -R 'sif /shell.elf mode 0100755' $(IMAGE) || true
+	debugfs -w -R 'sif /shell.elf mode 0100755' $(IMAGE)
 	e2cp $(SHELL_ELF) $(IMAGE):/bin/shell.elf
-	debugfs -w -R 'sif /bin/shell.elf mode 0100755' $(IMAGE) || true
+	debugfs -w -R 'sif /bin/shell.elf mode 0100755' $(IMAGE)
 	set -e; for elf in $(USER_BIN_ELFS); do \
 		e2cp $$elf $(IMAGE):/bin/; \
-		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE) || true; \
+		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE); \
 	done
-	@set -e; for path in / /etc /bin /home /root /shell.elf /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+	@set -e; for path in / /etc /bin /home /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
 		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
 		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
 	done
@@ -209,6 +210,8 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
+	debugfs -w -R 'sif /message.txt mode 0100644' $(IMAGE)
+	$(PYTHON) tools/check-image.py $(ARCH) $(IMAGE) $(SHELL_ELF) $(USER_BIN_ELFS) $(CREDENTIAL_FLAGS)
 
 # Keep kernel C code independent of the FPU/SSE state.
 $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only

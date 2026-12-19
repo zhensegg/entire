@@ -87,6 +87,7 @@ int task_console_can_write(void);
 void release_task(struct task* task);
 void release_retired_task(void);
 void sleep(unsigned int ms);
+int interrupt_tests(void);
 int task_tests(void);
 
 #endif

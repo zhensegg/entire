@@ -1,0 +1,111 @@
+"""Build fresh x86-64 images, then run isolated regression and protection checks."""
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+SUITES = (
+    ("smoketest", (128,)),
+    ("longmode", (16, 128, 5120)),
+    ("alltests", (16, 128, 384)),
+    ("ttytests", (128,)),
+    ("filetests", (128, 5120)),
+    ("diskfaults", (128,)),
+    ("nettests", (128, 5120)),
+    ("netstress", (128,)),
+    ("identitytests", (128,)),
+    ("xmtests", (128,)),
+)
+
+
+def console_test(build):
+    # Only use the credential generated in this invocation's private directory.
+    password = (build / "root-password.txt").read_text(encoding="ascii").strip()
+    if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
+        raise RuntimeError("unexpected test credential format")
+    serial = build / "console.log"
+    command = [
+        "qemu-system-x86_64", "-m", "128", "-display", "none", "-no-reboot",
+        "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
+        "-kernel", build / "kernel.bin", "-snapshot", "-hda", build / "entire.img",
+    ]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
+        deadline = time.monotonic() + 90
+
+        def wait_for(line, count=1):
+            while vm.poll() is None and time.monotonic() < deadline:
+                if serial.exists() and serial.read_bytes().splitlines().count(line) >= count:
+                    return
+                time.sleep(0.05)
+            raise RuntimeError("missing console marker " + line.decode())
+
+        def enter(command):
+            keys = {" ": "spc", "\n": "ret", "/": "slash", ">": "shift-dot",
+                    "|": "shift-backslash", "S": "shift-s"}
+            for c in command + "\n":
+                vm.stdin.write(f"sendkey {keys.get(c, c)} 20\n".encode("ascii"))
+                vm.stdin.flush()
+                time.sleep(0.055)
+
+        try:
+            wait_for(b"entire: login started")
+            enter("root")
+            enter(password)
+            enter("whoami > /dev/ttyS0")
+            wait_for(b"root")
+            enter("echo console64 > bootfile")
+            enter("cat bootfile | cat > /dev/ttyS0")
+            wait_for(b"console64")
+            enter("exit")
+            wait_for(b"entire: login started", 2)
+        finally:
+            if vm.poll() is None:
+                vm.kill()
+                vm.wait()
+
+
+def main():
+    failures = []
+    passed = 0
+    with tempfile.TemporaryDirectory(prefix="entire-audit-") as workdir:
+        build = Path(workdir)
+        for locked in (1, 0):
+            subprocess.run(["make", "-s", "ARCH=x86_64", f"BUILD_DIR={build}",
+                            f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
+        try:
+            console_test(build)
+            print("PASS console login, pipe, logout", flush=True)
+            passed += 1
+        except (OSError, RuntimeError) as error:
+            print(f"FAIL console: {error}", flush=True)
+            failures.append("console")
+
+        # Keep network peers sequential. Each guest uses its own snapshot or
+        # disposable disk copy. A failure must not hide later suite results.
+        for suite, sizes in SUITES:
+            for mib in sizes:
+                case = f"{suite} {mib} MiB"
+                timeout = 300 if suite == "identitytests" else 120
+                result = subprocess.run(
+                    [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
+                     build / "entire.img", "--arch", "x86_64", "--memory", str(mib),
+                     "--timeout", str(timeout)], cwd=ROOT,
+                )
+                if result.returncode:
+                    failures.append(case)
+                    print("FAIL", case, flush=True)
+                else:
+                    passed += 1
+                    print("PASS", case, flush=True)
+
+    print(f"Audit: {passed} passed, {len(failures)} failed")
+    for case in failures:
+        print(f"Failed: {case}")
+    return int(bool(failures))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

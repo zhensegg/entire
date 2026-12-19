@@ -123,6 +123,21 @@ int main(void) {
         exit(open("/net/tcp/0/data") >= 0 ? 0 : 2);
     }
     if (child < 0 || wait(child) != 0) return 50;
+    // Replacing an inherited alias must revoke only the child's last
+    // reference, without changing its parent's socket ownership.
+    child = fork();
+    if (child == 0) {
+        int sink = open("/dev/null");
+        if (sink < 0 || dup2(tcp[8], 4097) != 4097 || close(tcp[8])) exit(1);
+        int fd = open("/net/tcp/8/data");
+        if (fd < 0 || close(fd) || dup2(sink, 4097) != 4097) exit(2);
+        if (open("/net/tcp/8/data") >= 0 || open("/net/udp/8/data") < 0) exit(3);
+        exit(0);
+    }
+    if (child < 0 || wait(child)) return 51;
+    int data = open("/net/tcp/8/data");
+    if (data < 0 || close(data)) return 52;
+    print("SOCKET_ALIAS_OK\n");
     status = exchange("udp");
     if (status) return status;
     for (int i = 0; i < HELD_SOCKETS; i++) close(udp[i]);

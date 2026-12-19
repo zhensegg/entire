@@ -69,6 +69,62 @@ static void test_file_io(void) {
     check(open(p) < 0, "file/gone", "file still openable after unlink");
 }
 
+static void test_access_modes(void) {
+    // All changes are confined to newly created fixtures on the guest image.
+    const char* dir = "/t_access";
+    const char* path = "/t_access/item";
+    struct fs_stat st;
+    if (mkdir(dir) || create_file(path) || chown(dir, 1001, 2001) ||
+        chown(path, 1001, 2001) || chmod(dir, 0730) || chmod(path, 06766)) {
+        fail("access/fixture", "could not prepare permission fixtures");
+        return;
+    }
+    check(chown(path, 65536, -1) < 0 && chown(path, -1, 65536) < 0 &&
+          stat(path, &st) == 0 && st.uid == 1001 && st.gid == 2001,
+          "access/uid-width", "ownership did not fit the disk format");
+    int pid = fork();
+    if (pid == 0) {
+        char listing[128];
+        if (setgid(2001) || setuid(1002)) exit(1);
+        // Group has write and search, but cannot enumerate the directory.
+        if (listdir(dir, listing, sizeof(listing), 0) >= 0 || chdir(dir) < 0) exit(2);
+        umask(077);
+        if (create_file("mine") || stat("mine", &st) || (st.mode & 0777) != 0600 ||
+            st.uid != 1002 || st.gid != 2001 || unlink("mine")) exit(3);
+        int fd = open("item");
+        if (fd < 0 || write(fd, "g", 1) != 1 || close(fd)) exit(4);
+        exit(0);
+    }
+    check(pid > 0 && wait(pid) == 0, "access/group-search", "group search, umask or mutation failed");
+    check(stat(path, &st) == 0 && !(st.mode & 06000) && st.size == 1,
+          "access/write-setid", "unprivileged data write retained elevated mode bits");
+
+    // Read and write without search only allow a plain listing.
+    if (chmod(dir, 0760)) { fail("access/mode", "chmod failed"); return; }
+    pid = fork();
+    if (pid == 0) {
+        char buf[128];
+        if (setgid(2001) || setuid(1002)) exit(1);
+        if (listdir(dir, buf, sizeof(buf), 0) < 0 || listdir(dir, buf, sizeof(buf), 1) >= 0) exit(2);
+        if (chdir(dir) >= 0 || open(path) >= 0 || create_file("/t_access/new") >= 0 ||
+            mkdir("/t_access/sub") >= 0 || unlink(path) >= 0) exit(3);
+        if (chdir("/root") >= 0 || listdir("/root", buf, sizeof(buf), 0) >= 0 ||
+            getcwd(buf, sizeof(buf)) || strcmp(buf, "/")) exit(4);
+        exit(0);
+    }
+    check(pid > 0 && wait(pid) == 0 && stat(path, &st) == 0, "access/no-search",
+          "directory lookup, enumeration or modification ignored permissions");
+    if (chmod(dir, 0700) || chmod(path, 0604)) { fail("access/mode", "chmod failed"); return; }
+    pid = fork();
+    if (pid == 0) {
+        if (setgid(2002) || setuid(1001)) exit(1);
+        if (chmod(path, 02600) || stat(path, &st) || (st.mode & 02000)) exit(2);
+        exit(chown(path, 0, 0) < 0 ? 0 : 3);
+    }
+    check(pid > 0 && wait(pid) == 0, "access/owner", "ownership or group mode mismatch");
+    check(unlink(path) == 0 && unlink(dir) == 0, "access/cleanup", "could not remove test fixtures");
+}
+
 static void test_system_open_files(void) {
     int files[10];
     int count = 0;
@@ -1185,6 +1241,7 @@ int main(int argc, char** argv) {
 
     test_identity();
     test_file_io();
+    test_access_modes();
     test_system_open_files();
     test_fd_growth();
     test_sparse_fd();

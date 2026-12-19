@@ -34,7 +34,13 @@ static int check_case(const char* label, unsigned int control, unsigned int nume
     int pid = fork();
     if (pid == 0) {
         unsigned int mxcsr = divide_by_zero(control, numerator);
-        exit(control == MXCSR_DEFAULT && mxcsr == (control | MXCSR_DIVZERO_FLAG) ? 0 : 1);
+        if (control != MXCSR_DEFAULT) {
+            // Distinguish an operation returning with the status bit set
+            // from a delivered exception mapped to the wrong signal.
+            unsigned int raised = numerator ? MXCSR_DIVZERO_FLAG : 1u;
+            exit(mxcsr == (control | raised) ? 2 : 3);
+        }
+        exit(mxcsr == (control | MXCSR_DIVZERO_FLAG) ? 0 : 1);
     }
 
     int status = pid > 0 ? wait(pid) : -1;
@@ -46,6 +52,8 @@ static int check_case(const char* label, unsigned int control, unsigned int nume
         print("\n");
         return 0;
     }
+    if (status == 2) print("XM: status bit set without a trap\n");
+    if (status == 3) print("XM: unexpected MXCSR after unmasked operation\n");
     char hex[9];
     hex_to_str((unsigned int)status, hex);
     print("[FAIL] ");

@@ -75,6 +75,38 @@ void interrupts_init(void) {
     pic_remap();
 }
 
+static int user_exception_status(unsigned int vector) {
+    if (vector == 6) return 132; // SIGILL
+    if (vector == 0 || vector == 16 || vector == 19) return 136; // SIGFPE
+    if (vector == 1 || vector == 3) return 133; // SIGTRAP
+    return 139; // SIGSEGV
+}
+
+// Verify the installed tables, independently of the emulator's delivery of
+// floating-point exceptions. xmtests exercises actual operations in Ring 3.
+int interrupt_tests(void) {
+    struct descriptor loaded;
+    uintptr_t cr4;
+    uint16_t tr;
+    asm volatile("sidt %0" : "=m"(loaded));
+    asm volatile("str %0" : "=r"(tr));
+    asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    if (loaded.base != (uintptr_t)idt || loaded.limit != sizeof(idt) - 1 ||
+        tr != 0x18 || tss.iomap != sizeof(tss) || (cr4 & 0x600) != 0x600) return 0;
+    for (unsigned int i = 0; i < 256; i++) {
+        const struct gate* g = &idt[i];
+        uintptr_t handler = g->offset_low | ((uintptr_t)g->offset_middle << 16) |
+                            ((uintptr_t)g->offset_high << 32);
+        unsigned int ist = i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0;
+        if (handler != interrupt_vectors[i] || g->selector != 8 || g->reserved ||
+            g->flags != (i == 128 ? 0xee : 0x8e) || g->ist != ist) return 0;
+        if (ist && tss.ist[ist - 1] != (uintptr_t)&emergency_stacks[ist - 1][2 * PAGE_SIZE])
+            return 0;
+    }
+    return user_exception_status(19) == 136 && user_exception_status(16) == 136 &&
+           user_exception_status(6) == 132 && user_exception_status(13) == 139;
+}
+
 static void print_hex(uintptr_t value) {
     for (int shift = 60; shift >= 0; shift -= 4)
         serial_putc("0123456789abcdef"[(value >> shift) & 15]);
@@ -112,10 +144,7 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         print_hex(address);
     }
     if (frame->cs == USER_CS && !idt[vector].ist) {
-        if (vector == 6) process_exit(132); // SIGILL
-        if (vector == 0 || vector == 16 || vector == 19) process_exit(136); // SIGFPE
-        if (vector == 1 || vector == 3) process_exit(133); // SIGTRAP
-        process_exit(139); // SIGSEGV
+        process_exit(user_exception_status(vector));
     }
     serial_write(" unhandled interrupt vector=");
     print_hex(vector);
