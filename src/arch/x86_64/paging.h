@@ -24,7 +24,12 @@ static inline uintptr_t pmm_physical(const void* ptr) {
 typedef uint64_t pte_t;
 extern pte_t* kernel_page_dir;
 
+#define FB_VIRT_BASE 0xffffffffc0000000ul
+#define NIC_VIRT_BASE (FB_VIRT_BASE + 24 * 1024 * 1024)
+int map_device_page(uintptr_t virt, uintptr_t phys);
+pte_t* active_root(void);
 int paging_init(void);
+int paging_protections_enabled(void);
 int map_physical_memory(void);
 int map_ram_range(uintptr_t start, uintptr_t end);
 void enable_high_memory(void);

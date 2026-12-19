@@ -1,25 +1,32 @@
 #include "kernel/kernel.h"
 #include "drivers/serial/serial.h"
 #include "task.h"
+#include "drivers/vga/vga.h"
+#include "drivers/ata/ata.h"
+#include "drivers/keyboard/keyboard.h"
+#include "drivers/rtc/rtc.h"
+#include "kernel/gfx/fb.h"
+#include "kernel/net/net.h"
+#include "kernel/uring.h"
+#include "lib/lib.h"
 
 #define EFER_MSR 0xc0000080u
 #define EFER_LMA (1u << 10)
 
-// memory_init validated the boot string. Read it before dropping the low map.
-static int test_requested(const struct multiboot_info* info) {
-    if (!(info->flags & 4)) return 0;
-    const char* cmd = (const char*)(uintptr_t)info->cmdline;
-    while (*cmd) {
-        while (*cmd == ' ') cmd++;
-        const char* option = "longmode";
-        while (*option && *cmd == *option) {
-            option++;
-            cmd++;
-        }
-        if (!*option && (!*cmd || *cmd == ' ')) return 1;
-        while (*cmd && *cmd != ' ') cmd++;
+static void disk_worker(void* arg) {
+    (void)arg;
+    uring_disk_worker();
+}
+
+// The x86-64 idle task runs only when no other task is runnable. Poll in a
+// separate scheduled task so CPU-bound user processes cannot starve I/O.
+static void poll_worker(void* arg) {
+    (void)arg;
+    for (;;) {
+        net_update();
+        uring_poll();
+        sleep(10);
     }
-    return 0;
 }
 
 void OSmain(unsigned int magic, unsigned int addr) {
@@ -37,7 +44,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
     serial_write("entire: x86_64 long mode active\n");
     struct multiboot_info* info = (void*)(uintptr_t)addr;
     memory_init(info);
-    int test = memory_get_free() && test_requested(info);
+    // The bootloader's command line is no longer mapped after paging_init.
+    char cmdline[1024] = {0};
+    if (memory_get_free() && (info->flags & 4))
+        strncpy(cmdline, (const char*)(uintptr_t)info->cmdline, sizeof(cmdline) - 1);
+    int test = has_boot_option(cmdline, "longmode");
     interrupts_init();
     if (!paging_init()) {
         serial_write("entire: memory initialization failed\n");
@@ -59,10 +70,26 @@ void OSmain(unsigned int magic, unsigned int addr) {
         outb(0xf4, 0x11);
         return;
     }
-    const char* program = test ? "/bin/process_tests.elf" : "/bin/hello.elf";
-    int pid = launch_process(program, "");
-    int ok = pid > 0 && wait_for_task(pid) == 0;
-    if (!ok) serial_write("entire: user program failed\n");
-    if (test) outb(0xf4, ok ? 0x10 : 0x11);
-    for (;;) asm volatile("hlt");
+    vga_init();
+    if (fb_init()) vga_enable_framebuffer();
+    ata_init();
+    fs_init();
+    keyboard_init();
+    irq_register_handler(1, keyboard_handler_main);
+    irq_enable(1);
+    rtc_init();
+    for (int fd = 0; fd < 3; fd++) {
+        if (fs_open("/dev/tty0") != fd) {
+            serial_write("entire: console initialization failed\n");
+            outb(0xf4, 0x11);
+            return;
+        }
+    }
+    if (!create_task(disk_worker, NULL, NULL) || !create_task(poll_worker, NULL, NULL)) {
+        serial_write("entire: I/O worker creation failed\n");
+        outb(0xf4, 0x11);
+        return;
+    }
+    serial_write("entire: filesystem ready\n");
+    start_userspace(cmdline);
 }

@@ -58,20 +58,9 @@ toolchain-check:
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -e probe_start -o "$(BUILD_DIR)/toolchain/probe.elf" \
 		"$(BUILD_DIR)/toolchain/probe-asm.o" "$(BUILD_DIR)/toolchain/probe-c.o"
 
-ifeq ($(ARCH),i386)
-LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map
-
-# Source files
-KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
 USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
-# Object files (in build/)
-KERNEL_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(KERNEL_C_SRCS))
-USER_LIB_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_LIB_SRCS))
-USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
-
-ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
 ifeq ($(LOCK_ROOT),1)
 IMAGE = $(BUILD_DIR)/entire-locked.img
 CREDENTIAL_FLAGS = --locked
@@ -80,48 +69,19 @@ IMAGE = $(BUILD_DIR)/entire.img
 endif
 SHELL_ELF = $(BUILD_DIR)/shell.elf
 
+ifeq ($(ARCH),i386)
+LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map
+
+# Source files
+KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
+# Object files (in build/)
+KERNEL_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(KERNEL_C_SRCS))
+USER_LIB_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_LIB_SRCS))
+USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
+
+ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
-
-all: $(IMAGE)
-
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py Makefile
-	@rm -f $(IMAGE)
-	@mkdir -p $(dir $@)
-	dd if=/dev/zero of=$(IMAGE) bs=1M count=64
-	mke2fs -t ext2 -b 1024 $(IMAGE)
-	e2mkdir $(IMAGE):/bin || true
-	e2mkdir $(IMAGE):/etc || true
-	e2mkdir $(IMAGE):/root || true
-	e2mkdir $(IMAGE):/home || true
-	e2cp src/etc/passwd $(IMAGE):/etc/passwd
-	e2cp src/etc/groups $(IMAGE):/etc/groups
-	$(PYTHON) tools/init-credentials.py $(BUILD_DIR) $(CREDENTIAL_FLAGS)
-	e2cp $(BUILD_DIR)/shadow $(IMAGE):/etc/shadow
-	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
-	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt
-	e2cp $(SHELL_ELF) $(IMAGE):/shell.elf
-	debugfs -w -R 'sif /shell.elf mode 0100755' $(IMAGE) || true
-	e2cp $(SHELL_ELF) $(IMAGE):/bin/shell.elf
-	debugfs -w -R 'sif /bin/shell.elf mode 0100755' $(IMAGE) || true
-	for elf in $(USER_BIN_ELFS); do \
-		e2cp $$elf $(IMAGE):/bin/; \
-		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE) || true; \
-	done
-	@set -e; for path in / /etc /bin /home /root /shell.elf /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
-		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
-		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
-	done
-	@set -e; for path in / /etc /bin /home; do \
-		debugfs -w -R "sif $$path mode 040755" $(IMAGE); \
-	done
-	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
-	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
-	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
-	rm -f $(BUILD_DIR)/shadow
-	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
-	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
-	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 
 $(KERNEL): $(KERNEL_OBJS) $(ASM_OBJ) src/kernel/link.ld
 	$(LD) -m $(ELF_EMULATION) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(ASM_OBJ)
@@ -165,20 +125,17 @@ check:
 
 else
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
-KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c src/drivers/serial/serial.c \
-                src/drivers/pic/pic.c src/drivers/pit/pit.c
+KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c \
+                $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/startup.c src/lib/stdio.c
 KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
 $(KERNEL_OBJS): override CFLAGS += -O2
-ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o \
-          $(BUILD_DIR)/programs.o
+ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
-all: $(KERNEL)
-
-USER_LIB_OBJS = $(addprefix $(BUILD_DIR)/user/lib/,crt0.o syscalls.o string.o malloc.o)
-USER_PROGRAMS = hello process_tests
-USER_BIN_OBJS = $(addprefix $(BUILD_DIR)/user/user/,$(addsuffix .o,$(USER_PROGRAMS)))
-USER_BIN_ELFS = $(addprefix $(BUILD_DIR)/bin/,$(addsuffix .elf,$(USER_PROGRAMS)))
+USER_BIN_C_SRCS += src/user/process_tests.c
+USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
+USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
+USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
 
 $(BUILD_DIR)/user/%.o: src/%.c Makefile
 	@mkdir -p $(dir $@)
@@ -186,12 +143,11 @@ $(BUILD_DIR)/user/%.o: src/%.c Makefile
 
 -include $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d)
 
-$(USER_BIN_ELFS): $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/user/user/%.o $(USER_LIB_OBJS) src/arch/x86_64/user.ld
+$(SHELL_ELF): $(BUILD_DIR)/user/user/shell.o $(USER_LIB_OBJS) src/arch/x86_64/user.ld
+$(USER_BIN_ELFS): $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/user/%.o $(USER_LIB_OBJS) src/arch/x86_64/user.ld
+$(SHELL_ELF) $(USER_BIN_ELFS):
 	@mkdir -p $(dir $@)
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(USER_LIB_OBJS)
-
-$(BUILD_DIR)/programs.o: src/arch/x86_64/programs.asm $(USER_BIN_ELFS)
-	$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -I "$(BUILD_DIR)" -o $@ $<
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
@@ -201,20 +157,58 @@ $(KERNEL): $(KERNEL_ELF)
 	$(OBJCOPY) -O binary $< $@
 
 debug: QEMU_FLAGS += -s -S
-run debug: $(KERNEL)
-	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL)
+run debug: $(IMAGE)
+	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) -hda $(IMAGE) \
+		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
-smoketest: $(KERNEL)
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)"
+$(QEMU_TESTS) longmode: $(IMAGE)
+	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --arch x86_64
 
-check: smoketest
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" --memory 16
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" --memory 5120
-
-$(filter-out smoketest,$(QEMU_TESTS)):
-	@echo "The x86_64 port supports the boot smoke test only." >&2
-	@exit 1
+.PHONY: longmode
+check: longmode smoketest
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 16
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 5120
 endif
+
+all: $(IMAGE)
+
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py Makefile
+	@rm -f $(IMAGE)
+	@mkdir -p $(dir $@)
+	dd if=/dev/zero of=$(IMAGE) bs=1M count=64
+	mke2fs -t ext2 -b 1024 $(IMAGE)
+	e2mkdir $(IMAGE):/bin || true
+	e2mkdir $(IMAGE):/etc || true
+	e2mkdir $(IMAGE):/root || true
+	e2mkdir $(IMAGE):/home || true
+	e2cp src/etc/passwd $(IMAGE):/etc/passwd
+	e2cp src/etc/groups $(IMAGE):/etc/groups
+	$(PYTHON) tools/init-credentials.py $(BUILD_DIR) $(CREDENTIAL_FLAGS)
+	e2cp $(BUILD_DIR)/shadow $(IMAGE):/etc/shadow
+	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
+	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt
+	e2cp $(SHELL_ELF) $(IMAGE):/shell.elf
+	debugfs -w -R 'sif /shell.elf mode 0100755' $(IMAGE) || true
+	e2cp $(SHELL_ELF) $(IMAGE):/bin/shell.elf
+	debugfs -w -R 'sif /bin/shell.elf mode 0100755' $(IMAGE) || true
+	set -e; for elf in $(USER_BIN_ELFS); do \
+		e2cp $$elf $(IMAGE):/bin/; \
+		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE) || true; \
+	done
+	@set -e; for path in / /etc /bin /home /root /shell.elf /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
+		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
+	done
+	@set -e; for path in / /etc /bin /home; do \
+		debugfs -w -R "sif $$path mode 040755" $(IMAGE); \
+	done
+	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
+	rm -f $(BUILD_DIR)/shadow
+	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
+	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
+	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 
 # Keep kernel C code independent of the FPU/SSE state.
 $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only

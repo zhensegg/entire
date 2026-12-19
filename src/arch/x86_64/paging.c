@@ -23,7 +23,7 @@ void activate_address_space(pte_t* root) {
     asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(root)) : "memory");
 }
 
-static pte_t* active_root(void) {
+pte_t* active_root(void) {
     uintptr_t cr3;
     asm volatile("mov %%cr3, %0" : "=r"(cr3));
     return frame(cr3);
@@ -90,6 +90,13 @@ int map_ram_range(uintptr_t start, uintptr_t end) {
     return 1;
 }
 
+// Set up shared, supervisor-only uncached MMIO before creating user roots.
+int map_device_page(uintptr_t virt, uintptr_t phys) {
+    const pte_t uncached = (1u << 3) | (1u << 4);
+    if ((virt | phys) & (PAGE_SIZE - 1)) return -1;
+    return map_page(kernel_page_dir, virt, phys, PAGE_WRITE | PAGE_NX | uncached);
+}
+
 int paging_init(void) {
     kernel_page_dir = pmm_alloc_page();
     if (!kernel_page_dir) return 0;
@@ -99,6 +106,7 @@ int paging_init(void) {
         if (addr >= (uintptr_t)&kernel_readonly_end) flags |= PAGE_WRITE;
         if (map_page(kernel_page_dir, addr, addr, flags) < 0) return 0;
     }
+    if (map_device_page(VGA_MEMORY, VGA_MEMORY) < 0) return 0;
     if (!map_physical_memory()) return 0;
     activate_address_space(kernel_page_dir);
     enable_high_memory();
@@ -263,4 +271,10 @@ pte_t* clone_address_space(pte_t* parent, uintptr_t sp, const volatile unsigned 
 
 int resolve_write_fault(uintptr_t address) {
     return vmm_resolve_cow(active_root(), address);
+}
+
+int paging_protections_enabled(void) {
+    uintptr_t cr0;
+    asm volatile("mov %%cr0, %0" : "=r"(cr0));
+    return (cr0 & (1ul << 16)) && !(vmm_lookup(active_root(), KERNEL_START) & PAGE_WRITE);
 }

@@ -64,6 +64,24 @@ void sleep(unsigned int ms) {
     irq_restore(flags);
 }
 
+void sleep_on_io(void* object) {
+    uintptr_t flags = irq_save();
+    if (!current_task->signal) {
+        current_task->waiting_for_io = object;
+        current_task->state = WAITING;
+        yield();
+        current_task->waiting_for_io = NULL;
+    }
+    irq_restore(flags);
+}
+
+void wakeup_tasks_waiting_for_io(void* object) {
+    uintptr_t flags = irq_save();
+    for (struct task* task = boot.next; task != &boot; task = task->next)
+        if (task->state == WAITING && task->waiting_for_io == object) task->state = RUNNABLE;
+    irq_restore(flags);
+}
+
 static void run_task(void) {
     current_task->entry(current_task->arg);
     asm volatile("cli" ::: "memory");
@@ -86,7 +104,7 @@ struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
     }
     task->entry = entry;
     task->arg = arg;
-    task->root = root ? root : kernel_page_dir;
+    task->page_dir = root ? root : kernel_page_dir;
     task->fx.control = 0x037f;
     task->fx.mxcsr = 0x1f80;
     task->stack_top = (uintptr_t)task + TASK_PAGES * PAGE_SIZE;
@@ -125,9 +143,11 @@ static void idle_loop(void* arg) {
 int tasking_init(void) {
     if (!init_fx()) return 0;
     boot.next = boot.prev = &boot;
+    boot.cwd[0] = '/';
+    boot.umask = 022;
     current_task = &boot;
     boot.stack_top = (uintptr_t)&stack_top;
-    boot.root = kernel_page_dir;
+    boot.page_dir = kernel_page_dir;
     idle = allocate_task(idle_loop, NULL, NULL);
     if (!idle) return 0;
     pit_init(PIT_TICKS_PER_SECOND);
@@ -136,8 +156,8 @@ int tasking_init(void) {
     return 1;
 }
 
-static void release_task(struct task* task) {
-    if (task->root != kernel_page_dir) destroy_address_space(task->root);
+void release_task(struct task* task) {
+    if (task->page_dir != kernel_page_dir) destroy_address_space(task->page_dir);
     set_stack_guard((char*)task + PAGE_SIZE, 0);
     free_pages(task);
 }
@@ -150,14 +170,16 @@ void discard_task(struct task* task) {
     else release_task(task);
 }
 
-// Called with interrupts disabled. The interrupt return switches stacks,
-// so the previous task's memory can only be released on a later entry.
-struct interrupt_frame* schedule(struct interrupt_frame* frame) {
+// Called on the new stack, after switching CR3 and before a woken parent
+// can allocate again. A child may have consumed the last available frame.
+void release_retired_task(void) {
     if (retired) {
         release_task(retired);
         retired = NULL;
     }
+}
 
+struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     struct task* first = current_task == idle ? &boot : current_task->next;
     if (current_task->state == EXITED) discard_task(current_task);
     struct task* next = idle;
@@ -177,7 +199,7 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     current_task->frame = frame;
     asm volatile("fxsave64 %0" : "=m"(current_task->fx));
     restore_fx(next);
-    if (next->root != current_task->root) activate_address_space(next->root);
+    if (next->page_dir != current_task->page_dir) activate_address_space(next->page_dir);
     set_kernel_stack(next->stack_top);
     current_task = next;
     return next->frame;

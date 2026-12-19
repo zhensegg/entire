@@ -166,6 +166,7 @@ int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, u
         for (int k = 0; k < 40; k++) {
             net_arp_request(target);
             for (int j = 0; j < 10; j++) {
+                if (task_interrupted()) return -1;
                 sleep(10);
                 if (net_arp_cached(target)) break;
             }
@@ -361,7 +362,7 @@ int icmp_ping(unsigned int ip, unsigned int timeout_ms) {
     }
 
     unsigned int deadline = get_ticks() + timeout_ms / 10 + 1;
-    while (get_ticks() < deadline) {
+    while (get_ticks() < deadline && !task_interrupted()) {
         sleep(100);
         if (g_ping.got) {
             unsigned int ttl = g_ping.ttl;

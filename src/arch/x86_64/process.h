@@ -9,7 +9,7 @@ struct process {
     struct task *task, *parent;
     int pid, status;
     uintptr_t heap_start, heap_end;
-    unsigned int uid, gid, mask;
+    unsigned int uid, gid;
     char name[32];
 };
 

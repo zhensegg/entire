@@ -34,13 +34,10 @@ void keyboard_init(void) {
     caps_lock = 0;
 }
 
-// Called from assembly ISR
+// Both interrupt entry paths acknowledge the PIC after this handler returns.
 void keyboard_handler_main(void) {
     unsigned char status = inb(0x64);
-    if (!(status & 1)) {
-        outb(0x20, 0x20);
-        return;
-    }
+    if (!(status & 1)) return;
     unsigned char scancode = inb(0x60);
     int pushed = 0; // Buffer received new bytes: blocked readers must wake up.
     
@@ -128,15 +125,13 @@ void keyboard_handler_main(void) {
         wakeup_tasks_waiting_for_io(&key_buffer);
     }
     
-    // Send End of Interrupt to PIC
-    outb(0x20, 0x20);
 }
 
 
 int keyboard_getchar(void) {
     unsigned int flags = irq_save();
     for (;;) {
-        if (!task_console_can_read()) {
+        if (task_interrupted() || !task_console_can_read()) {
             irq_restore(flags);
             return -1;
         }

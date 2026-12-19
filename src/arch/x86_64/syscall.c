@@ -1,19 +1,37 @@
 #include "process.h"
 #include "abi/system.h"
 #include "drivers/pit/pit.h"
-#include "drivers/serial/serial.h"
+#include "drivers/vga/vga.h"
+#include "drivers/rtc/rtc.h"
+#include "kernel/syscall.h"
+#include "kernel/gfx/fb.h"
+#include "kernel/uring.h"
 #include "lib/lib.h"
 
-static int user_buffer(uintptr_t addr, size_t size, int writable) {
+// uring workers temporarily activate the owner's address space.
+static int check_range(uintptr_t addr, size_t size, int writable, int prepare) {
     if (addr < USER_IMAGE_BASE || addr >= USER_STACK_TOP || size > USER_STACK_TOP - addr)
         return 0;
-    pte_t* root = current_task->root;
+    pte_t* root = active_root();
     for (uintptr_t page = addr & ~(PAGE_SIZE - 1ul); page < addr + size; page += PAGE_SIZE) {
         pte_t entry = vmm_lookup(root, page);
         if ((entry & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
-        if (writable && !(entry & PAGE_WRITE) && vmm_resolve_cow(root, page) < 0) return 0;
+        if (writable && !(entry & (PAGE_WRITE | PAGE_COW))) return 0;
+        if (prepare && (entry & PAGE_COW) && vmm_resolve_cow(root, page) < 0) return 0;
     }
     return 1;
+}
+
+int validate_user_buffer(const void* ptr, unsigned int size, int writable) {
+    return check_range((uintptr_t)ptr, size, writable, 0);
+}
+
+int prepare_user_write(void* ptr, unsigned int size) {
+    return check_range((uintptr_t)ptr, size, 1, 1);
+}
+
+static int user_buffer(uintptr_t addr, size_t size, int writable) {
+    return check_range(addr, size, writable, writable);
 }
 
 static int copy_string(char* dst, size_t capacity, uintptr_t addr) {
@@ -31,7 +49,7 @@ static uintptr_t heap_break(uintptr_t requested) {
     if (requested < p->heap_start || requested > USER_HEAP_LIMIT) return -1;
     uintptr_t old = (p->heap_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul);
     uintptr_t top = (requested + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul);
-    pte_t* root = current_task->root;
+    pte_t* root = current_task->page_dir;
     if (top > old && top - old > memory_get_free()) return -1;
     for (uintptr_t addr = old; addr < top; addr += PAGE_SIZE) {
         void* page = pmm_alloc_page();
@@ -57,23 +75,60 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
     char path[EXEC_PATH_SIZE], args[EXEC_ARGS_SIZE];
     switch (frame->rax) {
         case 1:
-            if (!copy_string(args, sizeof(args), a)) return -1;
-            serial_write(args);
+            if (!task_console_can_write() || !copy_string(args, sizeof(args), a)) return -1;
+            vga_print(args);
             return 0;
         case 2:
             process_exit((int)a);
+        case 3:
+            if (c > __INT_MAX__ || !user_buffer(b, c, 1)) return -1;
+            return fs_read(a, (char*)b, c);
         case 4:
             if (!copy_string(path, sizeof(path), a)) return -1;
-            return launch_process(path, "");
+            return launch_process(path, "", 0);
         case 5:
             return wait_for_task(a);
+        case 6:
+            if (!copy_string(path, sizeof(path), a)) return -1;
+            return fs_open(path);
         case 7:
-            if ((a != 1 && a != 2) || c > __INT_MAX__ || !user_buffer(b, c, 0)) return -1;
-            for (size_t i = 0; i < c; i++) {
-                if (current_task->signal) return -1;
-                serial_putc(((const char*)b)[i]);
-            }
-            return c;
+            if (c > __INT_MAX__ || !user_buffer(b, c, 0)) return -1;
+            return fs_write(a, (const char*)b, c);
+        case 8:
+            return fs_close(a);
+        case 9:
+            if (b > __UINT32_MAX__) return -1;
+            return fs_seek(a, b);
+        case 10:
+            return copy_string(path, sizeof(path), a) ? fs_create_dir(path) : -1;
+        case 11:
+            if (!copy_string(path, sizeof(path), a) || c > __INT_MAX__ || !user_buffer(b, c, 1))
+                return -1;
+            return fs_list(path, (char*)b, c, frame->rsi);
+        case 12:
+            return copy_string(path, sizeof(path), a) ? fs_delete(path) : -1;
+        case 13:
+            return copy_string(path, sizeof(path), a) ? fs_change_dir(path) : -1;
+        case 14: {
+            if (b > __INT_MAX__) return -1;
+            if (!validate_user_buffer((void*)a, b, 1)) return -1;
+            size_t bytes = strlen(fs_get_cwd()) + 1;
+            if (bytes > b || !prepare_user_write((void*)a, bytes)) return -1;
+            memcpy((void*)a, fs_get_cwd(), bytes);
+            return 0;
+        }
+        case 15:
+            return copy_string(path, sizeof(path), a) ? fs_create_file(path) : -1;
+        case 16: {
+            int* t = (int*)a;
+            if (!user_buffer(a, 6 * sizeof(int), 1)) return -1;
+            rtc_getDate(&t[2], &t[1], &t[0]);
+            rtc_getTime(&t[3], &t[4], &t[5]);
+            return 0;
+        }
+        case 17:
+            if (!user_buffer(a, 2 * sizeof(int), 1)) return -1;
+            return fs_pipe((int*)a);
         case 18:
         case 34:
             return fork_process(frame);
@@ -84,6 +139,8 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return exec_process(frame, path, args);
         case 20:
             return heap_break(a);
+        case 21:
+            return fs_dup2(a, b);
         case 22:
             sleep(a);
             return 0;
@@ -94,26 +151,38 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
                 !user_buffer(a, b * sizeof(struct process_info), 1)) return -1;
             return list_processes((void*)a, b);
         case 25:
-        case 33:
             return p->uid;
         case 26:
-            if (p->uid && p->uid != a) return -1;
-            p->uid = a;
+            if (current_task->euid && p->uid != a) return -1;
+            current_task->euid = p->uid = a;
             return 0;
         case 27:
             return p->gid;
         case 28:
-            if (p->uid && p->gid != a) return -1;
-            p->gid = a;
+            if (current_task->euid && p->gid != a) return -1;
+            current_task->egid = p->gid = a;
             return 0;
+        case 29:
+            return copy_string(path, sizeof(path), a) ? fs_chown(path, b, c) : -1;
+        case 30:
+            return copy_string(path, sizeof(path), a) ? fs_chmod(path, b) : -1;
         case 31: {
-            unsigned int old = p->mask;
-            p->mask = a & 0777;
+            unsigned int old = current_task->umask;
+            current_task->umask = a & 0777;
             return old;
         }
+        case 32:
+            if (!copy_string(path, sizeof(path), a) || !user_buffer(b, sizeof(struct fs_stat), 1))
+                return -1;
+            return fs_stat(path, (struct fs_stat*)b);
+        case 33:
+            return current_task->euid;
         case 35: {
             if (!user_buffer(a, sizeof(struct system_info), 1)) return -1;
             struct system_info info = {
+                .display_width = fb_is_active() ? fb_width() : VGA_WIDTH,
+                .display_height = fb_is_active() ? fb_height() : VGA_HEIGHT,
+                .framebuffer = fb_is_active(),
                 .uptime_seconds = get_ticks() / PIT_TICKS_PER_SECOND,
                 .memory_total_kib = memory_get_total() / 1024,
                 .memory_used_kib = memory_get_used() / 1024,
@@ -121,6 +190,23 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             memcpy((void*)a, &info, sizeof(info));
             return 0;
         }
+        case 36:
+            if (current_task->euid || c > 65536 || frame->rdi > 65536 ||
+                !copy_string(path, sizeof(path), a) || (c && !user_buffer(b, c, 0)) ||
+                (frame->rdi && !user_buffer(frame->rsi, frame->rdi, 0))) return -1;
+            return fs_replace_file(path, (const char*)b, c, (const char*)frame->rsi, frame->rdi);
+        case 100:
+            return sys_uring_create(a);
+        case 101: {
+            struct uring_sqe sqe;
+            if (!user_buffer(b, sizeof(sqe), 0)) return -1;
+            memcpy(&sqe, (const void*)b, sizeof(sqe));
+            return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg);
+        }
+        case 102:
+            return sys_uring_wait(a, (struct uring_cqe*)b, c, frame->rsi);
+        case 103:
+            return sys_uring_free(a);
         default:
             return -1;
     }

@@ -1,6 +1,10 @@
 #ifndef TASK_H
 #define TASK_H
 
+#ifdef __x86_64__
+#include "../arch/x86_64/task.h"
+#else
+
 #include "kernel.h"
 #include "../memory/memory.h"
 #include "../memory/paging.h"
@@ -83,4 +87,13 @@ struct task* task_get_by_id(unsigned int pid);
 
 unsigned int timer_handler(unsigned int esp);
 
+#endif
+
+static inline int task_interrupted(void) {
+#ifdef __x86_64__
+    return current_task->signal != 0;
+#else
+    return current_task->pending_signals != 0;
+#endif
+}
 #endif

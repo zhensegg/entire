@@ -6,10 +6,7 @@
 #include "../serial/serial.h"
 #include "../../lib/lib.h"
 
-// Intel 82540EM ("e1000") driver for QEMU. All DMA structures live in the
-// identity-mapped low memory (0..128MB), which the kernel maps at boot, so
-// physical addresses are used directly by the NIC and by the CPU.
-
+// Keep CPU pointers separate from the 64-bit DMA addresses seen by the NIC.
 #define E1000_VENDOR 0x8086
 #define E1000_DEVICE 0x100E
 
@@ -48,7 +45,7 @@
 #define TCTL_PSP   0x00000008
 
 struct rx_desc {
-    unsigned long long addr;     // 64-bit buffer address (high dword = 0)
+    unsigned long long addr;     // 64-bit buffer address
     unsigned short length;       // offset 8
     unsigned short checksum;     // offset 10
     unsigned char status;        // offset 12
@@ -57,7 +54,7 @@ struct rx_desc {
 } __attribute__((packed));
 
 struct tx_desc {
-    unsigned long long addr;     // 64-bit buffer address (high dword = 0)
+    unsigned long long addr;     // 64-bit buffer address
     unsigned short length;       // offset 8
     unsigned char cso;           // offset 10
     unsigned char cmd;           // offset 11
@@ -75,8 +72,8 @@ struct tx_desc {
 
 static volatile unsigned int* mmio = NULL;
 static unsigned char mac[6];
-static unsigned int rx_buffers[E1000_RX_DESC_COUNT];
-static unsigned int tx_buffers[E1000_TX_DESC_COUNT];
+static void* rx_buffers[E1000_RX_DESC_COUNT];
+static void* tx_buffers[E1000_TX_DESC_COUNT];
 static struct rx_desc* rx_ring = NULL;
 static struct tx_desc* tx_ring = NULL;
 static int rx_next = 0;
@@ -157,7 +154,7 @@ int e1000_init(void) {
     unsigned int phys = bar0 & 0xFFFFFFF0u;
 
     for (unsigned int off = 0; off < 0x9000; off += PAGE_SIZE) {
-        vmm_map_page(NIC_VIRT_BASE + off, phys + off, PAGE_PRESENT | PAGE_WRITE);
+        if (map_device_page(NIC_VIRT_BASE + off, phys + off) < 0) return -1;
     }
     mmio = (volatile unsigned int*)NIC_VIRT_BASE;
 
@@ -184,21 +181,21 @@ int e1000_init(void) {
         return -1;
     }
     for (int i = 0; i < E1000_RX_DESC_COUNT; i++) {
-        rx_buffers[i] = (unsigned int)pmm_alloc_page();
+        rx_buffers[i] = pmm_alloc_page();
         if (!rx_buffers[i]) return -1;
-        rx_ring[i].addr = pmm_physical((void*)rx_buffers[i]);
+        rx_ring[i].addr = pmm_physical(rx_buffers[i]);
         rx_ring[i].status = 0;
     }
     for (int i = 0; i < E1000_TX_DESC_COUNT; i++) {
-        tx_buffers[i] = (unsigned int)pmm_alloc_page();
+        tx_buffers[i] = pmm_alloc_page();
         if (!tx_buffers[i]) return -1;
-        tx_ring[i].addr = pmm_physical((void*)tx_buffers[i]);
+        tx_ring[i].addr = pmm_physical(tx_buffers[i]);
         tx_ring[i].status = 0;
     }
 
     // RX ring config
     reg_write(REG_RDBAL, pmm_physical(rx_ring));
-    reg_write(REG_RDBAH, 0);
+    reg_write(REG_RDBAH, (uint64_t)pmm_physical(rx_ring) >> 32);
     reg_write(REG_RDLEN, E1000_RX_DESC_COUNT * 16);
     reg_write(REG_RDH, 0);
     reg_write(REG_RDT, E1000_RX_DESC_COUNT - 1);
@@ -206,7 +203,7 @@ int e1000_init(void) {
 
     // TX ring config
     reg_write(REG_TDBAL, pmm_physical(tx_ring));
-    reg_write(REG_TDBAH, 0);
+    reg_write(REG_TDBAH, (uint64_t)pmm_physical(tx_ring) >> 32);
     reg_write(REG_TDLEN, E1000_TX_DESC_COUNT * 16);
     reg_write(REG_TDH, 0);
     reg_write(REG_TDT, 0);
@@ -276,7 +273,7 @@ int e1000_send(const unsigned char* data, unsigned int len) {
     }
     if (!free_slots) tx_tail = (tx_tail + 1) % E1000_TX_DESC_COUNT;
 
-    memcpy((void*)tx_buffers[tx_head], data, len);
+    memcpy(tx_buffers[tx_head], data, len);
     tx_ring[tx_head].length = (unsigned short)len;
     tx_ring[tx_head].cmd = TX_CMD_EOP | TX_CMD_IFCS | TX_CMD_RS;
     tx_ring[tx_head].status = 0;

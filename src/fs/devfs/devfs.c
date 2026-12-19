@@ -36,8 +36,6 @@ static int devfs_write(const char* path, const char* data, size_t size, unsigned
     (void)offset;
     if (strcmp(path, "tty0") == 0) {
         if (!task_console_can_write()) return -1;
-        extern void* kmalloc(unsigned int size);
-        extern void kfree(void* ptr);
         char* temp = (char*)kmalloc(size + 1);
         if (temp) {
             for (size_t i = 0; i < size; i++) temp[i] = data[i];

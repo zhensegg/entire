@@ -124,7 +124,7 @@ void uring_poll(void) {
                 break;
             }
             if (ring->queue[j].file && !fs_file_is_disk(ring->queue[j].file)) {
-                unsigned int saved_cr3;
+                uintptr_t saved_cr3;
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
                 asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(ring->owner->page_dir)) : "memory");
                 run_request(&ring->queue[j]);
@@ -151,7 +151,7 @@ static int copy_disk_buffer(char* buffer, char* user, unsigned int size, int to_
             sleep(10);
             continue;
         }
-        unsigned int saved_cr3;
+        uintptr_t saved_cr3;
         asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
         asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(disk_ring->owner->page_dir)) : "memory");
         int valid = validate_user_buffer(user + offset, chunk, to_user);
@@ -260,6 +260,7 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
     unsigned int timeout_ticks = timeout_ms / 10 + (timeout_ms % 10 != 0);
 
     for (;;) {
+        if (task_interrupted()) return -1;
         int completed = 0;
         for (unsigned int i = 0; i < ring->count; i++) {
             completed += ring->queue[i].file == NULL;

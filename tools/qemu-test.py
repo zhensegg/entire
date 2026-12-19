@@ -76,13 +76,12 @@ def main():
     parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
                                          "identitytests", "ttytests", "longmode"))
     parser.add_argument("kernel")
-    parser.add_argument("image", nargs="?")
+    parser.add_argument("image")
+    parser.add_argument("--arch", choices=("i386", "x86_64"), default="i386")
     parser.add_argument("--timeout", type=float, help="timeout in seconds (default: 30, or 240 for identitytests)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
     long_mode = args.test == "longmode"
-    if not long_mode and not args.image:
-        parser.error("this test requires a disk image")
     if args.timeout is None:
         args.timeout = 240 if args.test == "identitytests" else 30
     mode, marker = {
@@ -101,7 +100,7 @@ def main():
     network_test = stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-x86_64" if long_mode else "qemu-system-i386",
+        "qemu-system-x86_64" if long_mode else f"qemu-system-{args.arch}",
         "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-kernel", args.kernel,
@@ -111,13 +110,13 @@ def main():
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "COW_OK", "MEMORY_OK",
                       "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
-                      "RING3_OK", "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
+                      "RING3_OK", "URING_TIMEOUT_OK", "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
                       "ELF64_ARG_OK", "EXEC_OK", "SIGNALS_OK"]
             if args.memory == 16:
                 checks.append("COW_OOM_OK")
             if args.memory > 4096:
                 checks.append("PHYSICAL_ABOVE_4G_OK")
-            boot(command, mode, marker, [], args.timeout, checks)
+            boot(command, mode, marker, ["-snapshot", "-hda", args.image], args.timeout, checks)
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "ttytests":

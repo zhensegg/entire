@@ -1,9 +1,11 @@
 #include "process.h"
+#include "kernel/uring.h"
 #include "lib/lib.h"
 
 // Retain only the wait record after exit. The scheduler releases the stack,
 // page tables and private frames independently of when the parent calls wait.
 static struct process* processes;
+static unsigned int console_pid;
 static unsigned int next_pid = 2; // The boot and idle tasks are outside the signal API.
 
 static void install_image(struct process* p, const struct image* image,
@@ -11,6 +13,8 @@ static void install_image(struct process* p, const struct image* image,
     strncpy(p->name, path, sizeof(p->name) - 1);
     p->name[sizeof(p->name) - 1] = 0;
     p->heap_start = p->heap_end = image->heap;
+    if (image->stat.mode & 04000) p->task->euid = image->stat.uid;
+    if (image->stat.mode & 02000) p->task->egid = image->stat.gid;
     *frame = (struct interrupt_frame){
         .cs = USER_CS, .ss = USER_SS, .rip = image->entry, .rsp = image->stack,
         .rflags = 0x202, .rdi = image->argc, .rsi = image->argv,
@@ -25,11 +29,20 @@ static struct process* new_process(pte_t* root) {
         destroy_address_space(root);
         return NULL;
     }
-    *p = (struct process){.task = task, .parent = current_task, .mask = 022};
+    if (fs_init_task_files(task, current_task) < 0) {
+        release_task(task);
+        kfree(p);
+        return NULL;
+    }
+    *p = (struct process){.task = task, .parent = current_task};
+    task->euid = current_task->euid;
+    task->egid = current_task->egid;
+    task->umask = current_task->umask;
+    task->console_session = current_task->console_session;
+    strcpy(task->cwd, current_task->cwd);
     if (current_task->process) {
         p->uid = current_task->process->uid;
         p->gid = current_task->process->gid;
-        p->mask = current_task->process->mask;
     }
     task->process = p;
     return p;
@@ -41,7 +54,7 @@ static struct process* find_process(unsigned int pid) {
     return NULL;
 }
 
-static int publish(struct process* p) {
+static int publish(struct process* p, int console) {
     uintptr_t flags = irq_save();
     int pid;
     do {
@@ -49,6 +62,9 @@ static int publish(struct process* p) {
         if (next_pid > __INT_MAX__) next_pid = 2;
     } while (find_process(pid));
     p->pid = pid;
+    if (console) console_pid = p->task->console_session = pid;
+    // A logout may have interrupted a fork while it was copying descriptors.
+    if (p->task->console_session != console_pid) p->task->signal = 9;
     p->next = processes;
     processes = p;
     enqueue_task(p->task);
@@ -56,17 +72,19 @@ static int publish(struct process* p) {
     return pid;
 }
 
-int launch_process(const char* path, const char* args) {
+int launch_process(const char* path, const char* args, int console) {
     struct image image;
     if (!load_image(&image, path, args)) return -1;
-    struct process* p = new_process(image.root);
+    struct process* p = new_process(image.page_dir);
     if (!p) return -1;
     install_image(p, &image, p->task->frame, path);
-    return publish(p);
+    return publish(p, console);
 }
 
 int fork_process(const struct interrupt_frame* frame) {
-    pte_t* root = clone_address_space(current_task->root, frame->rsp, &current_task->signal);
+    current_task->fork_in_progress = 1;
+    pte_t* root = clone_address_space(current_task->page_dir, frame->rsp, &current_task->signal);
+    current_task->fork_in_progress = 0;
     if (!root) return -1;
     struct process* p = new_process(root);
     if (!p) return -1;
@@ -77,7 +95,8 @@ int fork_process(const struct interrupt_frame* frame) {
     *p->task->frame = *frame;
     p->task->frame->rax = 0;
     asm volatile("fxsave64 %0" : "=m"(p->task->fx));
-    return publish(p);
+    p->task->foreground_child = frame->rax == 34;
+    return publish(p, 0);
 }
 
 int exec_process(struct interrupt_frame* frame, const char* path, const char* args) {
@@ -86,9 +105,10 @@ int exec_process(struct interrupt_frame* frame, const char* path, const char* ar
 
     // Publish the new image and its return frame in one scheduler-visible step.
     uintptr_t flags = irq_save();
-    pte_t* old = current_task->root;
-    current_task->root = image.root;
-    activate_address_space(image.root);
+    uring_release_task(current_task);
+    pte_t* old = current_task->page_dir;
+    current_task->page_dir = image.page_dir;
+    activate_address_space(image.page_dir);
     install_image(current_task->process, &image, frame, path);
     reset_fx();
     irq_restore(flags);
@@ -123,9 +143,55 @@ int wait_for_task(int pid) {
     return status;
 }
 
+static void interrupt_task(struct task* task, unsigned int signal) {
+    if (task->signal != 9) task->signal = signal;
+    task->state = RUNNABLE;
+}
+
+static int foreground(struct task* task) {
+    while (task && task->process && task->foreground_child) {
+        task = task->process->parent;
+        if (task && task->process && (unsigned int)task->process->pid == console_pid) return 1;
+    }
+    return 0;
+}
+
+int task_console_can_read(void) {
+    if (!current_task->process) return 1;
+    uintptr_t flags = irq_save();
+    int allowed = console_pid && current_task->console_session == console_pid &&
+                  ((unsigned int)current_task->process->pid == console_pid || foreground(current_task));
+    irq_restore(flags);
+    return allowed;
+}
+
+int task_console_can_write(void) {
+    return !current_task->process || current_task->console_session == console_pid;
+}
+
+// Called by IRQ1. Interrupt the leaves of the foreground pipeline only.
+void task_interrupt_console(void) {
+    if (!console_pid) return;
+    for (struct process* p = processes; p; p = p->next) {
+        if (!foreground(p->task)) continue;
+        struct process* child = processes;
+        while (child && !(child->parent == p->task && child->task && child->task->foreground_child))
+            child = child->next;
+        if (!child) interrupt_task(p->task, 2);
+    }
+}
+
 // Interrupts are disabled while updating the family and run queue.
 static void finish(struct process* p, int status) {
     struct task* task = p->task;
+    uring_release_task(task);
+    fs_close_task_files(task);
+    if ((unsigned int)p->pid == console_pid) {
+        for (struct process* job = processes; job; job = job->next)
+            if (job->task && job->task != task && job->task->console_session == console_pid)
+                interrupt_task(job->task, 9);
+        console_pid = 0;
+    }
     for (struct process* child = processes; child; ) {
         struct process* next = child->next;
         if (child->parent == task) {
@@ -154,7 +220,7 @@ int signal_process(unsigned int pid, int signal) {
     uintptr_t flags = irq_save();
     struct process* p = find_process(pid);
     unsigned int uid = current_task->process->uid;
-    if (!p || !p->task || (uid && uid != p->uid)) {
+    if (!p || !p->task || (current_task->euid && current_task->euid != p->uid && uid != p->uid)) {
         irq_restore(flags);
         return -1;
     }
@@ -164,8 +230,7 @@ int signal_process(unsigned int pid, int signal) {
         discard_task(target);
     } else if (signal) {
         // A blocked or preempted syscall must unwind its own kernel stack.
-        if (target->signal != 9) target->signal = signal;
-        target->state = RUNNABLE;
+        interrupt_task(target, signal);
     }
     irq_restore(flags);
     return 0;
@@ -175,10 +240,10 @@ int list_processes(struct process_info* buffer, int capacity) {
     uintptr_t flags = irq_save();
     int count = 0;
     for (struct process* p = processes; p && count < capacity; p = p->next) {
-        if (!p->task) continue;
         struct process_info* info = &buffer[count++];
         info->id = p->pid;
-        if (p->task == current_task) info->state = TASK_RUNNING;
+        if (!p->task) info->state = TASK_ZOMBIE;
+        else if (p->task == current_task) info->state = TASK_RUNNING;
         else info->state = p->task->state == RUNNABLE ? TASK_READY : TASK_SLEEPING;
         memcpy(info->name, p->name, sizeof(info->name));
     }

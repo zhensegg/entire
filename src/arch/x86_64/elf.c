@@ -19,15 +19,9 @@ struct program_header {
 _Static_assert(sizeof(struct elf_header) == 64, "ELF64 header layout");
 _Static_assert(sizeof(struct program_header) == 56, "ELF64 program header layout");
 
-extern const uint8_t hello_start[], hello_end[], process_tests_start[], process_tests_end[];
-
-static const struct {
-    const char* path;
-    const uint8_t *start, *end;
-} programs[] = {
-    {"/bin/hello.elf", hello_start, hello_end},
-    {"/bin/process_tests.elf", process_tests_start, process_tests_end},
-};
+static int read_at(int fd, void* dst, unsigned int offset, unsigned int size) {
+    return fs_seek(fd, offset) == 0 && fs_read(fd, dst, size) == (int)size;
+}
 
 static void* new_page(pte_t* root, uintptr_t addr, pte_t flags) {
     void* page = pmm_alloc_page();
@@ -40,7 +34,7 @@ static void* new_page(pte_t* root, uintptr_t addr, pte_t flags) {
 }
 
 static int load_segment(struct image* image, const struct program_header* ph,
-                        const uint8_t* file, size_t size) {
+                        int fd, size_t size) {
     if (ph->filesz > ph->memsz || ph->offset > size || ph->filesz > size - ph->offset ||
         ph->vaddr < USER_IMAGE_BASE || ph->vaddr >= USER_HEAP_LIMIT ||
         ph->memsz > USER_HEAP_LIMIT - ph->vaddr) return 0;
@@ -53,15 +47,16 @@ static int load_segment(struct image* image, const struct program_header* ph,
     pte_t flags = (writable ? PAGE_WRITE : 0) | (executable ? 0 : PAGE_NX);
     uintptr_t end = ph->vaddr + ph->memsz;
     for (uintptr_t addr = ph->vaddr; addr < end; ) {
+        if (current_task->signal) return 0;
         uintptr_t base = addr & ~(PAGE_SIZE - 1ul);
-        uint8_t* page = new_page(image->root, base, flags);
+        uint8_t* page = new_page(image->page_dir, base, flags);
         if (!page) return 0;
         // The direct map allows filling even RX pages without changing CR3.
         size_t offset = addr - ph->vaddr;
         if (offset < ph->filesz) {
             size_t bytes = ph->filesz - offset;
             if (bytes > base + PAGE_SIZE - addr) bytes = base + PAGE_SIZE - addr;
-            memcpy(page + (addr - base), file + ph->offset + offset, bytes);
+            if (!read_at(fd, page + (addr - base), ph->offset + offset, bytes)) return 0;
         }
         addr = base + PAGE_SIZE;
         if (addr > image->heap) image->heap = addr;
@@ -69,10 +64,9 @@ static int load_segment(struct image* image, const struct program_header* ph,
     return 1;
 }
 
-static int load_segments(struct image* image, const uint8_t* file, size_t size) {
+static int load_segments(struct image* image, int fd, size_t size) {
     struct elf_header header;
-    if (size < sizeof(header)) return 0;
-    memcpy(&header, file, sizeof(header));
+    if (size < sizeof(header) || !read_at(fd, &header, 0, sizeof(header))) return 0;
     if (memcmp(header.ident, "\177ELF\2\1\1", 7) || header.type != 2 ||
         header.machine != 62 || header.version != 1 || header.size != sizeof(header) ||
         header.phsize != sizeof(struct program_header) || header.phoff > size ||
@@ -80,10 +74,10 @@ static int load_segments(struct image* image, const uint8_t* file, size_t size) 
 
     for (size_t i = 0; i < header.phnum; i++) {
         struct program_header ph;
-        memcpy(&ph, file + header.phoff + i * sizeof(ph), sizeof(ph));
+        if (!read_at(fd, &ph, header.phoff + i * sizeof(ph), sizeof(ph))) return 0;
         if (ph.type == PT_DYNAMIC || ph.type == PT_INTERP) return 0;
         if (ph.type != PT_LOAD || (!ph.memsz && !ph.filesz)) continue;
-        if (!load_segment(image, &ph, file, size)) return 0;
+        if (!load_segment(image, &ph, fd, size)) return 0;
         if ((ph.flags & 1) && header.entry >= ph.vaddr && header.entry < ph.vaddr + ph.filesz)
             image->entry = header.entry;
     }
@@ -93,7 +87,7 @@ static int load_segments(struct image* image, const uint8_t* file, size_t size) 
 static int build_stack(struct image* image, const char* path, const char* args) {
     uint8_t* top = NULL;
     for (uintptr_t addr = USER_STACK_BASE; addr < USER_STACK_TOP; addr += PAGE_SIZE) {
-        top = new_page(image->root, addr, PAGE_WRITE | PAGE_NX);
+        top = new_page(image->page_dir, addr, PAGE_WRITE | PAGE_NX);
         if (!top) return 0;
     }
 
@@ -124,15 +118,29 @@ static int build_stack(struct image* image, const char* path, const char* args) 
 }
 
 int load_image(struct image* image, const char* path, const char* args) {
-    for (size_t i = 0; i < sizeof(programs) / sizeof(programs[0]); i++) {
-        if (strcmp(programs[i].path, path)) continue;
-        *image = (struct image){.root = create_address_space()};
-        if (!image->root) return 0;
-        size_t size = (uintptr_t)programs[i].end - (uintptr_t)programs[i].start;
-        if (load_segments(image, programs[i].start, size) && build_stack(image, path, args))
-            return 1;
-        destroy_address_space(image->root);
-        return 0;
-    }
-    return 0;
+    *image = (struct image){0};
+    struct fs_stat* st = &image->stat;
+    int ok = 0;
+    // Keep permission checks, headers and all segment reads on the same image.
+    fs_lock_disk();
+    if (fs_stat(path, st) < 0 || (st->mode & 0170000u) != 0100000u) goto done;
+    unsigned int shift = st->uid == current_task->euid ? 6 : st->gid == current_task->egid ? 3 : 0;
+    if (current_task->euid && !(st->mode & (1u << shift))) goto done;
+    int fd = fs_open(path);
+    if (fd < 0) goto done;
+    image->page_dir = create_address_space();
+    ok = image->page_dir && load_segments(image, fd, st->size) && build_stack(image, path, args);
+    fs_close(fd);
+    if (!ok) destroy_address_space(image->page_dir);
+done:
+    fs_unlock_disk();
+    return ok;
+}
+
+int elf_load(const char* path) {
+    return launch_process(path, "", 0);
+}
+
+int elf_load_console(const char* path) {
+    return launch_process(path, "", 1);
 }

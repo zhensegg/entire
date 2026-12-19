@@ -2,6 +2,7 @@
 #define X86_64_TASK_H
 
 #include "memory/paging.h"
+#include "fs/fs.h"
 
 // Stack layout shared with interrupts.asm, including the synthetic error slot.
 struct interrupt_frame {
@@ -17,12 +18,13 @@ _Static_assert(sizeof(struct interrupt_frame) == 22 * 8, "Interrupt frame size")
 #define EXEC_ARGS_SIZE 1024
 
 struct image {
-    pte_t* root;
+    pte_t* page_dir;
+    struct fs_stat stat;
     uintptr_t heap, entry, stack, argc, argv;
 };
 
 int load_image(struct image* image, const char* path, const char* args);
-int launch_process(const char* path, const char* args);
+int launch_process(const char* path, const char* args, int console);
 int wait_for_task(int pid);
 void process_exit(int status) __attribute__((noreturn));
 void syscall_dispatch(struct interrupt_frame* frame);
@@ -41,13 +43,21 @@ struct task {
     struct task *prev, *next;
     struct interrupt_frame* frame;
     uintptr_t stack_top;
-    pte_t* root;
+    pte_t* page_dir;
     void (*entry)(void*);
     void* arg;
     enum { RUNNABLE, SLEEPING, WAITING, EXITED } state;
     unsigned int deadline;
     struct process *process, *waiting;
     volatile unsigned int signal;
+    struct fd_node* fd_root;
+    unsigned int* socket_fds;
+    unsigned int socket_capacity;
+    char cwd[FS_PATH_MAX];
+    unsigned int euid, egid, umask;
+    int fork_in_progress, foreground_child;
+    unsigned int console_session;
+    void* waiting_for_io;
     struct fx_state fx;
 };
 _Static_assert(sizeof(struct task) <= PAGE_SIZE, "Task overlaps stack guard");
@@ -69,6 +79,13 @@ int tasking_init(void);
 // On success, the task owns its private address space. NULL shares the kernel map.
 int create_task(void (*entry)(void*), void* arg, pte_t* root);
 void yield(void);
+void sleep_on_io(void* object);
+void wakeup_tasks_waiting_for_io(void* object);
+void task_interrupt_console(void);
+int task_console_can_read(void);
+int task_console_can_write(void);
+void release_task(struct task* task);
+void release_retired_task(void);
 void sleep(unsigned int ms);
 int task_tests(void);
 

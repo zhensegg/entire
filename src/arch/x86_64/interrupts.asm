@@ -47,6 +47,7 @@ interrupt_entry:
     movq %rsp, %rdi
     call interrupt_dispatch
     movq %rax, %rsp
+    call release_retired_task
     popq %r15
     popq %r14
     popq %r13

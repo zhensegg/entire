@@ -197,7 +197,7 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
         void* obj = tcp_sleep_obj(id);
         for (;;) {
             unsigned int flags = irq_save();
-            if (!obj || socket->closed) {
+            if (!obj || socket->closed || task_interrupted()) {
                 irq_restore(flags);
                 return -1;
             }

@@ -42,6 +42,9 @@ static inline unsigned int pmm_physical(const void* address) {
 void paging_init(void);
 void vmm_map_page(unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
 int vmm_map_page_ex(unsigned int* page_dir, unsigned int virt_addr, unsigned int phys_addr, unsigned int flags);
+static inline int map_device_page(uintptr_t virt, uintptr_t phys) {
+    return vmm_map_page_ex(kernel_page_dir, virt, phys, PAGE_PRESENT | PAGE_WRITE);
+}
 unsigned int* create_address_space(void);
 unsigned int* clone_address_space(unsigned int* current_pd, unsigned int user_sp,
                                   const volatile unsigned int* pending_signals);

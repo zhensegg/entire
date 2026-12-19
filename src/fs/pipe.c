@@ -4,7 +4,8 @@
 #include "../memory/memory.h"
 #include "../kernel/task.h"
 
-static int read_pipe(pipe_t* p, char* buf, size_t size, int blocking) {
+static int read_pipe(void* state, char* buf, size_t size, int blocking) {
+    pipe_t* p = state;
     if (!p) return -1;
     if (!size) return 0;
 
@@ -14,6 +15,10 @@ static int read_pipe(pipe_t* p, char* buf, size_t size, int blocking) {
             int result = p->writers ? FS_IO_WOULD_BLOCK : 0;
             irq_restore(flags);
             return result;
+        }
+        if (task_interrupted()) {
+            irq_restore(flags);
+            return -1;
         }
         sleep_on_io(p);
     }
@@ -30,7 +35,8 @@ static int read_pipe(pipe_t* p, char* buf, size_t size, int blocking) {
     return count;
 }
 
-static int write_pipe(pipe_t* p, const char* data, size_t size, int blocking) {
+static int write_pipe(void* state, const char* data, size_t size, int blocking) {
+    pipe_t* p = state;
     if (!p) return -1;
     if (!size) return 0;
 
@@ -39,7 +45,7 @@ static int write_pipe(pipe_t* p, const char* data, size_t size, int blocking) {
     while (written < size) {
         unsigned int flags = irq_save();
         unsigned int space = PIPE_BUF_SIZE - p->bytes_available;
-        if (!p->readers) {
+        if (!p->readers || task_interrupted()) {
             irq_restore(flags);
             return written ? (int)written : -1;
         }
@@ -87,37 +93,8 @@ static int pipe_close_wrapper(unsigned int offset, void* internal_data, int mode
     return pipe_close((pipe_t*)internal_data, mode);
 }
 
-static int pipe_read(const char* path, char* buf, size_t size, unsigned int offset) {
-    (void)path;
-    return read_pipe((pipe_t*)offset, buf, size, 1);
-}
-
-static int pipe_write(const char* path, const char* data, size_t size, unsigned int offset) {
-    (void)path;
-    return write_pipe((pipe_t*)offset, data, size, 1);
-}
-
-static int pipe_try_read(const char* path, char* buf, size_t size, unsigned int offset) {
-    (void)path;
-    return read_pipe((pipe_t*)offset, buf, size, 0);
-}
-
-static int pipe_try_write(const char* path, const char* data, size_t size, unsigned int offset) {
-    (void)path;
-    return write_pipe((pipe_t*)offset, data, size, 0);
-}
-
 struct fs_driver pipe_fs_driver = {
-    .open = 0,
-    .read = pipe_read,
-    .write = pipe_write,
+    .read_state = read_pipe,
+    .write_state = write_pipe,
     .close = pipe_close_wrapper,
-    .create_file = 0,
-    .create_dir = 0,
-    .delete_file = 0,
-    .list_dir = 0,
-    .get_size = 0,
-    .is_dir = 0,
-    .try_read = pipe_try_read,
-    .try_write = pipe_try_write
 };

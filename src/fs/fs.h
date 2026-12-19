@@ -39,6 +39,8 @@ struct fs_driver {
     int (*chmod)(const char* path, int mode);
     int (*stat)(const char* path, struct fs_stat* st);
     int (*close)(unsigned int offset, void* internal_data, int mode);
+    int (*read_state)(void* state, char* buf, size_t size, int blocking);
+    int (*write_state)(void* state, const char* data, size_t size, int blocking);
     int (*try_read)(const char* path, char* buf, size_t size, unsigned int offset);
     int (*try_write)(const char* path, const char* data, size_t size, unsigned int offset);
 };

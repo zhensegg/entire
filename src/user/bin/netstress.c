@@ -134,15 +134,15 @@ static int tcp_test(int ring) {
 #define CONNECTIONS 32
 #define FLOW_BYTES (32 * 1024 + 37)
 
-static int set_break(unsigned int address) {
-    int result;
+static ptrdiff_t set_break(uintptr_t address) {
+    ptrdiff_t result;
     asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
     return result;
 }
 
 static int write_under_pressure(int fd) {
-    unsigned int base = set_break(0);
-    unsigned int end = base;
+    uintptr_t base = set_break(0);
+    uintptr_t end = base;
     // Leave only a few frames for a send queue that needs more than thirty.
     while (set_break(end + 1024 * 1024) != -1) end += 1024 * 1024;
     while (set_break(end + 4096) != -1) end += 4096;

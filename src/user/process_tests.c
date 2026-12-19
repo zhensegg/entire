@@ -130,6 +130,32 @@ static void test_interrupted_wait(void) {
     CHECK(kill(orphan, 0) == -1);
 }
 
+// All addresses in this ELF are above 4 GiB. Check a real timed wait,
+// then deliver the same pending read after its original fd has closed.
+static void test_async_pipe(void) {
+    int ends[2], ring = uring_create(1);
+    struct system_info start, end;
+    struct uring_cqe cqe;
+    char data[4] = {0};
+    CHECK(ring >= 0 && pipe(ends) == 0);
+    struct uring_sqe sqe = {
+        .op = URING_OP_READ, .fd = ends[0], .buf = (void*)test_async_pipe, .len = 4, .uarg = 0xabcdef01,
+    };
+    CHECK(uring_submit(ring, &sqe) == -1);
+    sqe.buf = (void*)0x7ffffffffffeul;
+    CHECK(uring_submit(ring, &sqe) == -1);
+    sqe.buf = data;
+    CHECK(uring_submit(ring, &sqe) == 0 && close(ends[0]) == 0);
+    CHECK(get_system_info(&start) == 0);
+    CHECK(uring_wait(ring, &cqe, 1, 1050) == 0);
+    CHECK(get_system_info(&end) == 0 && end.uptime_seconds > start.uptime_seconds);
+    CHECK(write(ends[1], "pipe", 4) == 4);
+    CHECK(uring_wait(ring, &cqe, 1, 1000) == 1 && cqe.res == 4 &&
+          cqe.uarg == sqe.uarg && !memcmp(data, "pipe", 4));
+    CHECK(uring_free(ring) == 0 && close(ends[1]) == 0);
+    print("URING_TIMEOUT_OK\n");
+}
+
 static void test_exception(int signal) {
     int pid = fork();
     CHECK(pid >= 0);
@@ -158,6 +184,7 @@ int main(int argc, char** argv) {
     CHECK(get_system_info((struct system_info*)(uintptr_t)main) == -1);
     CHECK(kill(0, 9) == -1 && kill(1, 9) == -1);
     print("RING3_OK\n");
+    test_async_pipe();
     test_fork();
     test_exec();
     test_signal(2);

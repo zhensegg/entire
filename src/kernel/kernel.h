@@ -105,6 +105,8 @@ struct multiboot_info {
     unsigned short vbe_interface_len;
 } __attribute__((packed));
 
+int has_boot_option(const char* cmdline, const char* option);
+void start_userspace(const char* cmdline);
 void OSmain(unsigned int magic, unsigned int addr);
 void keyboard_handler_main(void);
 

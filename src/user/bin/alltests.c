@@ -471,8 +471,8 @@ static void test_shell_pipeline(void) {
 }
 
 // ---- T6: signals via kill ----------------------------------------------
-static int set_test_break(unsigned int address) {
-    int result;
+static ptrdiff_t set_test_break(uintptr_t address) {
+    ptrdiff_t result;
     asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
     return result;
 }
@@ -485,7 +485,7 @@ static void test_load_user_path(void) {
         if (pipe(output) < 0 || dup2(output[1], 1) < 0) exit(1);
         close(output[1]);
 
-        unsigned int base = set_test_break(0);
+        uintptr_t base = set_test_break(0);
         if (set_test_break(base + PAGE_SIZE) < 0) exit(2);
         char* path = (char*)base;
         strcpy(path, "/bin/echo_args.elf");
@@ -503,42 +503,48 @@ static void test_load_user_path(void) {
           "loading a child lost the filename from the caller's heap");
 }
 
+// Invalid syscall pointers are rejected with -1 on x86-64. The i386 ABI
+// terminates the caller with SIGSEGV before returning from these syscalls.
+#ifdef __x86_64__
+#define EXPECT_INVALID(call) exit((call) == -1 ? 0 : 1)
+#define INVALID_STATUS 0
+#else
+#define EXPECT_INVALID(call) do { (call); exit(1); } while (0)
+#define INVALID_STATUS 139
+#endif
+
 static void test_memory_isolation(void) {
     int pid = fork();
     if (pid == 0) {
-        getcwd((char*)0x00100000u, 32);
-        exit(1);
+        EXPECT_INVALID(getcwd((char*)0x00100000u, 32));
     }
-    check(pid > 0 && wait(pid) == 139, "memory/kernel-pointer",
+    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/kernel-pointer",
           "syscall accepted a supervisor address");
 
     pid = fork();
     if (pid == 0) {
         char* heap = (char*)set_test_break(0);
-        if (set_test_break((unsigned int)heap + PAGE_SIZE) < 0) exit(2);
+        if (set_test_break((uintptr_t)heap + PAGE_SIZE) < 0) exit(2);
         heap[PAGE_SIZE - 1] = 'x';
-        open(heap + PAGE_SIZE - 1);
-        exit(1);
+        EXPECT_INVALID(open(heap + PAGE_SIZE - 1));
     }
-    check(pid > 0 && wait(pid) == 139, "memory/cross-page-string",
+    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/cross-page-string",
           "string validation crossed an unmapped page");
 
     pid = fork();
     if (pid == 0) {
         char* heap = (char*)set_test_break(0);
-        if (set_test_break((unsigned int)heap + PAGE_SIZE) < 0) exit(2);
-        getcwd(heap + PAGE_SIZE - 1, 2);
-        exit(1);
+        if (set_test_break((uintptr_t)heap + PAGE_SIZE) < 0) exit(2);
+        EXPECT_INVALID(getcwd(heap + PAGE_SIZE - 1, 2));
     }
-    check(pid > 0 && wait(pid) == 139, "memory/cross-page-buffer",
+    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/cross-page-buffer",
           "syscall accepted a buffer ending in an unmapped page");
 
     pid = fork();
     if (pid == 0) {
-        getcwd((char*)USER_HEAP_LIMIT, 2 * PAGE_SIZE);
-        exit(1);
+        EXPECT_INVALID(getcwd((char*)USER_HEAP_LIMIT, 2 * PAGE_SIZE));
     }
-    check(pid > 0 && wait(pid) == 139, "memory/guard-pointer",
+    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/guard-pointer",
           "syscall accepted a buffer starting in the stack guard");
 
     pid = fork();
@@ -555,9 +561,9 @@ static void test_memory_isolation(void) {
 
 static void test_large_fork(void) {
     enum { SIZE = 4 * 1024 * 1024 };
-    unsigned int base = set_test_break(0);
+    uintptr_t base = set_test_break(0);
     volatile unsigned char* heap = (volatile unsigned char*)base;
-    if (set_test_break(base + SIZE) != (int)(base + SIZE)) {
+    if (set_test_break(base + SIZE) != (ptrdiff_t)(base + SIZE)) {
         fail("fork/cow-isolation", "could not allocate the test heap");
         return;
     }
@@ -610,6 +616,12 @@ static void test_large_fork(void) {
 
 static int fork_with_null_segments(int* context_ok) {
     int pid = 18;
+#ifdef __x86_64__
+    uintptr_t flags;
+    asm volatile("std; int $0x80; pushfq; popq %1; cld"
+                 : "+a"(pid), "=r"(flags) :: "cc", "memory");
+    *context_ok = (flags & (1u << 10)) != 0;
+#else
     unsigned int flags, segments;
     // Keep all addressing in registers or on SS until the data segments are
     // restored. Both fork return paths must preserve the selectors and DF.
@@ -627,6 +639,7 @@ static int fork_with_null_segments(int* context_ok) {
         "movw %%bx, %%fs\n\tmovw %%bx, %%gs"
         : "+a"(pid), "=c"(flags), "=d"(segments) :: "ebx", "cc", "memory");
     *context_ok = (flags & (1u << 10)) && (unsigned short)segments == 0;
+#endif
     return pid;
 }
 
@@ -761,7 +774,7 @@ static void test_cpu_context(void) {
     test_sse_context();
 }
 
-static void test_zombie_memory(unsigned int base, unsigned int peak) {
+static void test_zombie_memory(uintptr_t base, uintptr_t peak) {
     int pid = fork();
     if (pid == 0) {
         if (set_test_break(base + (peak - base) / 2) < 0) exit(1);
@@ -778,13 +791,13 @@ static void test_zombie_memory(unsigned int base, unsigned int peak) {
         if (!zombie) sleep(10);
     }
 
-    int recovered = zombie && set_test_break(peak) == (int)peak;
+    int recovered = zombie && set_test_break(peak) == (ptrdiff_t)peak;
     set_test_break(base);
     check(pid > 0 && wait(pid) == 47 && recovered, "zombie/memory-before-wait",
           "exited child retained its address space or lost its exit status");
 }
 
-static void test_orphan_memory(unsigned int base, unsigned int peak) {
+static void test_orphan_memory(uintptr_t base, uintptr_t peak) {
     enum { CHILDREN = 8 };
     // All eight children may allocate before any of them exits.
     unsigned int child_heap = (peak - base) / CHILDREN / 2;
@@ -826,36 +839,45 @@ static void test_orphan_memory(unsigned int base, unsigned int peak) {
     // EOF means all of the children closed their descriptors during exit.
     // Give the scheduler a turn to release the last execution stack.
     sleep(20);
-    int recovered = set_test_break(peak) == (int)peak;
+    int recovered = set_test_break(peak) == (ptrdiff_t)peak;
     set_test_break(base);
     check(status == 0 && n == 0 && total == CHILDREN,
           "process/orphan-exits", "some orphaned children failed to finish");
     check(recovered, "process/orphan-memory", "orphan exits left pages unreclaimed");
 }
 
-// Enter fork on a page boundary. Test both a local above ESP and the
-// first push below ESP before switching back to the regular stack.
-static int fork_on_stack_boundary(unsigned int sp) {
+// Enter fork on a page boundary. Touch both sides of the temporary stack
+// pointer before switching back to the regular stack.
+static int fork_on_stack_boundary(uintptr_t sp) {
     int pid;
+#ifdef __x86_64__
+    asm volatile("xchgq %%rsp, %1\n\t"
+                 "int $0x80\n\t"
+                 "movq %%rax, (%%rsp)\n\t"
+                 "pushq %%rax\n\t"
+                 "addq $8, %%rsp\n\t"
+                 "xchgq %%rsp, %1"
+#else
     asm volatile("xchgl %%esp, %1\n\t"
                  "int $0x80\n\t"
                  "movl %%eax, (%%esp)\n\t"
                  "pushl %%eax\n\t"
                  "addl $4, %%esp\n\t"
                  "xchgl %%esp, %1"
+#endif
                  : "=a"(pid), "+&r"(sp) : "0"(18) : "cc", "memory");
     return pid;
 }
 
 // The parent keeps most RAM mapped. Give the worker a small address space
 // so that even a large guest can exercise each allocation boundary in fork.
-static void test_fork_at_limit(unsigned int base, int alternate_stack) {
+static void test_fork_at_limit(uintptr_t base, int alternate_stack) {
     int runner = fork();
     if (runner == 0) {
-        if (set_test_break(base) != (int)base) exit(1);
-        unsigned int bottom = base + (alternate_stack ? 2 * PAGE_SIZE : 0);
-        if (set_test_break(bottom) != (int)bottom) exit(1);
-        unsigned int top = bottom;
+        if (set_test_break(base) != (ptrdiff_t)base) exit(1);
+        uintptr_t bottom = base + (alternate_stack ? 2 * PAGE_SIZE : 0);
+        if (set_test_break(bottom) != (ptrdiff_t)bottom) exit(1);
+        uintptr_t top = bottom;
         while (set_test_break(top + PAGE_SIZE) != -1) top += PAGE_SIZE;
 
         // Release one frame per attempt. The first successful fork must
@@ -865,7 +887,7 @@ static void test_fork_at_limit(unsigned int base, int alternate_stack) {
             if (result == 0) exit(42);
             if (result > 0) exit(wait(result) == 42 ? 0 : 2);
             top -= PAGE_SIZE;
-            if (set_test_break(top) != (int)top) exit(3);
+            if (set_test_break(top) != (ptrdiff_t)top) exit(3);
         }
         exit(4);
     }
@@ -874,12 +896,12 @@ static void test_fork_at_limit(unsigned int base, int alternate_stack) {
           "the first successful fork could not return safely to both callers");
 }
 
-static void test_fd_at_limit(unsigned int base) {
+static void test_fd_at_limit(uintptr_t base) {
     int runner = fork();
     if (runner == 0) {
         int ends[2];
-        if (pipe(ends) < 0 || set_test_break(base) != (int)base) exit(1);
-        unsigned int top = base;
+        if (pipe(ends) < 0 || set_test_break(base) != (ptrdiff_t)base) exit(1);
+        uintptr_t top = base;
         while (set_test_break(top + PAGE_SIZE) != -1) top += PAGE_SIZE;
 
         // Exhaust the remaining kernel heap with sparse aliases. A failed
@@ -887,7 +909,7 @@ static void test_fd_at_limit(unsigned int base) {
         int fd = 1024;
         while (fd < 1024 * 1024 && dup2(ends[0], fd) == fd) fd += 1024;
         if (fd == 1024 * 1024 || close(fd) != -1) exit(2);
-        if (set_test_break(base) != (int)base || dup2(ends[0], fd) != fd) exit(3);
+        if (set_test_break(base) != (ptrdiff_t)base || dup2(ends[0], fd) != fd) exit(3);
         char byte;
         if (write(ends[1], "x", 1) != 1 || read(fd, &byte, 1) != 1 || byte != 'x') exit(4);
         for (; fd >= 1024; fd -= 1024) {
@@ -907,28 +929,28 @@ static void test_memory_pressure(void) {
         fail("memory/info", "could not query RAM");
         return;
     }
-    unsigned int base = set_test_break(0);
-    unsigned int end = base;
-    while (end - base < info.memory_total_kib * 1024 && set_test_break(end + CHUNK) != -1) {
+    uintptr_t base = set_test_break(0);
+    uintptr_t end = base;
+    while (end - base < (size_t)info.memory_total_kib * 1024 && set_test_break(end + CHUNK) != -1) {
         end += CHUNK;
         *(volatile char*)(end - 1) = 'x';
     }
 
-    check(end > base && end - base < info.memory_total_kib * 1024 && set_test_break(0) == (int)end &&
+    check(end > base && end - base < (size_t)info.memory_total_kib * 1024 && set_test_break(0) == (ptrdiff_t)end &&
           *(volatile char*)(end - 1) == 'x',
           "memory/oom-brk", "out-of-memory growth changed the break or existing memory");
-    if (info.memory_total_kib > USER_IMAGE_BASE / 1024 + CHUNK / 1024) {
-        check(end - base + 2 * CHUNK >= info.memory_total_kib * 1024,
+    if (info.memory_total_kib > 128 * 1024 + CHUNK / 1024) {
+        check(end - base + 2 * CHUNK >= (size_t)info.memory_total_kib * 1024,
               "memory/above-128m", "could not allocate the reported upper RAM");
     }
 
     int pid = -1;
-    if (end > base && set_test_break(end - HEADROOM) == (int)(end - HEADROOM)) pid = fork();
+    if (end > base && set_test_break(end - HEADROOM) == (ptrdiff_t)(end - HEADROOM)) pid = fork();
     if (pid == 0) {
         *(volatile char*)base = 'c';
         // Remove the identity-address coincidence between the inherited heap
         // and high physical frames before the loader walks its page tables.
-        if (set_test_break(base) != (int)base) exit(2);
+        if (set_test_break(base) != (ptrdiff_t)base) exit(2);
         exec("/bin/echo.elf", "echo cow");
         exit(1);
     }
@@ -942,7 +964,7 @@ static void test_memory_pressure(void) {
     pid = fork();
     if (pid == 0) {
         int fd = open("/message.txt");
-        unsigned int filled = set_test_break(0);
+        uintptr_t filled = set_test_break(0);
         while (set_test_break(filled + PAGE_SIZE) != -1) filled += PAGE_SIZE;
         if (fd < 0 || read(fd, (void*)base, 1) != -1) exit(1);
         *(volatile char*)base = 'c';
@@ -951,16 +973,16 @@ static void test_memory_pressure(void) {
     check(pid > 0 && wait(pid) == 139 && *(volatile char*)base == 0,
           "fork/cow-oom", "a failed copy corrupted the parent or failed to contain the fault");
 
-    unsigned int filled = set_test_break(0);
+    uintptr_t filled = set_test_break(0);
     while (set_test_break(filled + PAGE_SIZE) != -1) filled += PAGE_SIZE;
     pid = fork();
     if (pid == 0) exit(0);
     if (pid > 0) wait(pid);
     check(pid == -1, "memory/oom-fork", "fork succeeded without room for task metadata");
 
-    int recovered = set_test_break(base) == (int)base &&
-                    set_test_break(end) == (int)end &&
-                    set_test_break(base) == (int)base;
+    int recovered = set_test_break(base) == (ptrdiff_t)base &&
+                    set_test_break(end) == (ptrdiff_t)end &&
+                    set_test_break(base) == (ptrdiff_t)base;
     pid = fork();
     if (pid == 0) exit(43);
     check(pid > 0 && wait(pid) == 43 && recovered, "memory/oom-recovery",
@@ -974,8 +996,8 @@ static void test_memory_pressure(void) {
 
 static void test_kernel_boundaries(void) {
     check(kill(1, 9) < 0 && kill(1, 2) < 0, "signal/idle-protected", "idle accepted a signal");
-    int initial = set_test_break(0);
-    check(initial > 0 && set_test_break(0xffffffffu) == -1 && set_test_break(0) == initial,
+    ptrdiff_t initial = set_test_break(0);
+    check(initial > 0 && set_test_break((uintptr_t)-1) == -1 && set_test_break(0) == initial,
           "memory/invalid-brk", "out-of-range request changed the break");
 
     char tiny[2] = {0, 'X'};

@@ -335,7 +335,7 @@ static uint32_t ext2_attach_block(uint32_t* slot, const uint32_t* path, int dept
 
 static uint32_t ext2_add_file_block(ext2_inode_t* inode, uint32_t index,
                                     struct ext2_allocation* change) {
-    uint32_t path[3];
+    uint32_t path[3] = {0};
     int depth = ext2_block_path(index, path);
     if (depth < 0) return 0;
     uint32_t* scratch = depth ? kmalloc(depth * block_size) : NULL;

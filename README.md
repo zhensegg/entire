@@ -5,7 +5,7 @@
 <h1 align="center">Zhensegg Entire</h1>
 
 <p align="center">
-  A 32-bit x86 operating system built around its own kernel, drivers, and user space.
+  An x86 operating system built around its own kernel, drivers, and user space.
 </p>
 
 Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
@@ -46,33 +46,33 @@ Rebuilding over an existing image replaces its contents.
 
 ### x86-64 port
 
-The x86-64 kernel boots through Multiboot, enters long mode and builds four-level
-page tables from the firmware memory map. A 100 Hz PIT drives round-robin
-scheduling of kernel tasks and Ring 3 processes. Each task has a guarded kernel
-stack and its own x87 and SSE state. The build embeds two static ELF64 programs
-in the kernel image. A normal boot runs `/bin/hello.elf` and prints its output
-on COM1. Use the default `ARCH=i386` for the disk-backed shell, network and
-asynchronous I/O.
+The x86-64 build boots from a separate Ext2 image. It loads static ELF64
+programs through the VFS, starting with `/bin/login.elf` and the user's shell.
+Both architectures share the filesystem drivers, pipes, IPv4 stack and
+`uring` workers. The default build still targets i386.
 
 ```sh
-brew install x86_64-elf-gcc x86_64-elf-binutils qemu
+brew install x86_64-elf-gcc x86_64-elf-binutils e2fsprogs e2tools mtools python qemu
 ARCH=x86_64 ./build_macos.sh check
+ARCH=x86_64 ./build_macos.sh run
 ```
 
-The check runs QEMU with 128 MiB, 16 MiB and 5 GiB of RAM. Each run tests
-page protection and copy-on-write through real page faults. It also checks
-timed wakeups and preemption using two CPU-bound tasks in separate address
-spaces. Each task verifies its x87 and XMM registers after switching. The
-Ring 3 test forks a child, runs `hello.elf` through `exec`, and checks wait
-statuses for normal exits, signals and CPU exceptions.
-The small guest exercises allocation failures during cloning and copy-on-write. The large guest
-must allocate and access physical memory above 4 GiB. For a single 128 MiB
-run, use `make ARCH=x86_64 smoketest`.
+Sign in as `root` in the QEMU window using the initial password in
+`build-x86_64/root-password.txt`. Keep `kernel.bin` and `entire.img` from the
+same architecture together. The matching `kernel.elf` contains debug symbols.
 
 On Linux, use `make ARCH=x86_64 check` with the `x86_64-linux-gnu-`
 toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
-QEMU loads `build-x86_64/kernel.bin`. The matching `kernel.elf` contains debug
-symbols. Run `make ARCH=x86_64 run` to see the greeting in the terminal.
+
+The check boots QEMU with 128 MiB, 16 MiB and 5 GiB of RAM. It covers page
+protection, copy-on-write, preemption, x87/SSE state, Ring 3, `fork`, `exec`,
+`wait`, signals and a timed pipe read through `uring`. The small guest tests
+allocation failures. The large guest must access physical memory above 4 GiB.
+For one 128 MiB run, use `make ARCH=x86_64 longmode`.
+
+Prefix any test below with `ARCH=x86_64` to exercise the 64-bit build.
+For example, `ARCH=x86_64 ./build_macos.sh filetests` attaches a temporary
+FAT32 disk alongside the Ext2 root image.
 
 ## Verify the system
 
@@ -82,6 +82,7 @@ The headless QEMU tests use disk snapshots and report failures through their exi
 | --- | --- |
 | `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |
 | `./build_macos.sh identitytests` | Console authentication, account creation, password changes, and protection of the password database. |
+| `./build_macos.sh ttytests` | Keyboard input isolation and Ctrl+C during a foreground pipeline. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
 | `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |

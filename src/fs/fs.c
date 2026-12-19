@@ -148,13 +148,17 @@ void fs_unlock_disk(void) {
     __sync_lock_release(&disk_fs_busy);
 }
 
-// Serialize complete filesystem operations across the disk worker and callers.
-#define FS_CALL(driver, expression) ({            \
-    int disk = is_disk_fs(driver);               \
-    if (disk) fs_lock_disk();                     \
-    int result = (expression);                   \
-    if (disk) fs_unlock_disk();                   \
-    result;                                      \
+// Disk operations may block. Network tables are shared with NIC polling
+// and uring, which access the same bindings with interrupts disabled.
+#define FS_CALL(driver, expression) ({                     \
+    int disk = is_disk_fs(driver);                        \
+    int net = (driver) == &netfs_fs_driver;               \
+    uintptr_t saved = net ? irq_save() : 0;               \
+    if (disk) fs_lock_disk();                              \
+    int result = (expression);                            \
+    if (disk) fs_unlock_disk();                            \
+    if (net) irq_restore(saved);                           \
+    result;                                               \
 })
 
 int fs_file_is_disk(const struct fs_file* file) {
@@ -270,9 +274,9 @@ int fs_pipe(int fd_array[2]) {
     if (!reader || !writer) goto fail;
 
     *p = (pipe_t){ .readers = 1, .writers = 1 };
-    *reader = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
+    *reader = (struct fs_file){ .refcount = 1, .path = "pipe",
                                .driver = &pipe_fs_driver, .internal_data = p, .mode = 1 };
-    *writer = (struct fs_file){ .refcount = 1, .path = "pipe", .offset = (unsigned int)p,
+    *writer = (struct fs_file){ .refcount = 1, .path = "pipe",
                                .driver = &pipe_fs_driver, .internal_data = p, .mode = 2 };
 
     unsigned int flags = irq_save();
@@ -428,24 +432,28 @@ int fs_open(const char* path) {
 }
 
 static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
-    if (!file || file->mode == 2 || !file->driver->read) return -1;
+    if (!file || file->mode == 2) return -1;
+    if (file->driver->read_state)
+        return file->driver->read_state(file->internal_data, buf, size, !try_only);
+    if (try_only ? !file->driver->try_read : !file->driver->read) return -1;
 
     int bytes = try_only
         ? file->driver->try_read(file->path, buf, size, file->offset)
         : file->driver->read(file->path, buf, size, file->offset);
-    extern struct fs_driver pipe_fs_driver;
-    if (bytes > 0 && file->driver != &pipe_fs_driver) file->offset += bytes;
+    if (bytes > 0) file->offset += bytes;
     return bytes;
 }
 
 static int write_file(struct fs_file* file, const char* data, size_t size, int try_only) {
-    if (!file || file->mode == 1 || !file->driver->write) return -1;
+    if (!file || file->mode == 1) return -1;
+    if (file->driver->write_state)
+        return file->driver->write_state(file->internal_data, data, size, !try_only);
+    if (try_only ? !file->driver->try_write : !file->driver->write) return -1;
 
     int bytes = try_only
         ? file->driver->try_write(file->path, data, size, file->offset)
         : file->driver->write(file->path, data, size, file->offset);
-    extern struct fs_driver pipe_fs_driver;
-    if (bytes > 0 && file->driver != &pipe_fs_driver) file->offset += bytes;
+    if (bytes > 0) file->offset += bytes;
     return bytes;
 }
 
@@ -462,12 +470,10 @@ int fs_write(int fd, const char* data, size_t size) {
 }
 
 int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
-    if (!file->driver->try_read) return -1;
     return read_file(file, buf, size, 1);
 }
 
 int fs_try_write_file(struct fs_file* file, const char* data, size_t size) {
-    if (!file->driver->try_write) return -1;
     return write_file(file, data, size, 1);
 }
 

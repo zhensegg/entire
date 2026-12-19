@@ -133,11 +133,12 @@ int fb_init(void) {
     outb(0x3F8, '\n');
 
     unsigned int pages = (fb_pitch_val * fb_h + 4095) / 4096;
-    extern unsigned int* kernel_page_dir;
     for (unsigned int i = 0; i < pages; i++) {
         unsigned int phys = fb_phys + i * 4096;
-        unsigned int virt = FB_VIRT_BASE + i * 4096;
-        vmm_map_page_ex(kernel_page_dir, virt, phys, PAGE_PRESENT | PAGE_WRITE);
+        if (map_device_page(FB_VIRT_BASE + i * 4096, phys) < 0) {
+            bga_write(VBE_DISPI_INDEX_ENABLE, VBE_DISPI_DISABLED);
+            return 0;
+        }
     }
     fb_vaddr = (unsigned int*)FB_VIRT_BASE;
     fb_active = 1;

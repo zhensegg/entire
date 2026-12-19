@@ -123,6 +123,8 @@ keyboard_interrupt:
     ENTER_KERNEL
     PREPARE_CALL 0
     call keyboard_handler_main
+    movb $0x20, %al
+    outb %al, $0x20
     movl %ebp, %esp
     RESTORE_REGS
     iret
