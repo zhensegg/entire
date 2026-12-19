@@ -57,14 +57,14 @@ static inline void outw(unsigned short port, unsigned short data) {
 
 // Save EFLAGS and disable interrupts. Restores the original IF state on
 // release, so the helpers are safe to nest (unlike bare cli/sti pairs).
-static inline unsigned int irq_save(void) {
-    unsigned int flags;
-    asm volatile("pushfl\n\tpopl %0\n\tcli" : "=r"(flags) :: "memory");
+static inline uintptr_t irq_save(void) {
+    uintptr_t flags;
+    asm volatile("pushf\n\tpop %0\n\tcli" : "=r"(flags) :: "memory");
     return flags;
 }
 
-static inline void irq_restore(unsigned int flags) {
-    asm volatile("pushl %0\n\tpopfl" :: "r"(flags) : "memory", "cc");
+static inline void irq_restore(uintptr_t flags) {
+    asm volatile("push %0\n\tpopf" :: "r"(flags) : "memory", "cc");
 }
 
 void irq_enable(int irq);

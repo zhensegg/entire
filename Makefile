@@ -165,7 +165,9 @@ check:
 
 else
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
-KERNEL_OBJS = $(BUILD_DIR)/src/arch/x86_64/main.o $(BUILD_DIR)/src/drivers/serial/serial.o
+KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/drivers/serial/serial.c
+KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
+$(KERNEL_OBJS): override CFLAGS += -O2
 ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
@@ -182,8 +184,12 @@ debug: QEMU_FLAGS += -s -S
 run debug: $(KERNEL)
 	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL)
 
-check smoketest: $(KERNEL)
+smoketest: $(KERNEL)
 	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)"
+
+check: smoketest
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" --memory 16
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" --memory 5120
 
 $(filter-out smoketest,$(QEMU_TESTS)):
 	@echo "The x86_64 port supports the boot smoke test only." >&2

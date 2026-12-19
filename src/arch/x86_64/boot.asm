@@ -26,8 +26,9 @@ start:
     jb unsupported
     movl $0x80000001, %eax
     cpuid
-    testl $(1 << 29), %edx
-    jz unsupported
+    andl $((1 << 29) | (1 << 20)), %edx
+    cmpl $((1 << 29) | (1 << 20)), %edx  # Long mode and NX
+    jne unsupported
 
     lgdt gdt_ptr
     movl %cr4, %eax
@@ -37,7 +38,7 @@ start:
     movl %eax, %cr3
     movl $EFER, %ecx
     rdmsr
-    orl $(1 << 8), %eax                 # LME
+    orl $((1 << 8) | (1 << 11)), %eax   # LME | NXE
     wrmsr
     movl %cr0, %eax
     orl $0x80010000, %eax               # PG | WP
@@ -63,12 +64,59 @@ long_mode:
     hlt
     jmp 1b
 
+# Hardware pushes error, RIP, CS, RFLAGS, RSP and SS. Preserve every
+# caller-saved register so a resolved COW write can retry unchanged.
+.globl page_fault_entry
+page_fault_entry:
+    cld
+    pushq %rbp
+    movq %rsp, %rbp
+    pushq %rax
+    pushq %rcx
+    pushq %rdx
+    pushq %rsi
+    pushq %rdi
+    pushq %r8
+    pushq %r9
+    pushq %r10
+    pushq %r11
+    movq %cr2, %rdi
+    leaq 8(%rbp), %rsi
+    call page_fault_handler
+    popq %r11
+    popq %r10
+    popq %r9
+    popq %r8
+    popq %rdi
+    popq %rsi
+    popq %rdx
+    popq %rcx
+    popq %rax
+    popq %rbp
+    addq $8, %rsp
+    iretq
+
+# Test probes return zero when the operation succeeds. The exception
+# handler redirects only these specific fault sites to probe_recovered.
+.globl probe_write, probe_execute, probe_recovered, probe_store
+probe_write:
+    xorl %eax, %eax
+probe_store:
+    movb $0, (%rdi)
+    ret
+probe_execute:
+    xorl %eax, %eax
+    jmp nx_probe
+probe_recovered:
+    movl $1, %eax
+    ret
+
 .section .rodata
 .balign 8
 gdt:
     .quad 0
-    .quad 0x00af9a000000ffff           # 64-bit code
-    .quad 0x00cf92000000ffff           # data
+    .quad 0x00af9b000000ffff           # Pre-set accessed bits for read-only GDT
+    .quad 0x00cf93000000ffff
 gdt_ptr:
     .word gdt_ptr - gdt - 1
     .long gdt
@@ -78,6 +126,8 @@ gdt_ptr:
 .balign 4096
 pml4:
     .quad pdpt + 3
+    .skip 255 * 8
+    .quad pdpt + 3                     # Bootstrap the high direct map too
 .balign 4096
 pdpt:
     .quad page_directory + 3
@@ -90,6 +140,9 @@ page_directory:
     .endr
 
 .section .bss
-.balign 16
+.balign 4096
+.globl boot_stack_guard
+boot_stack_guard:
+    .skip 4096
     .skip 16384
 stack_top:

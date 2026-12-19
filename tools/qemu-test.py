@@ -109,7 +109,12 @@ def main():
     try:
         if long_mode:
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
-            boot(command, mode, marker, [], args.timeout)
+            checks = ["PAGING_PROTECTION_OK", "COW_OK", "MEMORY_OK"]
+            if args.memory == 16:
+                checks.append("COW_OOM_OK")
+            if args.memory > 4096:
+                checks.append("PHYSICAL_ABOVE_4G_OK")
+            boot(command, mode, marker, [], args.timeout, checks)
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "ttytests":

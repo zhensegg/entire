@@ -1,0 +1,266 @@
+#include "memory/paging.h"
+
+#define ENTRIES 512
+#define TABLE_FLAGS (PAGE_PRESENT | PAGE_WRITE)
+#define PAGE_MASK (~(PAGE_SIZE - 1ul))
+
+extern char kernel_text_end, kernel_readonly_end, boot_stack_guard;
+pte_t* kernel_page_dir;
+
+static unsigned int slot(uintptr_t address, int level) {
+    return (address >> (12 + 9 * (level - 1))) & 511;
+}
+
+static pte_t* frame(pte_t entry) {
+    return pmm_address(entry & PAGE_FRAME);
+}
+
+static void invalidate(uintptr_t address) {
+    asm volatile("invlpg (%0)" :: "r"(address) : "memory");
+}
+
+void activate_address_space(pte_t* root) {
+    asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(root)) : "memory");
+}
+
+static pte_t* active_root(void) {
+    uintptr_t cr3;
+    asm volatile("mov %%cr3, %0" : "=r"(cr3));
+    return frame(cr3);
+}
+
+static int user_address(uintptr_t address) {
+    return address >= USER_IMAGE_BASE && address < USER_STACK_TOP &&
+           (address < USER_HEAP_LIMIT || address >= USER_STACK_BASE);
+}
+
+// Free an owned subtree, including the frame at a leaf.
+static void release(pte_t entry, int level) {
+    pte_t* table = frame(entry);
+    if (level > 0) {
+        for (int i = 0; i < ENTRIES; i++)
+            if (table[i] & PAGE_PRESENT) release(table[i], level - 1);
+    }
+    pmm_free_page(table);
+}
+
+static pte_t* walk(pte_t* table, uintptr_t address, int create, pte_t flags) {
+    pte_t* first_new = NULL;
+    int new_level = 0;
+    for (int level = 4; level > 1; level--) {
+        pte_t* entry = &table[slot(address, level)];
+        if (!(*entry & PAGE_PRESENT)) {
+            if (!create) return NULL;
+            pte_t* next = pmm_alloc_page();
+            if (!next) {
+                if (first_new) {
+                    release(*first_new, new_level);
+                    *first_new = 0;
+                }
+                return NULL;
+            }
+            if (!first_new) {
+                first_new = entry;
+                new_level = level - 1;
+            }
+            *entry = pmm_physical(next) | TABLE_FLAGS | (flags & PAGE_USER);
+        }
+        table = frame(*entry);
+    }
+    return &table[slot(address, 1)];
+}
+
+pte_t vmm_lookup(pte_t* root, uintptr_t address) {
+    if (!root || (address >= USER_STACK_TOP && address < DIRECT_BASE)) return 0;
+    pte_t* entry = walk(root, address, 0, 0);
+    return entry ? *entry : 0;
+}
+
+static int map_page(pte_t* root, uintptr_t address, uintptr_t physical, pte_t flags) {
+    pte_t* entry = walk(root, address, 1, flags);
+    if (!entry || (*entry & PAGE_PRESENT)) return -1;
+    *entry = physical | flags | PAGE_PRESENT;
+    return 0;
+}
+
+int map_ram_range(uintptr_t start, uintptr_t end) {
+    for (uintptr_t addr = start; addr < end; addr += PAGE_SIZE)
+        if (map_page(kernel_page_dir, DIRECT_BASE + addr, addr, PAGE_WRITE | PAGE_NX) < 0)
+            return 0;
+    return 1;
+}
+
+int paging_init(void) {
+    kernel_page_dir = pmm_alloc_page();
+    if (!kernel_page_dir) return 0;
+    for (uintptr_t addr = KERNEL_START; addr < (uintptr_t)&kernel_end; addr += PAGE_SIZE) {
+        if (addr == (uintptr_t)&boot_stack_guard) continue;
+        pte_t flags = addr < (uintptr_t)&kernel_text_end ? 0 : PAGE_NX;
+        if (addr >= (uintptr_t)&kernel_readonly_end) flags |= PAGE_WRITE;
+        if (map_page(kernel_page_dir, addr, addr, flags) < 0) return 0;
+    }
+    if (!map_physical_memory()) return 0;
+    activate_address_space(kernel_page_dir);
+    enable_high_memory();
+    return 1;
+}
+
+// A successful mapping takes ownership of one allocated frame reference.
+int vmm_map_page_ex(pte_t* root, uintptr_t address, uintptr_t physical, pte_t flags) {
+    if (!root || root == kernel_page_dir || !user_address(address) ||
+        (address & (PAGE_SIZE - 1)) || !(flags & PAGE_USER) ||
+        (flags & ~(PAGE_PRESENT | PAGE_USER | PAGE_WRITE | PAGE_NX))) return -1;
+    uintptr_t saved = irq_save();
+    int result = -1;
+    if (pmm_page_allocated(physical))
+        result = map_page(root, address, physical, flags);
+    irq_restore(saved);
+    return result;
+}
+
+// Kernel stacks use a reserved frame in the shared direct map. Keep its
+// page tables in place so removing a guard never needs an allocation.
+int set_stack_guard(void* page, int guarded) {
+    uintptr_t address = (uintptr_t)page;
+    uintptr_t physical = pmm_physical(page);
+    uintptr_t saved = irq_save();
+    int result = -1;
+    if (pmm_page_allocated(physical) && !pmm_page_is_shared(page)) {
+        pte_t* entry = walk(kernel_page_dir, address, 0, 0);
+        if (entry) {
+            *entry = guarded ? 0 : physical | PAGE_PRESENT | PAGE_WRITE | PAGE_NX;
+            invalidate(address);
+            result = 0;
+        }
+    }
+    irq_restore(saved);
+    return result;
+}
+
+void vmm_free_user_page(pte_t* root, uintptr_t address) {
+    if (!root || root == kernel_page_dir || !user_address(address)) return;
+    uintptr_t saved = irq_save();
+    pte_t* tables[5];
+    tables[4] = root;
+    for (int level = 4; level > 1; level--) {
+        pte_t entry = tables[level][slot(address, level)];
+        if (!(entry & PAGE_PRESENT)) goto done;
+        tables[level - 1] = frame(entry);
+    }
+    pte_t* leaf = &tables[1][slot(address, 1)];
+    if (!(*leaf & PAGE_PRESENT)) goto done;
+    void* page = frame(*leaf);
+    *leaf = 0;
+    invalidate(address);
+    pmm_free_page(page);
+    for (int level = 1; level < 4; level++) {
+        for (int i = 0; i < ENTRIES; i++)
+            if (tables[level][i] & PAGE_PRESENT) goto done;
+        tables[level + 1][slot(address, level + 1)] = 0;
+        pmm_free_page(tables[level]);
+    }
+done:
+    irq_restore(saved);
+}
+
+pte_t* create_address_space(void) {
+    pte_t* root = pmm_alloc_page();
+    if (!root) return NULL;
+    pte_t* low = pmm_alloc_page();
+    if (!low) {
+        pmm_free_page(root);
+        return NULL;
+    }
+    // PDPT[0] stays supervisor-only. Other slots can contain user pages.
+    low[0] = frame(kernel_page_dir[0])[0];
+    root[0] = pmm_physical(low) | TABLE_FLAGS | PAGE_USER;
+    for (int i = 256; i < ENTRIES; i++) root[i] = kernel_page_dir[i];
+    return root;
+}
+
+void destroy_address_space(pte_t* root) {
+    if (!root || root == kernel_page_dir || root == active_root()) return;
+    frame(root[0])[0] = 0;
+    for (int i = 0; i < 256; i++)
+        if (root[i] & PAGE_PRESENT) release(root[i], 3);
+    pmm_free_page(root);
+}
+
+static void copy_page(void* dest, const void* src) {
+    size_t words = PAGE_SIZE / 8;
+    asm volatile("rep movsq" : "+D"(dest), "+S"(src), "+c"(words) :: "memory");
+}
+
+int vmm_resolve_cow(pte_t* root, uintptr_t address) {
+    if (!root || !user_address(address)) return -1;
+    uintptr_t saved = irq_save();
+    int result = -1;
+    pte_t* leaf = walk(root, address, 0, 0);
+    if (!leaf || !(*leaf & PAGE_COW)) goto done;
+    void* old = frame(*leaf);
+    if (pmm_page_is_shared(old)) {
+        void* page = pmm_alloc_page();
+        if (!page) goto done;
+        copy_page(page, old);
+        *leaf = pmm_physical(page) | (*leaf & ~PAGE_FRAME);
+        pmm_free_page(old);
+    }
+    *leaf = (*leaf & ~PAGE_COW) | PAGE_WRITE;
+    invalidate(address);
+    result = 0;
+done:
+    irq_restore(saved);
+    return result;
+}
+
+static int clone_table(pte_t* parent, pte_t* child, pte_t* table, int level,
+                       uintptr_t base, uintptr_t sp, const volatile unsigned int* pending) {
+    if (pending && *pending) return 0;
+    int count = level == 4 ? 256 : ENTRIES;
+    for (int i = 0; i < count; i++) {
+        pte_t entry = table[i];
+        if (!(entry & PAGE_USER)) continue;
+        uintptr_t addr = base | ((uintptr_t)i << (12 + 9 * (level - 1)));
+        if (level > 1) {
+            if (!clone_table(parent, child, frame(entry), level - 1, addr, sp, pending))
+                return 0;
+            continue;
+        }
+        // Keep both live stacks writable even if the next allocation fails.
+        int stack = addr >= USER_STACK_BASE || addr == (sp & PAGE_MASK) ||
+                    addr == ((sp - 1) & PAGE_MASK);
+        if (stack && (entry & (PAGE_WRITE | PAGE_COW))) {
+            if ((entry & PAGE_COW) && vmm_resolve_cow(parent, addr) < 0) return 0;
+            void* copy = pmm_alloc_page();
+            if (!copy) return 0;
+            copy_page(copy, frame(table[i]));
+            entry = pmm_physical(copy) | (table[i] & ~PAGE_FRAME);
+        } else {
+            if (entry & PAGE_WRITE) {
+                entry = (entry & ~PAGE_WRITE) | PAGE_COW;
+                table[i] = entry;
+                invalidate(addr);
+            }
+            pmm_retain_page(frame(entry));
+        }
+        if (map_page(child, addr, entry & PAGE_FRAME, entry & ~PAGE_FRAME) < 0) {
+            pmm_free_page(frame(entry));
+            return 0;
+        }
+    }
+    return 1;
+}
+
+pte_t* clone_address_space(pte_t* parent, uintptr_t sp, const volatile unsigned int* pending) {
+    if (!parent || parent == kernel_page_dir) return NULL;
+    pte_t* child = create_address_space();
+    if (child && !clone_table(parent, child, parent, 4, 0, sp, pending)) {
+        destroy_address_space(child);
+        return NULL;
+    }
+    return child;
+}
+
+int resolve_write_fault(uintptr_t address) {
+    return vmm_resolve_cow(active_root(), address);
+}

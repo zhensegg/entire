@@ -5,16 +5,19 @@
 #include "memory.h"
 
 #define PAGE_SIZE 4096
+#define PAGE_PRESENT  0x01
+#define PAGE_WRITE    0x02
+#define PAGE_USER     0x04
+#define PAGE_COW      0x200
+
+#ifdef __x86_64__
+#include "../arch/x86_64/paging.h"
+#else
 #define USER_IMAGE_BASE 0x08000000u
 #define USER_STACK_TOP 0xB0000000u
 #define USER_STACK_PAGES 4
 #define USER_STACK_BASE (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 #define USER_HEAP_LIMIT (USER_STACK_BASE - PAGE_SIZE)
-
-#define PAGE_PRESENT  0x01
-#define PAGE_WRITE    0x02
-#define PAGE_USER     0x04
-#define PAGE_COW      0x200
 
 extern unsigned int* kernel_page_dir;
 
@@ -49,4 +52,5 @@ void vmm_free_user_page(unsigned int* pd, unsigned int virt_addr);
 int paging_protections_enabled(void);
 void page_fault_handler(unsigned int error_code, unsigned int faulting_address, unsigned int eip);
 
+#endif
 #endif

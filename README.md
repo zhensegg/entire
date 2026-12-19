@@ -46,17 +46,23 @@ Rebuilding over an existing image replaces its contents.
 
 ### x86-64 port
 
-The x86-64 kernel boots through a 32-bit Multiboot entry, enables long mode, and
-calls C code on a 64-bit stack. The boot test checks the COM1 message
-`entire: x86_64 long mode active` and QEMU's exit status. Use the default
-`ARCH=i386` for the full OS and user programs.
+The x86-64 kernel boots through Multiboot, enters long mode and builds four-level
+page tables from the firmware memory map. Its kernel tests switch between two
+address spaces and trigger real page faults to verify copy-on-write, read-only
+kernel pages, non-executable data and stack guards. Use the default `ARCH=i386`
+for the full OS and user programs.
 
 ```sh
 brew install x86_64-elf-gcc x86_64-elf-binutils qemu
-ARCH=x86_64 ./build_macos.sh test
+ARCH=x86_64 ./build_macos.sh check
 ```
 
-On Linux, use `make ARCH=x86_64 smoketest` with the `x86_64-linux-gnu-`
+The check runs QEMU with 128 MiB, 16 MiB and 5 GiB of RAM. The small guest
+exercises allocation failures during cloning and copy-on-write. The large guest
+must allocate and access physical memory above 4 GiB. For a single 128 MiB
+run, use `make ARCH=x86_64 smoketest`.
+
+On Linux, use `make ARCH=x86_64 check` with the `x86_64-linux-gnu-`
 toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
 QEMU loads `build-x86_64/kernel.bin`. The matching `kernel.elf` contains debug
 symbols. With `make ARCH=x86_64 run`, the CPU halts after the serial message.
