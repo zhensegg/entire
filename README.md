@@ -48,8 +48,11 @@ Rebuilding over an existing image replaces its contents.
 
 The x86-64 kernel boots through Multiboot, enters long mode and builds four-level
 page tables from the firmware memory map. A 100 Hz PIT drives round-robin
-scheduling of kernel tasks. Each task has a guarded stack and its own x87
-and SSE state. Use the default `ARCH=i386` for the full OS and user programs.
+scheduling of kernel tasks and Ring 3 processes. Each task has a guarded kernel
+stack and its own x87 and SSE state. The build embeds two static ELF64 programs
+in the kernel image. A normal boot runs `/bin/hello.elf` and prints its output
+on COM1. Use the default `ARCH=i386` for the disk-backed shell, network and
+asynchronous I/O.
 
 ```sh
 brew install x86_64-elf-gcc x86_64-elf-binutils qemu
@@ -59,17 +62,17 @@ ARCH=x86_64 ./build_macos.sh check
 The check runs QEMU with 128 MiB, 16 MiB and 5 GiB of RAM. Each run tests
 page protection and copy-on-write through real page faults. It also checks
 timed wakeups and preemption using two CPU-bound tasks in separate address
-spaces. Each task verifies its x87 and XMM registers after switching.
-The small guest
-exercises allocation failures during cloning and copy-on-write. The large guest
+spaces. Each task verifies its x87 and XMM registers after switching. The
+Ring 3 test forks a child, runs `hello.elf` through `exec`, and checks wait
+statuses for normal exits, signals and CPU exceptions.
+The small guest exercises allocation failures during cloning and copy-on-write. The large guest
 must allocate and access physical memory above 4 GiB. For a single 128 MiB
 run, use `make ARCH=x86_64 smoketest`.
 
 On Linux, use `make ARCH=x86_64 check` with the `x86_64-linux-gnu-`
 toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
 QEMU loads `build-x86_64/kernel.bin`. The matching `kernel.elf` contains debug
-symbols. With `make ARCH=x86_64 run`, the kernel reports scheduler startup on
-COM1 and waits for interrupts.
+symbols. Run `make ARCH=x86_64 run` to see the greeting in the terminal.
 
 ## Verify the system
 

@@ -110,7 +110,9 @@ def main():
         if long_mode:
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "COW_OK", "MEMORY_OK",
-                      "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK"]
+                      "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
+                      "RING3_OK", "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
+                      "ELF64_ARG_OK", "EXEC_OK", "SIGNALS_OK"]
             if args.memory == 16:
                 checks.append("COW_OOM_OK")
             if args.memory > 4096:

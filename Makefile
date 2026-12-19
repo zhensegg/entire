@@ -165,14 +165,33 @@ check:
 
 else
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
-KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/drivers/serial/serial.c \
+KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c src/drivers/serial/serial.c \
                 src/drivers/pic/pic.c src/drivers/pit/pit.c
 KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
 $(KERNEL_OBJS): override CFLAGS += -O2
-ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
+ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o \
+          $(BUILD_DIR)/programs.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
 all: $(KERNEL)
+
+USER_LIB_OBJS = $(addprefix $(BUILD_DIR)/user/lib/,crt0.o syscalls.o string.o malloc.o)
+USER_PROGRAMS = hello process_tests
+USER_BIN_OBJS = $(addprefix $(BUILD_DIR)/user/user/,$(addsuffix .o,$(USER_PROGRAMS)))
+USER_BIN_ELFS = $(addprefix $(BUILD_DIR)/bin/,$(addsuffix .elf,$(USER_PROGRAMS)))
+
+$(BUILD_DIR)/user/%.o: src/%.c Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -mcmodel=large -O2 -MMD -MP -c -o $@ $<
+
+-include $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d)
+
+$(USER_BIN_ELFS): $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/user/user/%.o $(USER_LIB_OBJS) src/arch/x86_64/user.ld
+	@mkdir -p $(dir $@)
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(USER_LIB_OBJS)
+
+$(BUILD_DIR)/programs.o: src/arch/x86_64/programs.asm $(USER_BIN_ELFS)
+	$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -I "$(BUILD_DIR)" -o $@ $<
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \

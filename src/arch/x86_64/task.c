@@ -5,31 +5,9 @@
 #define STACK_PAGES 4
 #define TASK_PAGES (2 + STACK_PAGES)
 
-struct fx_state {
-    uint16_t control;
-    uint8_t reserved[22];
-    uint32_t mxcsr;
-    uint8_t registers[484];
-} __attribute__((aligned(16)));
-
-_Static_assert(sizeof(struct fx_state) == 512, "FXSAVE size");
-_Static_assert(offsetof(struct fx_state, mxcsr) == 24, "MXCSR offset");
-
-struct task {
-    struct task *prev, *next;
-    struct interrupt_frame* frame;
-    uintptr_t stack_top;
-    pte_t* root;
-    void (*entry)(void*);
-    void* arg;
-    enum { RUNNABLE, SLEEPING, EXITED } state;
-    unsigned int deadline;
-    struct fx_state fx;
-};
-_Static_assert(sizeof(struct task) <= PAGE_SIZE, "Task overlaps stack guard");
-
 static struct task boot;
-static struct task *current, *idle, *retired;
+struct task* current_task;
+static struct task *idle, *retired;
 static int amd_fpu_pointers;
 
 static void restore_fx(const struct task* task) {
@@ -39,6 +17,11 @@ static void restore_fx(const struct task* task) {
         asm volatile("fnclex; ffree %%st(7); fildl %0" :: "m"(zero));
     }
     asm volatile("fxrstor64 %0" :: "m"(task->fx));
+}
+
+void reset_fx(void) {
+    current_task->fx = (struct fx_state){.control = 0x037f, .mxcsr = 0x1f80};
+    restore_fx(current_task);
 }
 
 static int init_fx(void) {
@@ -71,16 +54,20 @@ void yield(void) {
 void sleep(unsigned int ms) {
     unsigned int ticks = ((uint64_t)ms * PIT_TICKS_PER_SECOND + 999) / 1000;
     uintptr_t flags = irq_save();
-    current->deadline = get_ticks() + (ticks ? ticks : 1);
-    current->state = SLEEPING;
+    if (current_task->signal) {
+        irq_restore(flags);
+        return;
+    }
+    current_task->deadline = get_ticks() + (ticks ? ticks : 1);
+    current_task->state = SLEEPING;
     yield();
     irq_restore(flags);
 }
 
 static void run_task(void) {
-    current->entry(current->arg);
+    current_task->entry(current_task->arg);
     asm volatile("cli" ::: "memory");
-    current->state = EXITED;
+    current_task->state = EXITED;
     yield();
     __builtin_unreachable();
 }
@@ -90,7 +77,7 @@ static void free_pages(struct task* task) {
         pmm_free_page((char*)task + i * PAGE_SIZE);
 }
 
-static struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
+struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
     struct task* task = pmm_alloc_pages(TASK_PAGES);
     if (!task) return NULL;
     if (set_stack_guard((char*)task + PAGE_SIZE, 1) < 0) {
@@ -113,15 +100,19 @@ static struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) 
     return task;
 }
 
+void enqueue_task(struct task* task) {
+    task->prev = boot.prev;
+    task->next = &boot;
+    boot.prev->next = task;
+    boot.prev = task;
+}
+
 int create_task(void (*entry)(void*), void* arg, pte_t* root) {
     if (!entry) return 0;
     struct task* task = allocate_task(entry, arg, root);
     if (!task) return 0;
     uintptr_t flags = irq_save();
-    task->prev = boot.prev;
-    task->next = &boot;
-    boot.prev->next = task;
-    boot.prev = task;
+    enqueue_task(task);
     irq_restore(flags);
     return 1;
 }
@@ -134,7 +125,7 @@ static void idle_loop(void* arg) {
 int tasking_init(void) {
     if (!init_fx()) return 0;
     boot.next = boot.prev = &boot;
-    current = &boot;
+    current_task = &boot;
     boot.stack_top = (uintptr_t)&stack_top;
     boot.root = kernel_page_dir;
     idle = allocate_task(idle_loop, NULL, NULL);
@@ -145,22 +136,30 @@ int tasking_init(void) {
     return 1;
 }
 
+static void release_task(struct task* task) {
+    if (task->root != kernel_page_dir) destroy_address_space(task->root);
+    set_stack_guard((char*)task + PAGE_SIZE, 0);
+    free_pages(task);
+}
+
+// Only an inactive task may release its stack immediately.
+void discard_task(struct task* task) {
+    task->prev->next = task->next;
+    task->next->prev = task->prev;
+    if (task == current_task) retired = task;
+    else release_task(task);
+}
+
 // Called with interrupts disabled. The interrupt return switches stacks,
 // so the previous task's memory can only be released on a later entry.
 struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     if (retired) {
-        if (retired->root != kernel_page_dir) destroy_address_space(retired->root);
-        set_stack_guard((char*)retired + PAGE_SIZE, 0);
-        free_pages(retired);
+        release_task(retired);
         retired = NULL;
     }
 
-    struct task* first = current == idle ? &boot : current->next;
-    if (current->state == EXITED) {
-        current->prev->next = current->next;
-        current->next->prev = current->prev;
-        retired = current;
-    }
+    struct task* first = current_task == idle ? &boot : current_task->next;
+    if (current_task->state == EXITED) discard_task(current_task);
     struct task* next = idle;
     struct task* candidate = first;
     unsigned int now = get_ticks();
@@ -174,12 +173,12 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
         candidate = candidate->next;
     } while (candidate != first);
 
-    if (next == current) return frame;
-    current->frame = frame;
-    asm volatile("fxsave64 %0" : "=m"(current->fx));
+    if (next == current_task) return frame;
+    current_task->frame = frame;
+    asm volatile("fxsave64 %0" : "=m"(current_task->fx));
     restore_fx(next);
-    if (next->root != current->root) activate_address_space(next->root);
+    if (next->root != current_task->root) activate_address_space(next->root);
     set_kernel_stack(next->stack_top);
-    current = next;
+    current_task = next;
     return next->frame;
 }

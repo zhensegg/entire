@@ -5,22 +5,23 @@ struct block_meta {
     size_t size;
     struct block_meta *next;
     int free;
-};
+} __attribute__((aligned(2 * sizeof(void*))));
 
 #define META_SIZE sizeof(struct block_meta)
 static void *global_base = NULL;
 
-static void* sbrk(int increment) {
-    unsigned int current_brk;
+static void* sbrk(size_t increment) {
+    uintptr_t current_brk;
     asm volatile("int $0x80" : "=a"(current_brk) : "a"(20), "b"(0) : "memory");
     
     if (increment == 0) return (void*)current_brk;
     
-    unsigned int new_brk;
-    unsigned int target = current_brk + increment;
+    if (increment > (uintptr_t)-1 - current_brk) return (void*)-1;
+    uintptr_t new_brk;
+    uintptr_t target = current_brk + increment;
     asm volatile("int $0x80" : "=a"(new_brk) : "a"(20), "b"(target) : "memory");
     
-    if (new_brk == (unsigned int)-1) {
+    if (new_brk == (uintptr_t)-1) {
         return (void*)-1;
     }
     return (void*)current_brk;
@@ -37,12 +38,12 @@ static struct block_meta *find_free_block(struct block_meta **last, size_t size)
 
 static struct block_meta *request_space(struct block_meta* last, size_t size) {
     struct block_meta *block;
-    block = (struct block_meta *)sbrk(0);
     void *request = sbrk(size + META_SIZE);
     if (request == (void*)-1) {
         return NULL; // sbrk failed.
     }
     
+    block = request;
     if (last) { // NULL on first request.
         last->next = block;
     }
@@ -55,9 +56,11 @@ static struct block_meta *request_space(struct block_meta* last, size_t size) {
 void *malloc(size_t size) {
     struct block_meta *block;
 
-    if (size <= 0) {
+    size_t alignment = __alignof__(struct block_meta);
+    if (!size || size > (size_t)-1 - META_SIZE - (alignment - 1)) {
         return NULL;
     }
+    size = (size + alignment - 1) & ~(alignment - 1);
 
     if (!global_base) { // First call.
         block = request_space(NULL, size);

@@ -39,7 +39,11 @@ uintptr_t kernel_stack_top(void) {
 
 static void install_tss(void) {
     // Match the boot selectors. LTR sets the busy bit in this writable GDT.
-    static uint64_t gdt[5] = {0, 0x00af9b000000ffff, 0x00cf93000000ffff};
+    static uint64_t gdt[7] = {
+        0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0, 0,
+        [USER_CS >> 3] = 0x00affb000000ffff,
+        [USER_SS >> 3] = 0x00cff3000000ffff,
+    };
     set_kernel_stack((uintptr_t)&stack_top);
     tss.iomap = sizeof(tss);
     for (int i = 0; i < 3; i++)
@@ -62,6 +66,7 @@ void interrupts_init(void) {
             .offset_middle = handler >> 16, .offset_high = handler >> 32,
         };
     }
+    idt[128].flags = 0xee; // DPL 3, interrupt gate
     idt[8].ist = 1;    // Double fault, including kernel stack overflow
     idt[2].ist = 2;    // NMI
     idt[18].ist = 3;   // Machine check
@@ -77,13 +82,20 @@ static void print_hex(uintptr_t value) {
 
 struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     unsigned int vector = frame->vector;
-    if (vector >= 32 && vector < 48) {
+    int hardware = vector >= 32 && vector < 48;
+    if (hardware) {
         if (vector == 32) timer_ticks++;
         irq_handler_c(vector - 32, frame);
-        if (vector == 32) return schedule(frame);
+    }
+    // Reject invalid user return addresses before IRETQ faults in Ring 0.
+    if (frame->cs == USER_CS && !idt[vector].ist &&
+        (frame->rsp >= USER_STACK_TOP || frame->rip >= USER_STACK_TOP)) process_exit(139);
+    if (vector == 32 || vector == 129) return schedule(frame);
+    if (hardware) return frame;
+    if (vector == 128 && frame->cs == USER_CS) {
+        syscall_dispatch(frame);
         return frame;
     }
-    if (vector == 129) return schedule(frame);
     if (vector == 14) {
         uintptr_t address;
         asm volatile("mov %%cr2, %0" : "=r"(address));
@@ -93,8 +105,15 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
             frame->rip = (uintptr_t)probe_recovered;
             return frame;
         }
+        if (frame->cs == USER_CS) process_exit(139);
         serial_write("CR2=");
         print_hex(address);
+    }
+    if (frame->cs == USER_CS && !idt[vector].ist) {
+        if (vector == 6) process_exit(132); // SIGILL
+        if (vector == 0 || vector == 16 || vector == 19) process_exit(136); // SIGFPE
+        if (vector == 1 || vector == 3) process_exit(133); // SIGTRAP
+        process_exit(139); // SIGSEGV
     }
     serial_write(" unhandled interrupt vector=");
     print_hex(vector);

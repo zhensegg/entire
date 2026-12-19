@@ -55,6 +55,14 @@ void OSmain(unsigned int magic, unsigned int addr) {
         return;
     }
     serial_write("entire: x86_64 scheduler online\n");
-    if (test) outb(0xf4, task_tests() ? 0x10 : 0x11);
+    if (test && !task_tests()) {
+        outb(0xf4, 0x11);
+        return;
+    }
+    const char* program = test ? "/bin/process_tests.elf" : "/bin/hello.elf";
+    int pid = launch_process(program, "");
+    int ok = pid > 0 && wait_for_task(pid) == 0;
+    if (!ok) serial_write("entire: user program failed\n");
+    if (test) outb(0xf4, ok ? 0x10 : 0x11);
     for (;;) asm volatile("hlt");
 }
