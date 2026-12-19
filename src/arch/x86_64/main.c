@@ -1,6 +1,6 @@
 #include "kernel/kernel.h"
 #include "drivers/serial/serial.h"
-#include "memory/paging.h"
+#include "task.h"
 
 #define EFER_MSR 0xc0000080u
 #define EFER_LMA (1u << 10)
@@ -38,12 +38,23 @@ void OSmain(unsigned int magic, unsigned int addr) {
     struct multiboot_info* info = (void*)(uintptr_t)addr;
     memory_init(info);
     int test = memory_get_free() && test_requested(info);
-    install_page_fault_handler();
+    interrupts_init();
     if (!paging_init()) {
         serial_write("entire: memory initialization failed\n");
         outb(0xf4, 0x11);
         return;
     }
     serial_write("entire: x86_64 paging active\n");
-    if (test) outb(0xf4, memory_tests() ? 0x10 : 0x11);
+    if (test && !memory_tests()) {
+        outb(0xf4, 0x11);
+        return;
+    }
+    if (!tasking_init()) {
+        serial_write("entire: task initialization failed\n");
+        outb(0xf4, 0x11);
+        return;
+    }
+    serial_write("entire: x86_64 scheduler online\n");
+    if (test) outb(0xf4, task_tests() ? 0x10 : 0x11);
+    for (;;) asm volatile("hlt");
 }

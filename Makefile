@@ -165,10 +165,11 @@ check:
 
 else
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
-KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/drivers/serial/serial.c
+KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/drivers/serial/serial.c \
+                src/drivers/pic/pic.c src/drivers/pit/pit.c
 KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
 $(KERNEL_OBJS): override CFLAGS += -O2
-ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o
+ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
 all: $(KERNEL)

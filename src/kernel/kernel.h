@@ -67,12 +67,13 @@ static inline void irq_restore(uintptr_t flags) {
     asm volatile("push %0\n\tpopf" :: "r"(flags) : "memory", "cc");
 }
 
+void pic_remap(void);
 void irq_enable(int irq);
 void irq_disable(int irq);
 void exception_handler_c(unsigned int vector, unsigned int frame_ptr);
 typedef void (*irq_handler_t)(void);
 void irq_register_handler(int irq, irq_handler_t handler);
-void irq_handler_c(unsigned int irq, unsigned int* regs);
+void irq_handler_c(unsigned int irq, void* regs);
 
 
 #define MULTIBOOT_BOOTLOADER_MAGIC 0x2BADB002

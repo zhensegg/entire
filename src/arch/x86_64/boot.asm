@@ -64,38 +64,6 @@ long_mode:
     hlt
     jmp 1b
 
-# Hardware pushes error, RIP, CS, RFLAGS, RSP and SS. Preserve every
-# caller-saved register so a resolved COW write can retry unchanged.
-.globl page_fault_entry
-page_fault_entry:
-    cld
-    pushq %rbp
-    movq %rsp, %rbp
-    pushq %rax
-    pushq %rcx
-    pushq %rdx
-    pushq %rsi
-    pushq %rdi
-    pushq %r8
-    pushq %r9
-    pushq %r10
-    pushq %r11
-    movq %cr2, %rdi
-    leaq 8(%rbp), %rsi
-    call page_fault_handler
-    popq %r11
-    popq %r10
-    popq %r9
-    popq %r8
-    popq %rdi
-    popq %rsi
-    popq %rdx
-    popq %rcx
-    popq %rax
-    popq %rbp
-    addq $8, %rsp
-    iretq
-
 # Test probes return zero when the operation succeeds. The exception
 # handler redirects only these specific fault sites to probe_recovered.
 .globl probe_write, probe_execute, probe_recovered, probe_store
@@ -145,4 +113,5 @@ page_directory:
 boot_stack_guard:
     .skip 4096
     .skip 16384
+.globl stack_top
 stack_top:

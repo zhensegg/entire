@@ -38,7 +38,6 @@ pte_t* create_address_space(void);
 pte_t* clone_address_space(pte_t* parent, uintptr_t user_sp, const volatile unsigned int* pending);
 int vmm_resolve_cow(pte_t* root, uintptr_t address);
 void destroy_address_space(pte_t* root);
-void install_page_fault_handler(void);
 int resolve_write_fault(uintptr_t address);
 int recover_test_fault(uintptr_t address, uintptr_t rip, uintptr_t error);
 int memory_tests(void);
