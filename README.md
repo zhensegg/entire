@@ -44,6 +44,20 @@ New images store password verifiers in root-only `/etc/shadow`. Back up legacy d
 images before rebuilding, create accounts in the new image, and copy user data across.
 Rebuilding over an existing image replaces its contents.
 
+### x86-64 port
+
+The x86-64 target currently verifies that the cross-compiler, assembler, and linker
+produce a freestanding ELF64 binary. Bootable builds use the default `ARCH=i386`.
+
+```sh
+brew install x86_64-elf-gcc x86_64-elf-binutils
+ARCH=x86_64 ./build_macos.sh toolchain-check
+```
+
+On Linux, use `make ARCH=x86_64 toolchain-check` with the `x86_64-linux-gnu-`
+toolchain. Set `CROSS_COMPILE` to select a different toolchain prefix.
+The ELF64 probe is written to `build-x86_64/toolchain/probe.elf`.
+
 ## Verify the system
 
 The headless QEMU tests use disk snapshots and report failures through their exit status.

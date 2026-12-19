@@ -3,10 +3,6 @@
 
 export PATH="/opt/homebrew/opt/e2fsprogs/bin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
 
-# Configuration overrides for the macOS cross-compiler
-export CC=i686-elf-gcc
-export AS=i686-elf-as
-export LD=i686-elf-ld
 export QEMU_FLAGS="-display cocoa,zoom-to-fit=on"
 
 case "$1" in
@@ -19,7 +15,7 @@ case "$1" in
     test)
         make smoketest
         ;;
-    alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests)
+    alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests|toolchain-check)
         make "$1"
         ;;
     clean)

@@ -5,6 +5,7 @@ kernel.map
 *.ELF
 message.txt
 build/
+build-x86_64/
 serial.log
 run_qemu_serial.bat
 .DS_Store

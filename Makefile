@@ -1,18 +1,63 @@
-# Makefile for entire kernel
-# Uses i686 cross-compiler
+# Makefile for Entire
+.DEFAULT_GOAL := all
 
-CC ?= i686-linux-gnu-gcc
-AS ?= i686-linux-gnu-as
-LD ?= i686-linux-gnu-ld
+ARCH ?= i386
+
+ifeq ($(ARCH),i386)
+TARGET_CPU := i686
+DEFAULT_BUILD_DIR := build
+ARCH_CFLAGS := -m32
+ARCH_ASFLAGS := --32
+ELF_EMULATION := elf_i386
+else ifeq ($(ARCH),x86_64)
+TARGET_CPU := x86_64
+DEFAULT_BUILD_DIR := build-x86_64
+ARCH_CFLAGS := -m64 -mno-red-zone -fno-pie -fno-stack-protector
+ARCH_ASFLAGS := --64
+ELF_EMULATION := elf_x86_64
+else
+$(error Unsupported ARCH '$(ARCH)'. Use i386 or x86_64)
+endif
+
+ifeq ($(shell uname -s),Darwin)
+CROSS_COMPILE ?= $(TARGET_CPU)-elf-
+else
+CROSS_COMPILE ?= $(TARGET_CPU)-linux-gnu-
+endif
+
+# GNU Make already supplies host tool names as defaults.
+ifneq ($(filter default undefined,$(origin CC)),)
+CC = $(CROSS_COMPILE)gcc
+endif
+ifneq ($(filter default undefined,$(origin AS)),)
+AS = $(CROSS_COMPILE)as
+endif
+ifneq ($(filter default undefined,$(origin LD)),)
+LD = $(CROSS_COMPILE)ld
+endif
 
 MKFS_FAT ?= mkfs.vfat
 PYTHON ?= python3
 
-CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g -m32
-ASFLAGS = --32 --fatal-warnings
-LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map -m elf_i386
+CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
+ASFLAGS = --fatal-warnings
+BUILD_DIR ?= $(DEFAULT_BUILD_DIR)
 
-BUILD_DIR = build
+QEMU_TESTS = smoketest alltests nettests netstress filetests diskfaults identitytests ttytests
+.PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
+
+# Link without a host runtime to check the selected compiler, assembler and linker together.
+toolchain-check:
+	@mkdir -p "$(BUILD_DIR)/toolchain"
+	printf '%s\n' 'void probe_main(void) {}' | \
+		$(CC) $(CFLAGS) $(ARCH_CFLAGS) -x c -c -o "$(BUILD_DIR)/toolchain/probe-c.o" -
+	printf '%s\n' '.text' '.globl probe_start' 'probe_start:' 'jmp probe_main' | \
+		$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -o "$(BUILD_DIR)/toolchain/probe-asm.o" -
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -e probe_start -o "$(BUILD_DIR)/toolchain/probe.elf" \
+		"$(BUILD_DIR)/toolchain/probe-asm.o" "$(BUILD_DIR)/toolchain/probe-c.o"
+
+ifeq ($(ARCH),i386)
+LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map
 
 # Source files
 KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
@@ -36,8 +81,6 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 
 # Output ELFs
 USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
-
-.PHONY: all clean run check debug smoketest alltests nettests netstress filetests diskfaults identitytests ttytests
 
 all: $(IMAGE)
 
@@ -80,14 +123,14 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 
 $(KERNEL): $(KERNEL_OBJS) $(ASM_OBJ) src/kernel/link.ld
-	$(LD) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(ASM_OBJ)
+	$(LD) -m $(ELF_EMULATION) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(ASM_OBJ)
 
 $(SHELL_ELF): $(BUILD_DIR)/src/user/shell.o $(USER_LIB_OBJS) src/user/user_link.ld
-	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
+	$(LD) -m $(ELF_EMULATION) -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
 
 $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link.ld
 	@mkdir -p $(dir $@)
-	$(LD) -m elf_i386 -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
+	$(LD) -m $(ELF_EMULATION) -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
 
 $(BUILD_DIR)/src/lib/crypto.o: override CFLAGS += -O2
 
@@ -96,13 +139,13 @@ $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only
 
 $(BUILD_DIR)/src/%.o: src/%.c Makefile
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -MMD -MP -c -o $@ $<
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -MMD -MP -c -o $@ $<
 
 -include $(KERNEL_OBJS:.o=.d) $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d) $(BUILD_DIR)/src/user/shell.d
 
 $(BUILD_DIR)/src/boot/boot.o: src/boot/boot.asm
 	@mkdir -p $(dir $@)
-	$(AS) $(ASFLAGS) -o $@ $<
+	$(AS) $(ASFLAGS) $(ARCH_ASFLAGS) -o $@ $<
 
 QEMU_FLAGS ?=
 
@@ -112,7 +155,7 @@ run: $(IMAGE)
 		-kernel $(KERNEL) -hda $(IMAGE)
 
 # Boot checks run against snapshots so they cannot modify the disk image.
-smoketest alltests nettests netstress filetests diskfaults identitytests ttytests: $(IMAGE)
+$(QEMU_TESTS): $(IMAGE)
 	python3 tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 debug: $(IMAGE)
@@ -132,6 +175,11 @@ check:
 	done
 	@echo "All static checks passed perfectly."
 
+else
+all run check debug $(QEMU_TESTS):
+	@echo "The x86_64 port currently supports toolchain-check. Boot requires a long-mode entry and an ELF64 linker script." >&2
+	@exit 1
+endif
 
 clean:
 	rm -rf $(BUILD_DIR)
