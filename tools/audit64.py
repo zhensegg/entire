@@ -22,7 +22,7 @@ SUITES = (
 )
 
 
-def console_test(build, command=None, *, reuse=False):
+def console_test(build, command=None, *, reuse=False, version=None):
     # Only use the credential generated in this invocation's private directory.
     password = (build / "root-password.txt").read_text(encoding="ascii").strip()
     if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
@@ -64,8 +64,11 @@ def console_test(build, command=None, *, reuse=False):
                 enter("echo console64 > bootfile")
             enter("cat bootfile | cat > /dev/ttyS0")
             wait_for(b"console64")
-            if b"Zhensegg Entire (x86_64)" not in serial.read_bytes():
+            output = serial.read_bytes()
+            if b"Zhensegg Entire (x86_64)" not in output:
                 raise RuntimeError("fetch did not report x86_64")
+            if version is not None and f"Entire {version}\n".encode() not in output:
+                raise RuntimeError(f"fetch did not report Entire {version}")
             enter("exit")
             wait_for(b"entire: login started", 2)
             vm.stdin.write(b"quit\n")

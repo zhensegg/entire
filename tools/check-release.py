@@ -2,6 +2,7 @@
 
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -9,7 +10,7 @@ import tarfile
 import tempfile
 
 from audit64 import console_test
-from release import ARCHIVE, DIST, FILES, PACKAGE, checksum
+from release import ARCHIVE, DIST, FILES, PACKAGE, ROOT, checksum
 
 
 def unpack(work):
@@ -31,6 +32,11 @@ def unpack(work):
 
 
 def main():
+    header = (ROOT / "src/abi/system.h").read_text(encoding="ascii")
+    match = re.search(r'^#define ENTIRE_VERSION "([^"]+)"$', header, re.MULTILINE)
+    if match is None:
+        raise RuntimeError("missing ENTIRE_VERSION in src/abi/system.h")
+    version = match[1]
     with tempfile.TemporaryDirectory(prefix="entire-release-") as directory:
         package = unpack(Path(directory))
         template = package / "entire.img"
@@ -50,7 +56,7 @@ def main():
             if (state / name).stat().st_mode & 0o077:
                 raise RuntimeError(f"insecure permissions for {name}")
         password = (state / "root-password.txt").read_bytes()
-        console_test(state, launch + ["--headless"])
+        console_test(state, launch + ["--headless"], version=version)
         console_test(state, launch + ["--headless"], reuse=True)
         if (state / "root-password.txt").read_bytes() != password:
             raise RuntimeError("launch reset initial credentials")

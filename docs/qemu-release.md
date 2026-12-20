@@ -1,4 +1,4 @@
-# Zhensegg Entire for QEMU · x86-64
+# Zhensegg Entire v2.0.0 for QEMU · x86-64
 
 This package boots the 64-bit kernel and ELF64 user space on macOS and Linux.
 It requires Python 3, QEMU with `qemu-system-x86_64` and e2fsprogs with
