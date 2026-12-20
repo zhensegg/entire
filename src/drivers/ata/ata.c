@@ -15,6 +15,9 @@
 static int ata_lock;
 // Protected by ata_lock. Never keep a pointer into an expired request.
 static enum { ATA_IDLE, DRAIN_READ, ABORT_WRITE, FLUSH_WRITE } pending;
+// Allow the original wait and one recovery wait. While the device still
+// makes no progress, later callers only probe it under the same lock.
+static unsigned int consecutive_timeouts;
 
 static int acquire_ata_lock(void) {
     // All disk I/O runs after tasking_init. Refuse an atomic caller before
@@ -34,13 +37,21 @@ static int ata_wait(unsigned char required, unsigned char forbidden, int check_e
         for (unsigned int i = 0; i < ATA_POLL_BATCH; i++) {
             unsigned char status = inb(ATA_PRIMARY_COMM_STAT);
             if (!status || status == 0xff) return -1;
-            if (status & ATA_SR_BSY) continue;
-            if (check_error && (status & (ATA_SR_ERR | ATA_SR_DF))) return -1;
-            if ((status & required) == required && !(status & forbidden)) return 0;
+            if (!(status & ATA_SR_BSY)) {
+                if (check_error && (status & (ATA_SR_ERR | ATA_SR_DF))) return -1;
+                if ((status & required) == required && !(status & forbidden)) {
+                    consecutive_timeouts = 0;
+                    return 0;
+                }
+            }
+            // Preserve pending so a late sector can still be drained or
+            // flushed when the controller finally responds.
+            if (consecutive_timeouts >= 2) return ATA_TIMEOUT;
         }
         // Unsigned elapsed time also handles a wrap of the PIT counter.
         unsigned int elapsed = get_ticks() - start;
         if (elapsed >= ATA_TIMEOUT_TICKS) {
+            consecutive_timeouts++;
             serial_write("ata: device wait timed out\n");
             return ATA_TIMEOUT;
         }

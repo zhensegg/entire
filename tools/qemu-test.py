@@ -71,7 +71,7 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk",
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
                                          "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
     parser.add_argument("image")
@@ -86,6 +86,7 @@ def main():
     mode, marker = {
         "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
+        "diskoutage": ("diskoutage", "ALLTESTS_EXIT status=0"),
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
@@ -124,6 +125,22 @@ def main():
             boot(command, mode, marker, ["-snapshot", "-hda", args.image], args.timeout, checks)
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
+        if args.test == "diskoutage":
+            with disk_test_image(args.image, outage=True) as (drive, failed, verify):
+                throttle = b"block_set_io_throttle outage 0 "
+                resume = throttle + b"0 0 0 0 0\nsendkey g"
+                monitor_test(command, mode, drive, args.timeout, [
+                    (b"OUTAGE_READY", throttle + b"1 0 0 0 0\nsendkey r", 0),
+                    (b"READ_OUTAGE_DRAINED", resume, 0),
+                    (b"WRITE_OUTAGE_READY", throttle + b"0 1 0 0 0\nsendkey w", 0),
+                    (b"WRITE_OUTAGE_DRAINED", resume, 0),
+                ], {b"ata: device wait timed out": 4, b"OUTAGE_RECOVERED": 2})
+                verify()
+                monitor_test(command, mode, failed, args.timeout, [
+                    (b"OUTAGE_READY", b"sendkey e", 0),
+                ], {b"ata: device wait timed out": 0, b"EIO_8192_MEMORY_OK": 1, b"OUTAGE_EIO_OK": 1})
+                verify()
+            return 0
         if args.test == "ttytests":
             monitor_test(command, mode, ["-snapshot", "-hda", args.image], args.timeout, [
                 (b"TTYTEST_FOREGROUND_READY", b"sendkey ctrl-c", 0),

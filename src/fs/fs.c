@@ -658,7 +658,9 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         unsigned int prefix = strlen(output);
         int result = FS_CALL(driver, driver->list_dir(rel_path, output + prefix,
                                                     output_size - prefix, detailed));
-        return result >= 0 || prefix ? 0 : -1;
+        // The synthetic /dev entry must not hide a failed root directory read.
+        if (result < 0) output[0] = '\0';
+        return result < 0 ? -1 : 0;
     }
 
     if (driver && driver->list_dir) {

@@ -31,7 +31,7 @@ def fat_space_info(fat):
 
 
 @contextmanager
-def disk_test_image(image, write_faults=False, *, slow=False):
+def disk_test_image(image, write_faults=False, *, slow=False, outage=False):
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
         boot = Path(work) / "entire.img"
         fat = Path(work) / "fat32.img"
@@ -46,6 +46,11 @@ def disk_test_image(image, write_faults=False, *, slow=False):
             subprocess.run(["e2cp", seed, f"{boot}:/slow.bin"], check=True)
             subprocess.run(["mcopy", "-i", fat, seed, "::slow.bin"], check=True)
             cluster_bytes, free_before = fat_space_info(fat)
+        if outage:
+            fixture = Path(work) / "outage"
+            fixture.write_bytes(b"A" * 1024)
+            subprocess.run(["e2cp", fixture, f"{boot}:/outage.bin"], check=True)
+            subprocess.run(["mcopy", "-i", fat, fixture, "::outage.bin"], check=True)
         fault_sectors = []
         if write_faults:
             shadow = subprocess.check_output(["e2cp", f"{boot}:/etc/shadow", "-"])
@@ -110,6 +115,13 @@ def disk_test_image(image, write_faults=False, *, slow=False):
 
         def verify(*, recovered=False):
             check_disk_image(str(boot), fat, offset)
+            if outage:
+                ext_data = subprocess.check_output(["e2cp", f"{boot}:/outage.bin", "-"])
+                fat_copy = Path(work) / "fat-copy"
+                subprocess.run(["mcopy", "-o", "-i", fat, "::outage.bin", fat_copy], check=True)
+                if ext_data != fixture.read_bytes() or fat_copy.read_bytes() != ext_data:
+                    raise RuntimeError("disk outage changed file contents")
+                print("OUTAGE_FILES_OK", flush=True)
             if slow:
                 expected = bytes(1 + i % 251 for i in range(2048 + 19))
                 ext_data = subprocess.check_output(["e2cp", f"{boot}:/slow.bin", "-"])
@@ -129,7 +141,22 @@ def disk_test_image(image, write_faults=False, *, slow=False):
                     raise RuntimeError("shadow database changed after an injected disk fault")
                 print("SHADOW_UNCHANGED_OK", flush=True)
 
-        if slow:
+        if outage:
+            # Boot is read-only. The first write is the guest's fault trigger.
+            # From then on blkdebug rejects all reads and writes at every LBA.
+            config = Path(work) / "outage.conf"
+            config.write_text(
+                '[set-state]\nevent = "write_aio"\nstate = "1"\nnew_state = "2"\n'
+                '[inject-error]\nevent = "write_aio"\niotype = "write"\n'
+                'errno = "5"\nimmediately = "on"\n'
+                '[inject-error]\nevent = "read_aio"\nstate = "2"\niotype = "read"\n'
+                'errno = "5"\nimmediately = "on"\n'
+            )
+            config_path = str(config).replace(",", ",,")
+            failed = ["-drive", f"file=blkdebug:{config_path}:{path},format=raw,if=ide,"
+                      "rerror=report,werror=report"]
+            yield (["-drive", drive[1] + ",id=outage"], failed, verify)
+        elif slow:
             # First allow steady progress, then stall the second sector past
             # the ATA deadline on a fresh boot. Neither run injects errors.
             delayed = ["-drive", drive[1] + ",throttling.iops-write=8"]

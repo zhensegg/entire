@@ -55,7 +55,7 @@ after QEMU stops.
 
 ## Native syscall ABI results
 
-The complete audit passed all 22 scenarios on Apple silicon with the
+The complete audit passed all 23 scenarios on Apple silicon with the
 [local QEMU 11.0.2 TCG build](../tools/qemu/README.md). The release check
 also verified that the launcher rejects an existing v2.0.0 disk. A separate
 trace of the negative syscall test showed the Ring 3 software interrupt
@@ -107,6 +107,33 @@ must leave its destination untouched. The test then refills the ring
 with new writes and reads on both filesystems. The host checks for exactly
 two ATA timeouts, verifies distinct file contents and runs both filesystem
 checkers after shutdown.
+
+### Repeated timeouts and persistent disk errors
+
+Run `make diskoutage` to stall reads and then writes in the same guest.
+The monitor sets the affected direction to one byte per second until the
+guest drains both rings. A busy controller gets a five-second command
+wait and one five-second recovery wait. While the device remains stuck,
+later requests probe its status and fail promptly. The driver preserves
+the pending transfer and resumes recovery when the device responds.
+A write reported as failed may still reach disk. The test uses identical
+bytes for that reason.
+
+Each outage fills two 32-entry rings twice with reads and writes on
+Ext2 and FAT32. All 128 requests must return exactly one error completion
+with the correct tag, operation and descriptor. A child sleeps and writes
+to a pipe on a separate ring during each wait. After each stall the guest
+reads the original files on the same descriptors to verify recovery and
+unchanged offsets.
+
+A separate boot uses QEMU `blkdebug`. The first guest write fails and
+switches on read errors at every sector for the rest of the boot. Writes
+continue to fail. The guest submits 8,192 requests in 128 batches while
+the timer, pipe and child processes still run. After the first two batches
+the guest checks that memory use stays within 64 KiB above the baseline.
+The tests also check that directory operations report failures. After each
+boot the host compares both files with the original data and runs read-only
+filesystem checks.
 
 ## Baseline before retiring the interrupt ABI
 

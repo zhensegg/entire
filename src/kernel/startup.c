@@ -35,6 +35,7 @@ void start_userspace(const char* cmdline) {
     int longmode = has_boot_option(cmdline, "longmode");
     int mixed = has_boot_option(cmdline, "stress64");
     int disk_remount = has_boot_option(cmdline, "diskremount");
+    int outage = has_boot_option(cmdline, "diskoutage");
     int slow_disk = has_boot_option(cmdline, "slowdisk");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
     int identity_suite = has_boot_option(cmdline, "identitytests");
@@ -95,10 +96,11 @@ void start_userspace(const char* cmdline) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (longmode || disk_remount || disk_faults || slow_disk || identity_suite || tty_suite ||
+    if (longmode || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
         file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests")) {
         serial_write(longmode ? "entire: ELF64 process tests\n" :
                      disk_remount ? "entire: disk remount tests\n" :
+                     outage ? "entire: disk outage tests\n" :
                      slow_disk ? "entire: delayed disk tests\n" :
                      disk_faults ? "entire: disk fault tests\n" :
                      identity_suite ? "entire: identity tests\n" :
@@ -115,6 +117,7 @@ void start_userspace(const char* cmdline) {
         if (sfd > 2) fs_close(sfd);
 
         int pid = tty_suite ? elf_load_console("/bin/ttytests.elf") :
+                  outage ? elf_load_console("/bin/diskoutage.elf") :
                   slow_disk ? elf_load_console("/bin/slowdisk.elf") : elf_load(
                            longmode ? "/bin/process_tests.elf" :
                            disk_remount ? "/bin/diskremount.elf" :

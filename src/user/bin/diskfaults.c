@@ -89,6 +89,7 @@ int main(void) {
     result = check_failure("/fat32/fault.bin");
     if (result) return 20 + result;
     if (check_size_error("/fat32/size.bin") < 0) return 28;
+    if (create_file("/fat32/probe.bin") != -1 || open("/fat32/probe.bin") >= 0) return 29;
     print("FAT32_WRITE_FAULT_OK\n");
     return 0;
 }

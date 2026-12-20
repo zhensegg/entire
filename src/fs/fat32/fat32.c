@@ -46,6 +46,8 @@ struct fat32_lfn_location {
     unsigned int index;
 };
 #define FAT32_LFN_MAX 20
+#define FAT_NOT_FOUND (-2)
+#define FAT_CHAIN_ERROR 0xffffffffu
 
 static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_name, struct fat32_dir_entry* out_entry, unsigned int* out_sector, unsigned int* out_index,
                                   struct fat32_lfn_location* locations, unsigned int* location_count) {
@@ -66,7 +68,7 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
             if (ata_read_sector(first_sector_of_cluster + i, sector) < 0) return -1;
             struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
             for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
-                if (dir[j].name[0] == 0x00) return -1;
+                if (dir[j].name[0] == 0x00) return FAT_NOT_FOUND;
                 if (dir[j].name[0] == (char)0xE5) {
                     lfn_active = 0;
                     continue;
@@ -129,7 +131,7 @@ static int fat32_find_entry_in_dir(unsigned int dir_cluster, const char* target_
         }
         cluster = fat32_get_next_cluster(cluster);
     }
-    return -1;
+    return cluster == FAT_CHAIN_ERROR ? -1 : FAT_NOT_FOUND;
 }
 
 // MBR Partition entry
@@ -187,8 +189,6 @@ int fat32_init(void) {
 }
 
 // VFS serializes FAT operations. Cache the primary FAT sector for chain walks.
-#define FAT_CHAIN_ERROR 0xffffffffu
-
 static unsigned char fat_cache[512];
 static unsigned int fat_cache_sector = 0xFFFFFFFF;
 
@@ -434,7 +434,7 @@ unsigned int fat32_get_cluster_for_path(const char* path) {
     while (cluster < 0x0FFFFFF8) {
         unsigned int first_sector_of_cluster = data_start + (cluster - 2) * bpb.sectors_per_cluster;
         for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            ata_read_sector(first_sector_of_cluster + i, sector);
+            if (ata_read_sector(first_sector_of_cluster + i, sector) < 0) return 0xFFFFFFFF;
             struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
             for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
                 if (dir[j].name[0] == 0x00) return 0xFFFFFFFF;
@@ -529,6 +529,9 @@ int fat32_get_file_size(const char* filename) {
     return -1;
 }
 
+// A failed write of the short entry may still publish the cluster number.
+#define FAT_PUBLISH_UNCERTAIN (-2)
+
 static int fat32_allocate_dir_entries(unsigned int dir_cluster, struct fat32_dir_entry* entries, int count) {
     unsigned char sector[512];
     unsigned int cluster = dir_cluster;
@@ -542,7 +545,7 @@ static int fat32_allocate_dir_entries(unsigned int dir_cluster, struct fat32_dir
     while (cluster < 0x0FFFFFF8) {
         unsigned int first_sector_of_cluster = data_start + (cluster - 2) * bpb.sectors_per_cluster;
         for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            ata_read_sector(first_sector_of_cluster + i, sector);
+            if (ata_read_sector(first_sector_of_cluster + i, sector) < 0) return -1;
             struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
             
             for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
@@ -560,10 +563,11 @@ static int fat32_allocate_dir_entries(unsigned int dir_cluster, struct fat32_dir
                         unsigned int c_entry_idx = start_entry_idx;
                         
                         for (int k = 0; k < count; k++) {
-                            ata_read_sector(c_sector_idx, sector);
+                            if (ata_read_sector(c_sector_idx, sector) < 0) return -1;
                             struct fat32_dir_entry* w_dir = (struct fat32_dir_entry*)sector;
                             memcpy(&w_dir[c_entry_idx], &entries[k], sizeof(struct fat32_dir_entry));
-                            ata_write_sector(c_sector_idx, sector);
+                            if (ata_write_sector(c_sector_idx, sector) < 0)
+                                return k == count - 1 ? FAT_PUBLISH_UNCERTAIN : -1;
                             
                             c_entry_idx++;
                             if (c_entry_idx >= 512 / sizeof(struct fat32_dir_entry)) {
@@ -584,18 +588,19 @@ static int fat32_allocate_dir_entries(unsigned int dir_cluster, struct fat32_dir
         cluster = fat32_get_next_cluster(cluster);
     }
     
+    if (cluster == FAT_CHAIN_ERROR) return -1;
     // If the directory is full, allocate a new cluster.
+    if (count > (int)(sizeof(sector) / sizeof(*entries))) return -1;
     unsigned int new_cluster = fat32_allocate_cluster(prev_cluster);
     if (new_cluster == 0) return -1;
     
-    // Safely assume the new cluster has plenty of free space for 'count' entries.
     unsigned int first_sector_of_new_cluster = data_start + (new_cluster - 2) * bpb.sectors_per_cluster;
-    ata_read_sector(first_sector_of_new_cluster, sector);
+    if (ata_read_sector(first_sector_of_new_cluster, sector) < 0) return -1;
     struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
     for (int k = 0; k < count; k++) {
         memcpy(&dir[k], &entries[k], sizeof(struct fat32_dir_entry));
     }
-    ata_write_sector(first_sector_of_new_cluster, sector);
+    if (ata_write_sector(first_sector_of_new_cluster, sector) < 0) return FAT_PUBLISH_UNCERTAIN;
     
     return 0;
 }
@@ -605,24 +610,13 @@ static int fat32_create_file_impl(const char* filename, unsigned char attr) {
     unsigned int dir_cluster = fat32_find_dir_cluster(filename, NULL, target_name);
     if (dir_cluster == 0xFFFFFFFF) return -1;
     
-    // Check if it already exists.
-    struct fat32_dir_entry existing;
-    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL, NULL, NULL) == 0) {
-        return -1; // File already exists.
-    }
+    // A lookup error is not evidence that the name is available.
+    if (fat32_find_entry_in_dir(dir_cluster, target_name, NULL, NULL, NULL, NULL, NULL)
+            != FAT_NOT_FOUND) return -1;
 
     struct fat32_dir_entry main_entry;
-    for(int i=0; i<11; i++) main_entry.name[i] = ' ';
-    
-    // Generate a unique 8.3 name.
     char formatted_name[11];
     format_83_name(target_name, formatted_name);
-    
-    // To ensure uniqueness, we should technically check if formatted_name exists.
-    // If it does, we append ~1, ~2. For now, we use a simple ~1 collision resolution.
-    if (fat32_find_entry_in_dir(dir_cluster, target_name, &existing, NULL, NULL, NULL, NULL) == 0) {
-        // This is a simplification. A robust implementation would iterate ~1 to ~9.
-    }
     memcpy(main_entry.name, formatted_name, 11);
     
     unsigned int file_cluster = (attr & FAT_ATTR_DIRECTORY) ? fat32_allocate_cluster(0) : 0;
@@ -673,11 +667,6 @@ static int fat32_create_file_impl(const char* filename, unsigned char attr) {
     
     entries[lfn_count] = main_entry;
     
-    if (fat32_allocate_dir_entries(dir_cluster, entries, lfn_count + 1) != 0) {
-        if (attr & FAT_ATTR_DIRECTORY) fat32_free_chain(file_cluster);
-        return -1;
-    }
-    
     if (attr & FAT_ATTR_DIRECTORY) {
         // Initialize . and .. for the new directory.
         unsigned char sector[512];
@@ -698,10 +687,16 @@ static int fat32_create_file_impl(const char* filename, unsigned char attr) {
         dir[1].cluster_low = dir_cluster & 0xFFFF;
         
         unsigned int file_sector = data_start + (file_cluster - 2) * bpb.sectors_per_cluster;
-        ata_write_sector(file_sector, sector);
+        if (ata_write_sector(file_sector, sector) < 0) {
+            fat32_free_chain(file_cluster);
+            return -1;
+        }
     }
-    
-    return 0;
+
+    int result = fat32_allocate_dir_entries(dir_cluster, entries, lfn_count + 1);
+    if (result < 0 && result != FAT_PUBLISH_UNCERTAIN && file_cluster)
+        fat32_free_chain(file_cluster);
+    return result < 0 ? -1 : 0;
 }
 
 static int fat32_write_file_ex_impl(const char* filename, const unsigned char* buffer,
@@ -847,7 +842,7 @@ int fat32_list_dir(const char* path, char* output, unsigned int output_size, int
     while (cluster < 0x0FFFFFF8) {
         unsigned int first_sector_of_cluster = data_start + (cluster - 2) * bpb.sectors_per_cluster;
         for (int i = 0; i < bpb.sectors_per_cluster; i++) {
-            ata_read_sector(first_sector_of_cluster + i, sector);
+            if (ata_read_sector(first_sector_of_cluster + i, sector) < 0) return -1;
             struct fat32_dir_entry* dir = (struct fat32_dir_entry*)sector;
             for (unsigned int j = 0; j < 512 / sizeof(struct fat32_dir_entry); j++) {
                 if (dir[j].name[0] == 0x00) return 0;
@@ -973,5 +968,5 @@ int fat32_list_dir(const char* path, char* output, unsigned int output_size, int
         }
         cluster = fat32_get_next_cluster(cluster);
     }
-    return 0;
+    return cluster == FAT_CHAIN_ERROR ? -1 : 0;
 }

@@ -47,7 +47,7 @@ qemu-xm:
 audit64:
 	$(PYTHON) tools/audit64.py
 
-QEMU_TESTS = smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk identitytests ttytests
+QEMU_TESTS = smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.
