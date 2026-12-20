@@ -1,26 +1,48 @@
 #include "ata.h"
+#include "../pit/pit.h"
+#include "../serial/serial.h"
 #include "../vga/vga.h"
 #include "../../kernel/task.h"
 
 #define ATA_PRIMARY_ALT_STATUS 0x3F6
 #define ATA_LBA28_MAX 0x0FFFFFFFu
-#define ATA_POLL_LIMIT 200000u
+#define ATA_TIMEOUT_TICKS (5u * PIT_TICKS_PER_SECOND)
+#define ATA_POLL_BATCH 4096u
 
 static int ata_lock;
 
-static void acquire_ata_lock(void) {
+static int acquire_ata_lock(void) {
+    // All disk I/O runs after tasking_init. Refuse an atomic caller before
+    // issuing a command: the PIT must be able to advance during a wait.
+    uintptr_t flags;
+    asm volatile("pushfq; popq %0" : "=r"(flags) :: "memory");
+    if (!current_task || !(flags & (1ul << 9))) return -1;
     while (__sync_lock_test_and_set(&ata_lock, 1)) yield();
+    return 0;
 }
 
 static int ata_wait(unsigned char required, unsigned char forbidden, int check_error) {
-    for (unsigned int attempt = 0; attempt < ATA_POLL_LIMIT; attempt++) {
-        unsigned char status = inb(ATA_PRIMARY_COMM_STAT);
-        if (!status || status == 0xff) return -1;
-        if (status & ATA_SR_BSY) continue;
-        if (check_error && (status & (ATA_SR_ERR | ATA_SR_DF))) return -1;
-        if ((status & required) == required && !(status & forbidden)) return 0;
+    unsigned int start = get_ticks();
+    for (;;) {
+        // Fast path for normal PIO. Poll count controls only when to yield,
+        // never whether the device has timed out.
+        for (unsigned int i = 0; i < ATA_POLL_BATCH; i++) {
+            unsigned char status = inb(ATA_PRIMARY_COMM_STAT);
+            if (!status || status == 0xff) return -1;
+            if (status & ATA_SR_BSY) continue;
+            if (check_error && (status & (ATA_SR_ERR | ATA_SR_DF))) return -1;
+            if ((status & required) == required && !(status & forbidden)) return 0;
+        }
+        // Unsigned elapsed time also handles a wrap of the PIT counter.
+        unsigned int elapsed = get_ticks() - start;
+        if (elapsed >= ATA_TIMEOUT_TICKS) {
+            serial_write("ata: device wait timed out\n");
+            return -1;
+        }
+        // Keep ownership across the wait. Never reissue a pending write.
+        if (elapsed) sleep(1000u / PIT_TICKS_PER_SECOND);
+        else yield();
     }
-    return -1;
 }
 
 // Wait at least 400 ns after drive selection and command issue.
@@ -50,7 +72,7 @@ void ata_init(void) {
 
 int ata_read_sector(unsigned int lba, unsigned char* buffer) {
     if (lba > ATA_LBA28_MAX) return -1;
-    acquire_ata_lock();
+    if (acquire_ata_lock() < 0) return -1;
     int result = ata_begin(lba, ATA_CMD_READ_PIO);
     if (!result) {
         for (int i = 0; i < 256; i++) {
@@ -66,7 +88,7 @@ int ata_read_sector(unsigned int lba, unsigned char* buffer) {
 
 int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
     if (lba > ATA_LBA28_MAX) return -1;
-    acquire_ata_lock();
+    if (acquire_ata_lock() < 0) return -1;
     int result = ata_begin(lba, ATA_CMD_WRITE_PIO);
     if (!result) {
         for (int i = 0; i < 256; i++) {

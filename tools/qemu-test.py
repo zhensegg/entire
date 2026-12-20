@@ -74,7 +74,7 @@ def tty_test(command, image, timeout):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
+    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk",
                                          "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
     parser.add_argument("image")
@@ -89,6 +89,7 @@ def main():
     mode, marker = {
         "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
+        "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "stress64": ("stress64", "ALLTESTS_EXIT status=0"),
@@ -133,11 +134,12 @@ def main():
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
         disk_faults = args.test == "diskfaults"
-        if mixed or disk_faults or args.test == "filetests":
-            disk = disk_test_image(args.image, disk_faults)
+        slow = args.test == "slowdisk"
+        if mixed or disk_faults or slow or args.test == "filetests":
+            disk = disk_test_image(args.image, disk_faults, slow=slow)
         else:
             disk = nullcontext((["-hda", args.image], None, None))
-        if not (mixed or disk_faults):
+        if not (mixed or disk_faults or slow):
             command.append("-snapshot")
         checks = {
             "xmtests": ["[PASS] xm/masked-divide", "[PASS] xm/masked-invalid",
@@ -149,6 +151,7 @@ def main():
             "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
             "filetests": ["EXT2_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
                           "EXT2_OFFSETS_OK", "FAT32_OFFSETS_OK"],
+            "slowdisk": ["EXT2_SLOW_URING_OK", "FAT32_SLOW_URING_OK"],
             "diskfaults": ["EXT2_WRITE_FAULT_OK", "EXT2_METADATA_WRITE_FAULT_OK",
                            "SHADOW_INODE_WRITE_FAULT_OK", "FAT32_WRITE_FAULT_OK"],
             "alltests": ["[PASS] access/no-search", "[PASS] access/write-setid",
@@ -164,7 +167,11 @@ def main():
             boot(command, mode, marker, disk_options + fault_options, args.timeout, checks)
             if mixed or remount:
                 check_disk()
-            if remount:
+            if slow:
+                boot(command, mode, marker, remount, args.timeout,
+                     ["ata: device wait timed out", "ATA_TIMEOUT_URING_OK"])
+                check_disk()
+            elif remount:
                 boot(command, "diskremount", marker, remount, args.timeout,
                      ["EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()

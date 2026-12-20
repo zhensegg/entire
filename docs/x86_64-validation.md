@@ -55,15 +55,36 @@ after QEMU stops.
 
 ## Native syscall ABI results
 
-The complete audit passed all 21 scenarios on Apple silicon with the
+The complete audit passed all 22 scenarios on Apple silicon with the
 [local QEMU 11.0.2 TCG build](../tools/qemu/README.md). The release check
 also verified that the launcher rejects an existing v2.0.0 disk. A separate
 trace of the negative syscall test showed the Ring 3 software interrupt
 followed by #GP at the same instruction with error code `0x402`.
 
-An earlier run during a concurrent host build reported an unexpected I/O
-completion length in the 128 MiB mixed workload. The cause is unconfirmed.
-The test now prints the file, operation and return value on a mismatch.
+## Delayed disk writes
+
+With ten CPU workers on the host, the 128 MiB mixed workload reproduced
+short writes on Ext2 and FAT32. A second run with eight workers traced
+the failure to the ATA driver. It exhausted 200,000 status reads while
+the device was still busy flushing its cache. One Ext2 write completed
+with 63,488 of 98,323 bytes. The queue reported the length returned by
+the filesystem.
+
+Each ATA wait now has a five-second deadline measured by the guest PIT.
+The driver yields between polling batches and keeps the command in flight.
+Ext2 uses the VFS disk lock during metadata updates so timer interrupts
+can run. The separate `diskfaults` suite checks actual write errors.
+
+Run `make slowdisk` to reproduce the delay without saturating the host.
+QEMU limits a disposable disk to eight writes per second. On each filesystem
+the test extends a one-byte file, closes the descriptor and waits 30 ms.
+A pipe read on the same ring must finish before the single full-length write
+completion. The guest checks the data and EOF. After shutdown the host
+checks both filesystems, compares both files and verifies the FAT32 free
+cluster count when the original FSInfo count was known. A second boot
+limits writes to 64 bytes per second. An Ext2 overwrite with identical
+data must give the application one error completion after the ATA deadline.
+The host verifies both files and filesystems again.
 
 ## Baseline before retiring the interrupt ABI
 

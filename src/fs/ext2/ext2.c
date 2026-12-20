@@ -77,29 +77,23 @@ static int ext2_write_inode_sync(uint32_t inode_num, ext2_inode_t* inode) {
     uint32_t block_index = (index_in_bg * inode_size) / block_size;
     uint32_t offset_in_block = (index_in_bg * inode_size) % block_size;
     
-    // Read-modify-write of a shared inode table block must be atomic,
-    // otherwise concurrent writers to different inodes in the same block
-    // overwrite each other's changes.
+    // The VFS disk lock serializes inode and bitmap read-modify-write
+    // operations, including updates to the group counters. Keep interrupts
+    // enabled throughout so the ATA driver and other tasks can use the PIT.
     unsigned int offset = offset_in_block % 512;
     if (offset + sizeof(*inode) > 512) return -1;
     unsigned int lba = (inode_table_block + block_index) * (block_size / 512) + offset_in_block / 512;
     unsigned char sector[512];
-    unsigned int irq_flags = irq_save();
     int result = ata_read_sector(lba, sector);
     if (result == 0) {
         memcpy(sector + offset, inode, sizeof(*inode));
         result = ata_write_sector(lba, sector);
     }
-    irq_restore(irq_flags);
     return result;
 }
 
 static uint32_t ext2_allocate_block(void) {
     if (sb.s_free_blocks_count == 0) return 0;
-    // Bitmap read-modify-write is not atomic; without this critical section
-    // two tasks can be preempted between read and write and allocate the
-    // same block twice.
-    unsigned int irq_flags = irq_save();
     uint32_t result = 0;
     for (uint32_t g = 0; g < num_groups; g++) {
         if (bgd_table[g].bg_free_blocks_count > 0) {
@@ -138,7 +132,6 @@ static uint32_t ext2_allocate_block(void) {
         }
     }
 done:
-    irq_restore(irq_flags);
     return result;
 }
 
@@ -146,19 +139,16 @@ static void ext2_free_block(uint32_t block) {
     if (block < sb.s_first_data_block || block >= sb.s_blocks_count) return;
     uint32_t bg_index = (block - sb.s_first_data_block) / blocks_per_group;
     uint32_t bit_index = (block - sb.s_first_data_block) % blocks_per_group;
-    unsigned int irq_flags = irq_save();
     uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
     if (!bitmap || ext2_read_block(bgd_table[bg_index].bg_block_bitmap, bitmap) < 0 ||
         !(bitmap[bit_index / 8] & (1u << (bit_index % 8)))) {
         if (bitmap) kfree(bitmap);
-        irq_restore(irq_flags);
         return;
     }
     bitmap[bit_index / 8] &= ~(1 << (bit_index % 8));
     int result = ext2_write_block(bgd_table[bg_index].bg_block_bitmap, bitmap);
     if (result < 0) {
         kfree(bitmap);
-        irq_restore(irq_flags);
         return;
     }
     kfree(bitmap);
@@ -166,13 +156,10 @@ static void ext2_free_block(uint32_t block) {
     sb.s_free_blocks_count++;
     ext2_write_bgd();
     ext2_write_superblock();
-    irq_restore(irq_flags);
 }
 
 static uint32_t ext2_allocate_inode(void) {
     if (sb.s_free_inodes_count == 0) return 0;
-    // Same critical section requirement as ext2_allocate_block.
-    unsigned int irq_flags = irq_save();
     uint32_t result = 0;
     for (uint32_t g = 0; g < num_groups; g++) {
         if (bgd_table[g].bg_free_inodes_count > 0) {
@@ -202,7 +189,6 @@ static uint32_t ext2_allocate_inode(void) {
         }
     }
 done:
-    irq_restore(irq_flags);
     return result;
 }
 
@@ -210,7 +196,6 @@ static void ext2_free_inode(uint32_t inode_num) {
     if (inode_num == 0 || inode_num > sb.s_inodes_count) return;
     uint32_t bg_index = (inode_num - 1) / inodes_per_group;
     uint32_t bit_index = (inode_num - 1) % inodes_per_group;
-    unsigned int irq_flags = irq_save();
     uint8_t* bitmap = (uint8_t*)kmalloc(block_size);
     ext2_read_block(bgd_table[bg_index].bg_inode_bitmap, bitmap);
     bitmap[bit_index / 8] &= ~(1 << (bit_index % 8));
@@ -220,7 +205,6 @@ static void ext2_free_inode(uint32_t inode_num) {
     sb.s_free_inodes_count++;
     ext2_write_bgd();
     ext2_write_superblock();
-    irq_restore(irq_flags);
 }
 
 // Translate a logical block into the inode slot and at most two table indices.

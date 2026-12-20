@@ -21,8 +21,17 @@ def check_disk_image(image, fat_partition, fat_offset):
     print("EXT2_AND_FAT32_FSCK_OK", flush=True)
 
 
+def fat_space_info(fat):
+    with fat.open("rb") as source:
+        bpb = source.read(512)
+        sector_bytes = struct.unpack_from("<H", bpb, 11)[0]
+        info_sector = struct.unpack_from("<H", bpb, 48)[0]
+        source.seek(sector_bytes * info_sector + 488)
+        return sector_bytes * bpb[13], struct.unpack("<I", source.read(4))[0]
+
+
 @contextmanager
-def disk_test_image(image, write_faults=False):
+def disk_test_image(image, write_faults=False, *, slow=False):
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
         boot = Path(work) / "entire.img"
         fat = Path(work) / "fat32.img"
@@ -30,6 +39,13 @@ def disk_test_image(image, write_faults=False):
         with fat.open("wb") as disk:
             disk.truncate(64 * 1024 * 1024)
         subprocess.run(["mformat", "-i", str(fat), "-F", "::"], check=True)
+        if slow:
+            # Start with allocated files, then force both drivers to extend them.
+            seed = Path(work) / "seed"
+            seed.write_bytes(b"A")
+            subprocess.run(["e2cp", seed, f"{boot}:/slow.bin"], check=True)
+            subprocess.run(["mcopy", "-i", fat, seed, "::slow.bin"], check=True)
+            cluster_bytes, free_before = fat_space_info(fat)
         fault_sectors = []
         if write_faults:
             shadow = subprocess.check_output(["e2cp", f"{boot}:/etc/shadow", "-"])
@@ -94,12 +110,30 @@ def disk_test_image(image, write_faults=False):
 
         def verify():
             check_disk_image(str(boot), fat, offset)
+            if slow:
+                expected = bytes(1 + i % 251 for i in range(2048 + 19))
+                ext_data = subprocess.check_output(["e2cp", f"{boot}:/slow.bin", "-"])
+                fat_copy = Path(work) / "fat-copy"
+                subprocess.run(["mcopy", "-o", "-i", fat, "::slow.bin", fat_copy], check=True)
+                if ext_data != expected or fat_copy.read_bytes() != expected:
+                    raise RuntimeError("delayed write did not persist the complete payload")
+                _, free_after = fat_space_info(fat)
+                added = (len(expected) - 1) // cluster_bytes
+                if free_before != 0xffffffff and free_after != free_before - added:
+                    raise RuntimeError("FAT32 FSInfo count did not track file growth")
+                print("SLOW_DISK_PERSISTENCE_OK", flush=True)
             if write_faults:
                 if subprocess.check_output(["e2cp", f"{boot}:/etc/shadow", "-"]) != shadow:
                     raise RuntimeError("shadow database changed after an injected disk fault")
                 print("SHADOW_UNCHANGED_OK", flush=True)
 
-        if write_faults:
+        if slow:
+            # First allow steady progress, then stall the second sector past
+            # the ATA deadline on a fresh boot. Neither run injects errors.
+            delayed = ["-drive", drive[1] + ",throttling.iops-write=8"]
+            stalled = ["-drive", drive[1] + ",throttling.bps-write=64"]
+            yield (delayed, stalled, verify)
+        elif write_faults:
             config = Path(work) / "write-faults.conf"
             config.write_text("".join(
                 f'[inject-error]\nevent = "write_aio"\nsector = "{sector}"\n'
