@@ -116,7 +116,7 @@ def main():
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "KERNEL_PAGE_FLAGS_OK", "IDT_TSS_OK", "COW_OK", "MEMORY_OK",
                       "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
-                      "RING3_OK", "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
+                      "RING3_OK", "SYSCALL_ABI_OK", "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
                       "EXEC_IO_LIFETIME_OK", "INTERRUPTED_IO_OK", "PROCESS_PERMISSIONS_OK",
                       "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
                       "ELF64_ARG_OK", "EXEC_OK", "SIGNALS_OK"]

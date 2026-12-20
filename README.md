@@ -14,7 +14,7 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in
 
 | Subsystem | What it does |
 | --- | --- |
-| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and an `int 0x80` syscall interface. The shell supports pipelines and background jobs. |
+| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and native `syscall`/`sysretq`. Earlier ELF64 binaries can still use `int 0x80`. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2 and FAT32 support reads and writes over ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
 | **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |

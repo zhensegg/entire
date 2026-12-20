@@ -1,9 +1,8 @@
 #include "syscalls.h"
+#include "syscall_raw.h"
 
 int write(int fd, const char* data, int size) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(7), "b"(fd), "c"(data), "d"(size) : "memory");
-    return ret;
+    return raw_syscall3(7, fd, (uintptr_t)data, size);
 }
 
 void print(const char* str) {
@@ -13,31 +12,23 @@ void print(const char* str) {
 }
 
 void exit(int status) {
-    asm volatile("int $0x80" :: "a"(2), "b"(status) : "memory");
+    raw_syscall1(2, status);
 }
 
 int read(int fd, char* buf, int count) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(3), "b"(fd), "c"(buf), "d"(count) : "memory");
-    return ret;
+    return raw_syscall3(3, fd, (uintptr_t)buf, count);
 }
 
 int fork(void) {
-    int pid;
-    asm volatile("int $0x80" : "=a"(pid) : "a"(18) : "memory");
-    return pid;
+    return raw_syscall0(18);
 }
 
 int fork_foreground(void) {
-    int pid;
-    asm volatile("int $0x80" : "=a"(pid) : "a"(34) : "memory");
-    return pid;
+    return raw_syscall0(34);
 }
 
 int exec(const char* path, const char* args) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(19), "b"(path), "c"(args) : "memory");
-    return ret;
+    return raw_syscall2(19, (uintptr_t)path, (uintptr_t)args);
 }
 
 int spawn(const char* path, const char* args) {
@@ -54,183 +45,122 @@ int spawn(const char* path, const char* args) {
 }
 
 int wait(int pid) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(5), "b"(pid) : "memory");
-    return ret;
+    return raw_syscall1(5, pid);
 }
 
 int pipe(int fd[2]) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(17), "b"(fd) : "memory");
-    return ret;
+    return raw_syscall1(17, (uintptr_t)fd);
 }
 
 void sleep(unsigned int ms) {
-    asm volatile("int $0x80" :: "a"(22), "b"(ms) : "memory");
+    raw_syscall1(22, ms);
 }
 
 int dup2(int oldfd, int newfd) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(21), "b"(oldfd), "c"(newfd) : "memory");
-    return ret;
+    return raw_syscall2(21, oldfd, newfd);
 }
 
 int open(const char* path) {
-    int fd;
-    asm volatile("int $0x80" : "=a"(fd) : "a"(6), "b"(path) : "memory");
-    return fd;
+    return raw_syscall1(6, (uintptr_t)path);
 }
 
 int create_file(const char* path) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(15), "b"(path) : "memory");
-    return ret;
+    return raw_syscall1(15, (uintptr_t)path);
 }
 
 int close(int fd) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(8), "b"(fd) : "memory");
-    return ret;
+    return raw_syscall1(8, fd);
 }
 
 int mkdir(const char* path) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(10), "b"(path) : "memory");
-    return ret;
+    return raw_syscall1(10, (uintptr_t)path);
 }
 
 int listdir(const char* path, char* buf, int size, int detailed) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(11), "b"(path), "c"(buf), "d"(size), "S"(detailed) : "memory");
-    return ret;
+    return raw_syscall4(11, (uintptr_t)path, (uintptr_t)buf, size, detailed);
 }
 
 int unlink(const char* path) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(12), "b"(path) : "memory");
-    return ret;
+    return raw_syscall1(12, (uintptr_t)path);
 }
 
 int chdir(const char* path) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(13), "b"(path) : "memory");
-    return ret;
+    return raw_syscall1(13, (uintptr_t)path);
 }
 
 int getcwd(char* buf, int size) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(14), "b"(buf), "c"(size) : "memory");
-    return ret;
+    return raw_syscall2(14, (uintptr_t)buf, size);
 }
 
 int gettime(int* time_arr) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(16), "b"(time_arr) : "memory");
-    return ret;
+    return raw_syscall1(16, (uintptr_t)time_arr);
 }
 
 int kill(unsigned int pid, int signal) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(23), "b"(pid), "c"(signal) : "memory");
-    return ret;
+    return raw_syscall2(23, pid, signal);
 }
 
 int get_processes(void* buffer, int max_count) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(24), "b"(buffer), "c"(max_count) : "memory");
-    return ret;
+    return raw_syscall2(24, (uintptr_t)buffer, max_count);
 }
 
 int getuid(void) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(25) : "memory");
-    return ret;
+    return raw_syscall0(25);
 }
 
 int setuid(unsigned int uid) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(26), "b"(uid) : "memory");
-    return ret;
+    return raw_syscall1(26, uid);
 }
 
 int getgid(void) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(27) : "memory");
-    return ret;
+    return raw_syscall0(27);
 }
 
 int setgid(unsigned int gid) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(28), "b"(gid) : "memory");
-    return ret;
+    return raw_syscall1(28, gid);
 }
 
 int chown(const char* path, int uid, int gid) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(29), "b"(path), "c"(uid), "d"(gid) : "memory");
-    return ret;
+    return raw_syscall3(29, (uintptr_t)path, uid, gid);
 }
 
 int chmod(const char* path, int mode) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(30), "b"(path), "c"(mode) : "memory");
-    return ret;
+    return raw_syscall2(30, (uintptr_t)path, mode);
 }
 
 int umask(int mask) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(31), "b"(mask) : "memory");
-    return ret;
+    return raw_syscall1(31, mask);
 }
 
 int stat(const char* path, struct fs_stat* st) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(32), "b"(path), "c"(st) : "memory");
-    return ret;
+    return raw_syscall2(32, (uintptr_t)path, (uintptr_t)st);
 }
 
 int geteuid(void) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(33) : "memory");
-    return ret;
+    return raw_syscall0(33);
 }
 
 int uring_create(unsigned int entries) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(100), "b"(entries) : "memory");
-    return ret;
+    return raw_syscall1(100, entries);
 }
 
 int uring_submit(int ring, const struct uring_sqe* sqe) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(101), "b"(ring), "c"(sqe) : "memory");
-    return ret;
+    return raw_syscall2(101, ring, (uintptr_t)sqe);
 }
 
 int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(102), "b"(ring), "c"(cqes), "d"(max), "S"(timeout_ms) : "memory");
-    return ret;
+    return raw_syscall4(102, ring, (uintptr_t)cqes, max, timeout_ms);
 }
 
 int uring_free(int ring) {
-    int ret;
-    asm volatile("int $0x80" : "=a"(ret) : "a"(103), "b"(ring) : "memory");
-    return ret;
+    return raw_syscall1(103, ring);
 }
 
-
-
 int get_system_info(struct system_info* info) {
-    int result;
-    asm volatile("int $0x80" : "=a"(result) : "a"(35), "b"(info) : "memory");
-    return result;
+    return raw_syscall1(35, (uintptr_t)info);
 }
 
 int replace_file(const char* path, const char* expected, unsigned int old_size,
                  const char* data, unsigned int size) {
-    int result;
-    asm volatile("int $0x80" : "=a"(result) : "a"(36), "b"(path), "c"(expected),
-                 "d"(old_size), "S"(data), "D"(size) : "memory");
-    return result;
+    return raw_syscall5(36, (uintptr_t)path, (uintptr_t)expected, old_size, (uintptr_t)data, size);
 }

@@ -1,3 +1,4 @@
+#include "lib/syscall_raw.h"
 #include "../../lib/lib.h"
 
 #define STREAM_BYTES (128 * 1024)
@@ -135,9 +136,7 @@ static int tcp_test(int ring) {
 #define FLOW_BYTES (32 * 1024 + 37)
 
 static ptrdiff_t set_break(uintptr_t address) {
-    ptrdiff_t result;
-    asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
-    return result;
+    return raw_syscall1(20, address);
 }
 
 static int write_under_pressure(int fd) {

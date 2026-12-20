@@ -1,3 +1,4 @@
+#include "lib/syscall_raw.h"
 #include "malloc.h"
 
 
@@ -11,15 +12,12 @@ struct block_meta {
 static void *global_base = NULL;
 
 static void* sbrk(size_t increment) {
-    uintptr_t current_brk;
-    asm volatile("int $0x80" : "=a"(current_brk) : "a"(20), "b"(0) : "memory");
+    uintptr_t current_brk = raw_syscall1(20, 0);
     
     if (increment == 0) return (void*)current_brk;
     
     if (increment > (uintptr_t)-1 - current_brk) return (void*)-1;
-    uintptr_t new_brk;
-    uintptr_t target = current_brk + increment;
-    asm volatile("int $0x80" : "=a"(new_brk) : "a"(20), "b"(target) : "memory");
+    uintptr_t new_brk = raw_syscall1(20, current_brk + increment);
     
     if (new_brk == (uintptr_t)-1) {
         return (void*)-1;

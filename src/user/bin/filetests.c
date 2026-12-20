@@ -1,3 +1,4 @@
+#include "lib/syscall_raw.h"
 #include "../../lib/lib.h"
 
 static char payload[3 * 1024 * 1024 + 19];
@@ -69,9 +70,7 @@ static int background_file(int ring, const char* path, unsigned int length) {
 // Exercise offsets on both sides of sector, page, worker buffer and Ext2
 // block-map boundaries. A duplicated file shares its offset across fork.
 static int seek_to(int fd, unsigned int offset) {
-    int result;
-    asm volatile("int $0x80" : "=a"(result) : "a"(9), "b"(fd), "c"((uintptr_t)offset) : "memory");
-    return result;
+    return raw_syscall2(9, fd, offset);
 }
 
 static int boundary_io(const char* path) {

@@ -1,5 +1,6 @@
 #include "../lib/lib.h"
 #include "../lib/process.h"
+#include "../lib/syscall_raw.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -11,6 +12,52 @@
 static volatile int shared = 17;
 static volatile unsigned char zeroed[5000];
 static struct system_info snapshot;
+
+// Keep the real stack in a preserved register. The entry and exit paths
+// must never dereference the temporary user RSP, even on an error.
+static uintptr_t call_on_stack(uintptr_t sp) {
+    uintptr_t result = 25; // getuid
+    asm volatile("xchgq %%rsp, %1; syscall; xchgq %%rsp, %1"
+                 : "+a"(result), "+&r"(sp) :: "rcx", "r11", "cc", "memory");
+    return result;
+}
+
+static void test_syscall(void) {
+    CHECK(raw_syscall0(0x100000019ul) == (uintptr_t)-1);
+    CHECK(call_on_stack(0) == 0);
+    uintptr_t flags, result = 25;
+    asm volatile("std; syscall; pushfq; popq %1; cld"
+                 : "+a"(result), "=r"(flags) :: "rcx", "r11", "cc", "memory");
+    CHECK(result == 0 && (flags & 0x600) == 0x600);
+
+    // An invalid stack must terminate just the caller before SYSRETQ.
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        call_on_stack(1ul << 47);
+        exit(1);
+    }
+    CHECK(wait(pid) == 139);
+
+    // POPF arms single-step for the transition. The kernel must run with
+    // TF masked and restore it only when returning to the child.
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        result = 25;
+        asm volatile("pushfq; orq $0x100, (%%rsp); popfq; syscall; nop"
+                     : "+a"(result) :: "rcx", "r11", "cc", "memory");
+        exit(1);
+    }
+    CHECK(wait(pid) == 133); // SIGTRAP
+
+    // Old ELF64 programs pass the second argument in RCX via int 0x80.
+    char cwd[8];
+    result = 14;
+    asm volatile("int $0x80" : "+a"(result) : "b"(cwd), "c"(sizeof(cwd)) : "cc", "memory");
+    CHECK(result == 0 && !strcmp(cwd, "/"));
+    print("SYSCALL_ABI_OK\n");
+}
 
 static void test_fork(void) {
     int* data = malloc(8192);
@@ -299,6 +346,7 @@ int main(int argc, char** argv) {
     CHECK(get_system_info((struct system_info*)(uintptr_t)main) == -1);
     CHECK(kill(0, 9) == -1 && kill(1, 9) == -1);
     print("RING3_OK\n");
+    test_syscall();
     test_async_pipe();
     test_queued_results();
     test_exec_io();

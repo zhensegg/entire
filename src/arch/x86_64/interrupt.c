@@ -23,18 +23,20 @@ struct task_state_segment {
 } __attribute__((packed));
 
 _Static_assert(sizeof(struct task_state_segment) == 104, "Long-mode TSS size");
-static struct task_state_segment tss __attribute__((aligned(16)));
+_Static_assert(offsetof(struct task_state_segment, rsp) == TSS_RSP0, "SYSCALL stack offset");
+_Static_assert(USER_CS == USER_SS + 8, "SYSRET requires data immediately before code");
+struct task_state_segment x86_tss __attribute__((aligned(16)));
 static unsigned char emergency_stacks[3][2 * PAGE_SIZE] __attribute__((aligned(16)));
 static struct gate idt[256] __attribute__((aligned(16)));
 extern const uintptr_t interrupt_vectors[256];
 extern volatile unsigned int timer_ticks;
 
 void set_kernel_stack(uintptr_t top) {
-    tss.rsp[0] = top;
+    x86_tss.rsp[0] = top;
 }
 
 uintptr_t kernel_stack_top(void) {
-    return tss.rsp[0];
+    return x86_tss.rsp[0];
 }
 
 static void install_tss(void) {
@@ -45,16 +47,46 @@ static void install_tss(void) {
         [USER_SS >> 3] = 0x00cff3000000ffff,
     };
     set_kernel_stack((uintptr_t)&stack_top);
-    tss.iomap = sizeof(tss);
+    x86_tss.iomap = sizeof(x86_tss);
     for (int i = 0; i < 3; i++)
-        tss.ist[i] = (uintptr_t)emergency_stacks[i] + sizeof(emergency_stacks[i]);
+        x86_tss.ist[i] = (uintptr_t)emergency_stacks[i] + sizeof(emergency_stacks[i]);
 
-    uintptr_t base = (uintptr_t)&tss;
-    gdt[3] = (sizeof(tss) - 1) | ((base & 0xffffff) << 16) |
+    uintptr_t base = (uintptr_t)&x86_tss;
+    gdt[3] = (sizeof(x86_tss) - 1) | ((base & 0xffffff) << 16) |
              (0x89ul << 40) | ((base & 0xff000000) << 32);
     gdt[4] = base >> 32;
     struct descriptor gdtr = {sizeof(gdt) - 1, (uintptr_t)gdt};
     asm volatile("lgdt %0; ltr %1" :: "m"(gdtr), "r"((uint16_t)0x18) : "memory");
+}
+
+#define MSR_EFER  0xc0000080u
+#define MSR_STAR  0xc0000081u
+#define MSR_LSTAR 0xc0000082u
+#define MSR_FMASK 0xc0000084u
+#define EFER_SCE  1ul
+// SYSCALL loads CS and SS from STAR[47:32] and that selector + 8.
+// SYSRETQ adds 16 for CS and 8 for SS, forcing user privilege.
+#define STAR_VALUE (((uintptr_t)(USER_CS - 16) << 48) | ((uintptr_t)KERNEL_CS << 32))
+// Clear TF, IF, DF, IOPL, NT and AC before touching any kernel state.
+#define ENTRY_MASK 0x47700ul
+
+extern void syscall_entry(void);
+
+static uintptr_t read_msr(uint32_t index) {
+    uint32_t low, high;
+    asm volatile("rdmsr" : "=a"(low), "=d"(high) : "c"(index));
+    return ((uintptr_t)high << 32) | low;
+}
+
+static void write_msr(uint32_t index, uintptr_t value) {
+    asm volatile("wrmsr" :: "c"(index), "a"((uint32_t)value), "d"(value >> 32) : "memory");
+}
+
+static void install_syscall(void) {
+    write_msr(MSR_STAR, STAR_VALUE);
+    write_msr(MSR_LSTAR, (uintptr_t)syscall_entry);
+    write_msr(MSR_FMASK, ENTRY_MASK);
+    write_msr(MSR_EFER, read_msr(MSR_EFER) | EFER_SCE);
 }
 
 void interrupts_init(void) {
@@ -72,6 +104,7 @@ void interrupts_init(void) {
     idt[18].ist = 3;   // Machine check
     struct descriptor idtr = {sizeof(idt) - 1, (uintptr_t)idt};
     asm volatile("lidt %0" :: "m"(idtr) : "memory");
+    install_syscall();
     pic_remap();
 }
 
@@ -91,8 +124,11 @@ int interrupt_tests(void) {
     asm volatile("sidt %0" : "=m"(loaded));
     asm volatile("str %0" : "=r"(tr));
     asm volatile("mov %%cr4, %0" : "=r"(cr4));
+    if (!(read_msr(MSR_EFER) & EFER_SCE) || read_msr(MSR_STAR) != STAR_VALUE ||
+        read_msr(MSR_LSTAR) != (uintptr_t)syscall_entry || read_msr(MSR_FMASK) != ENTRY_MASK)
+        return 0;
     if (loaded.base != (uintptr_t)idt || loaded.limit != sizeof(idt) - 1 ||
-        tr != 0x18 || tss.iomap != sizeof(tss) || (cr4 & 0x600) != 0x600) return 0;
+        tr != 0x18 || x86_tss.iomap != sizeof(x86_tss) || (cr4 & 0x600) != 0x600) return 0;
     for (unsigned int i = 0; i < 256; i++) {
         const struct gate* g = &idt[i];
         uintptr_t handler = g->offset_low | ((uintptr_t)g->offset_middle << 16) |
@@ -100,7 +136,7 @@ int interrupt_tests(void) {
         unsigned int ist = i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0;
         if (handler != interrupt_vectors[i] || g->selector != 8 || g->reserved ||
             g->flags != (i == 128 ? 0xee : 0x8e) || g->ist != ist) return 0;
-        if (ist && tss.ist[ist - 1] != (uintptr_t)&emergency_stacks[ist - 1][2 * PAGE_SIZE])
+        if (ist && x86_tss.ist[ist - 1] != (uintptr_t)&emergency_stacks[ist - 1][2 * PAGE_SIZE])
             return 0;
     }
     return user_exception_status(19) == 136 && user_exception_status(16) == 136 &&
@@ -114,6 +150,10 @@ static void print_hex(uintptr_t value) {
 
 struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     unsigned int vector = frame->vector;
+    if (vector == 128 && frame->cs == USER_CS) {
+        syscall_dispatch(frame);
+        return frame;
+    }
     int hardware = vector >= 32 && vector < 48;
     if (hardware) {
         if (vector == 32) timer_ticks++;
@@ -126,10 +166,6 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         (frame->rsp >= USER_STACK_TOP || frame->rip >= USER_STACK_TOP)) process_exit(139);
     if (vector == 32 || vector == 129) return schedule(frame);
     if (hardware) return frame;
-    if (vector == 128 && frame->cs == USER_CS) {
-        syscall_dispatch(frame);
-        return frame;
-    }
     if (vector == 14) {
         uintptr_t address;
         asm volatile("mov %%cr2, %0" : "=r"(address));

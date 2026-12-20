@@ -1,10 +1,11 @@
 #ifndef X86_64_TASK_H
 #define X86_64_TASK_H
 
+#include "entry.h"
 #include "memory/paging.h"
 #include "fs/fs.h"
 
-// Stack layout shared with interrupts.asm, including the synthetic error slot.
+// Stack layout shared with interrupts.S, including the synthetic error slot.
 struct interrupt_frame {
     uintptr_t r15, r14, r13, r12, r11, r10, r9, r8;
     uintptr_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
@@ -12,8 +13,6 @@ struct interrupt_frame {
 };
 _Static_assert(sizeof(struct interrupt_frame) == 22 * 8, "Interrupt frame size");
 
-#define USER_CS 0x2b
-#define USER_SS 0x33
 #define EXEC_PATH_SIZE 256
 #define EXEC_ARGS_SIZE 1024
 
@@ -27,7 +26,7 @@ int load_image(struct image* image, const char* path, const char* args);
 int launch_process(const char* path, const char* args, int console);
 int wait_for_task(int pid);
 void process_exit(int status) __attribute__((noreturn));
-void syscall_dispatch(struct interrupt_frame* frame);
+int syscall_dispatch(struct interrupt_frame* frame);
 
 struct fx_state {
     uint16_t control;

@@ -71,7 +71,13 @@ static uintptr_t heap_break(uintptr_t requested) {
 
 static uintptr_t dispatch(struct interrupt_frame* frame) {
     struct process* p = current_task->process;
-    uintptr_t a = frame->rbx, b = frame->rcx, c = frame->rdx;
+    // Retain the original int 0x80 ABI for existing ELF64 binaries.
+    int native = frame->vector == SYSCALL_VECTOR;
+    uintptr_t a = native ? frame->rdi : frame->rbx;
+    uintptr_t b = native ? frame->rsi : frame->rcx;
+    uintptr_t c = frame->rdx;
+    uintptr_t d = native ? frame->r10 : frame->rsi;
+    uintptr_t e = native ? frame->r8 : frame->rdi;
     char path[EXEC_PATH_SIZE], args[EXEC_ARGS_SIZE];
     switch (frame->rax) {
         case 1:
@@ -104,7 +110,7 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         case 11:
             if (!copy_string(path, sizeof(path), a) || c > __INT_MAX__ || !user_buffer(b, c, 1))
                 return -1;
-            return fs_list(path, (char*)b, c, frame->rsi);
+            return fs_list(path, (char*)b, c, d);
         case 12:
             return copy_string(path, sizeof(path), a) ? fs_delete(path) : -1;
         case 13:
@@ -191,10 +197,10 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return 0;
         }
         case 36:
-            if (current_task->euid || c > 65536 || frame->rdi > 65536 ||
+            if (current_task->euid || c > 65536 || e > 65536 ||
                 !copy_string(path, sizeof(path), a) || (c && !user_buffer(b, c, 0)) ||
-                (frame->rdi && !user_buffer(frame->rsi, frame->rdi, 0))) return -1;
-            return fs_replace_file(path, (const char*)b, c, (const char*)frame->rsi, frame->rdi);
+                (e && !user_buffer(d, e, 0))) return -1;
+            return fs_replace_file(path, (const char*)b, c, (const char*)d, e);
         case 100:
             return sys_uring_create(a);
         case 101: {
@@ -204,7 +210,7 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg);
         }
         case 102:
-            return sys_uring_wait(a, (struct uring_cqe*)b, c, frame->rsi);
+            return sys_uring_wait(a, (struct uring_cqe*)b, c, d);
         case 103:
             return sys_uring_free(a);
         default:
@@ -212,11 +218,24 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
     }
 }
 
-void syscall_dispatch(struct interrupt_frame* frame) {
+static void check_user_return(const struct interrupt_frame* frame) {
+    if (current_task->signal) process_exit(128 + current_task->signal);
+    if (frame->rip >= USER_STACK_TOP || frame->rsp >= USER_STACK_TOP ||
+        frame->cs != USER_CS || frame->ss != USER_SS) process_exit(139);
+}
+
+int syscall_dispatch(struct interrupt_frame* frame) {
+    check_user_return(frame);
     // Keep long copies and page walks preemptible. A pending termination
     // takes effect only after the syscall has released its temporary state.
     asm volatile("sti" ::: "memory");
     frame->rax = dispatch(frame);
     asm volatile("cli" ::: "memory");
-    if (current_task->signal) process_exit(128 + current_task->signal);
+    // exec may have replaced the whole frame. Validate with interrupts
+    // disabled, while still on the kernel stack, before either return path.
+    check_user_return(frame);
+    // IRETQ handles exec and debug flags with different SYSRET semantics.
+    const uintptr_t trace_or_resume = (1ul << 8) | (1ul << 16);
+    return frame->vector == SYSCALL_VECTOR && frame->rcx == frame->rip &&
+           frame->r11 == frame->rflags && !(frame->rflags & trace_or_resume);
 }

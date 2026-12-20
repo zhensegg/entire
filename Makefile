@@ -132,6 +132,12 @@ $(KERNEL_OBJS): override CFLAGS += -O2
 ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
+$(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
+	@mkdir -p $(dir $@)
+	$(CC) $(ARCH_CFLAGS) -Wa,--fatal-warnings -MMD -MP -c -o $@ $<
+
+-include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
+
 USER_BIN_C_SRCS += src/user/process_tests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o

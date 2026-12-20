@@ -42,6 +42,14 @@ void OSmain(unsigned int magic, unsigned int addr) {
     }
 
     serial_write("entire: x86_64 long mode active\n");
+    // Some CPUs only advertise SYSCALL once long mode is active.
+    unsigned int features;
+    asm volatile("cpuid" : "=d"(features), "=a"(low) : "a"(0x80000001u) : "rbx", "rcx");
+    if (!(features & (1u << 11))) {
+        serial_write("entire: CPU lacks SYSCALL/SYSRET support\n");
+        outb(0xf4, 0x11);
+        return;
+    }
     struct multiboot_info* info = (void*)(uintptr_t)addr;
     memory_init(info);
     // The bootloader's command line is no longer mapped after paging_init.

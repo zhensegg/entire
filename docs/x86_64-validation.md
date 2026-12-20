@@ -99,7 +99,7 @@ a child and checks the parent's MXCSR and XMM7 after each wait.
 | Bochs 3.1, corei7_haswell_4770 | Passed | SIGFPE, status 136 | SIGFPE, status 136 |
 | QEMU 11.0.2 TCG, qemu64 | Passed | Returned with ZE set | Returned with IE set |
 
-In a separate Bochs debugger run, a breakpoint at the kernel's `vector_19`
+In a Bochs debugger run with the v2.0.0 interrupt ABI, a breakpoint at the kernel's `vector_19`
 stub fired twice. Both saved instruction pointers matched the user-mode
 `divss` with CS `0x2b`. MXCSR was `0x1d84` and `0x1f01` respectively.
 Both backends reported CR4 `0x620`, including OSXMMEXCPT. QEMU's interrupt

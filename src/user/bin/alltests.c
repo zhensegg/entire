@@ -1,3 +1,4 @@
+#include "lib/syscall_raw.h"
 #include "../../lib/lib.h"
 #include "../../lib/process.h"
 #include "../../memory/paging.h"
@@ -528,9 +529,7 @@ static void test_shell_pipeline(void) {
 
 // ---- T6: signals via kill ----------------------------------------------
 static ptrdiff_t set_test_break(uintptr_t address) {
-    ptrdiff_t result;
-    asm volatile("int $0x80" : "=a"(result) : "a"(20), "b"(address) : "memory");
-    return result;
+    return raw_syscall1(20, address);
 }
 
 static void test_load_user_path(void) {
@@ -545,8 +544,7 @@ static void test_load_user_path(void) {
         if (set_test_break(base + PAGE_SIZE) < 0) exit(2);
         char* path = (char*)base;
         strcpy(path, "/bin/echo_args.elf");
-        int pid;
-        asm volatile("int $0x80" : "=a"(pid) : "0"(4), "b"(path) : "memory");
+        int pid = raw_syscall1(4, (uintptr_t)path);
         set_test_break(base);
         close(1);
         if (pid < 0 || wait(pid) != 0) exit(3);
@@ -674,8 +672,8 @@ static int fork_with_null_segments(int* context_ok) {
     int pid = 18;
 #ifdef __x86_64__
     uintptr_t flags;
-    asm volatile("std; int $0x80; pushfq; popq %1; cld"
-                 : "+a"(pid), "=r"(flags) :: "cc", "memory");
+    asm volatile("std; syscall; pushfq; popq %1; cld"
+                 : "+a"(pid), "=r"(flags) :: "rcx", "r11", "cc", "memory");
     *context_ok = (flags & (1u << 10)) != 0;
 #else
     unsigned int flags, segments;
@@ -908,11 +906,12 @@ static int fork_on_stack_boundary(uintptr_t sp) {
     int pid;
 #ifdef __x86_64__
     asm volatile("xchgq %%rsp, %1\n\t"
-                 "int $0x80\n\t"
+                 "syscall\n\t"
                  "movq %%rax, (%%rsp)\n\t"
                  "pushq %%rax\n\t"
                  "addq $8, %%rsp\n\t"
                  "xchgq %%rsp, %1"
+                 : "=a"(pid), "+&r"(sp) : "0"(18) : "rcx", "r11", "cc", "memory");
 #else
     asm volatile("xchgl %%esp, %1\n\t"
                  "int $0x80\n\t"
@@ -920,8 +919,8 @@ static int fork_on_stack_boundary(uintptr_t sp) {
                  "pushl %%eax\n\t"
                  "addl $4, %%esp\n\t"
                  "xchgl %%esp, %1"
-#endif
                  : "=a"(pid), "+&r"(sp) : "0"(18) : "cc", "memory");
+#endif
     return pid;
 }
 
