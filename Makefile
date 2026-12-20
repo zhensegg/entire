@@ -36,6 +36,16 @@ ASFLAGS = --fatal-warnings
 BUILD_DIR ?= build-x86_64
 KERNEL = $(BUILD_DIR)/kernel.bin
 QEMU_FLAGS ?=
+# An explicit override also allows testing against the unmodified host QEMU.
+LOCAL_QEMU := $(CURDIR)/build-qemu-xm/bin/qemu-system-x86_64
+export ENTIRE_QEMU ?= $(if $(wildcard build-qemu-xm/bin/qemu-system-x86_64),$(LOCAL_QEMU),qemu-system-x86_64)
+
+.PHONY: qemu-xm audit64
+qemu-xm:
+	tools/qemu/build-xm.sh
+
+audit64:
+	$(PYTHON) tools/audit64.py
 
 QEMU_TESTS = smoketest xmtests alltests nettests netstress filetests diskfaults identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
@@ -101,7 +111,7 @@ $(KERNEL): $(KERNEL_ELF)
 
 debug: QEMU_FLAGS += -s -S
 run debug: $(IMAGE)
-	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) -hda $(IMAGE) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) -hda $(IMAGE) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)

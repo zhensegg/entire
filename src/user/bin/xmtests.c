@@ -2,6 +2,8 @@
 
 // Run on a CPU or emulator that delivers unmasked SSE exceptions.
 enum {
+    ONE = 0x3f800000,
+    MXCSR_INVALID_FLAG = 1u,
     MXCSR_DEFAULT = 0x1f80,
     MXCSR_INVALID_MASK = 1u << 7,
     MXCSR_DIVZERO_MASK = 1u << 9,
@@ -15,12 +17,18 @@ static int has_sse(void) {
     return (edx & (3u << 24)) == (3u << 24); // FXSR and SSE
 }
 
-static unsigned int __attribute__((target("sse")))
-divide_by_zero(unsigned int control, unsigned int numerator) {
+enum operation { DIV_ZERO, INVALID, EXACT, PACKED };
+
+// DIVPS raises divide-by-zero only in the last lane. DIVSS uses lane zero.
+static unsigned int divide(unsigned int control, enum operation op) {
+    const unsigned int num[] = {op == INVALID ? 0 : ONE, ONE, ONE, ONE};
+    const unsigned int den[] = {op == EXACT || op == PACKED ? ONE : 0, ONE, ONE, 0};
     unsigned int status;
-    asm volatile("ldmxcsr %1; movss %2, %%xmm7; xorps %%xmm0, %%xmm0;"
-                 "divss %%xmm0, %%xmm7; stmxcsr %0"
-                 : "=m"(status) : "m"(control), "m"(numerator) : "xmm0", "xmm7");
+    asm volatile("ldmxcsr %1; movups %2, %%xmm7; movups %3, %%xmm0;"
+                 "test %k4, %k4; jz 1f; divps %%xmm0, %%xmm7; jmp 2f;"
+                 "1: divss %%xmm0, %%xmm7; 2: stmxcsr %0"
+                 : "=m"(status) : "m"(control), "m"(num), "m"(den), "r"(op == PACKED)
+                 : "xmm0", "xmm7", "cc");
     return status;
 }
 
@@ -29,18 +37,16 @@ static void __attribute__((target("sse"))) set_parent_state(void) {
     asm volatile("ldmxcsr %0; movss %1, %%xmm7" :: "m"(control), "m"(value) : "xmm7");
 }
 
-static int check_case(const char* label, unsigned int control, unsigned int numerator,
+static int check_case(const char* label, unsigned int control, enum operation op,
                       int expected_status) {
     int pid = fork();
     if (pid == 0) {
-        unsigned int mxcsr = divide_by_zero(control, numerator);
-        if (control != MXCSR_DEFAULT) {
-            // Distinguish an operation returning with the status bit set
-            // from a delivered exception mapped to the wrong signal.
-            unsigned int raised = numerator ? MXCSR_DIVZERO_FLAG : 1u;
-            exit(mxcsr == (control | raised) ? 2 : 3);
-        }
-        exit(mxcsr == (control | MXCSR_DIVZERO_FLAG) ? 0 : 1);
+        unsigned int mxcsr = divide(control, op);
+        unsigned int raised = op == EXACT ? 0 :
+                              op == INVALID ? MXCSR_INVALID_FLAG : MXCSR_DIVZERO_FLAG;
+        if (mxcsr != (control | raised)) exit(3);
+        // Returning normally after an unmasked fault is a backend failure.
+        exit(expected_status == WAIT_SIGFPE ? 2 : 0);
     }
 
     int status = pid > 0 ? wait(pid) : -1;
@@ -53,7 +59,7 @@ static int check_case(const char* label, unsigned int control, unsigned int nume
         return 0;
     }
     if (status == 2) print("XM: status bit set without a trap\n");
-    if (status == 3) print("XM: unexpected MXCSR after unmasked operation\n");
+    if (status == 3) print("XM: unexpected MXCSR after operation\n");
     char hex[9];
     hex_to_str((unsigned int)status, hex);
     print("[FAIL] ");
@@ -70,11 +76,15 @@ int main(void) {
         return 1;
     }
     set_parent_state();
-    int failures = check_case("xm/masked-divide", MXCSR_DEFAULT, 0x3f800000, 0);
-    failures += check_case("xm/unmasked-divide", MXCSR_DEFAULT & ~MXCSR_DIVZERO_MASK,
-                           0x3f800000, WAIT_SIGFPE);
+    const unsigned int dz = MXCSR_DEFAULT & ~MXCSR_DIVZERO_MASK;
+    int failures = check_case("xm/masked-divide", MXCSR_DEFAULT, DIV_ZERO, 0);
+    failures += check_case("xm/masked-invalid", MXCSR_DEFAULT, INVALID, 0);
+    failures += check_case("xm/unmasked-divide", dz, DIV_ZERO, WAIT_SIGFPE);
     failures += check_case("xm/unmasked-invalid", MXCSR_DEFAULT & ~MXCSR_INVALID_MASK,
-                           0, WAIT_SIGFPE);
+                           INVALID, WAIT_SIGFPE);
+    failures += check_case("xm/sticky-exact", dz | MXCSR_DIVZERO_FLAG, EXACT, 0);
+    failures += check_case("xm/sticky-repeat", dz | MXCSR_DIVZERO_FLAG, DIV_ZERO, WAIT_SIGFPE);
+    failures += check_case("xm/packed", dz, PACKED, WAIT_SIGFPE);
     if (failures) return 1;
     print("XMTEST_OK\n");
     return 0;

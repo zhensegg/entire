@@ -71,13 +71,8 @@ static uintptr_t heap_break(uintptr_t requested) {
 
 static uintptr_t dispatch(struct interrupt_frame* frame) {
     struct process* p = current_task->process;
-    // Retain the original int 0x80 ABI for existing ELF64 binaries.
-    int native = frame->vector == SYSCALL_VECTOR;
-    uintptr_t a = native ? frame->rdi : frame->rbx;
-    uintptr_t b = native ? frame->rsi : frame->rcx;
-    uintptr_t c = frame->rdx;
-    uintptr_t d = native ? frame->r10 : frame->rsi;
-    uintptr_t e = native ? frame->r8 : frame->rdi;
+    uintptr_t a = frame->rdi, b = frame->rsi, c = frame->rdx;
+    uintptr_t d = frame->r10, e = frame->r8;
     char path[EXEC_PATH_SIZE], args[EXEC_ARGS_SIZE];
     switch (frame->rax) {
         case 1:

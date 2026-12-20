@@ -1,0 +1,109 @@
+--- a/target/i386/tcg/fpu_helper.c
++++ b/target/i386/tcg/fpu_helper.c
+@@ -3269,15 +3269,43 @@
+ }
+
++static uint32_t sse_exception_bits(int flags)
++{
++    return ((flags & float_flag_invalid ? FPUS_IE : 0) |
++            (flags & float_flag_input_denormal_used ? FPUS_DE : 0) |
++            (flags & float_flag_divbyzero ? FPUS_ZE : 0) |
++            (flags & float_flag_overflow ? FPUS_OE : 0) |
++            (flags & float_flag_underflow ? FPUS_UE : 0) |
++            (flags & float_flag_inexact ? FPUS_PE : 0) |
++            (flags & float_flag_output_denormal_flushed ? FPUS_UE | FPUS_PE :
++             0));
++}
++
+ void update_mxcsr_from_sse_status(CPUX86State *env)
+ {
+-    int flags = get_float_exception_flags(&env->sse_status);
+-    env->mxcsr |= ((flags & float_flag_invalid ? FPUS_IE : 0) |
+-                   (flags & float_flag_input_denormal_used ? FPUS_DE : 0) |
+-                   (flags & float_flag_divbyzero ? FPUS_ZE : 0) |
+-                   (flags & float_flag_overflow ? FPUS_OE : 0) |
+-                   (flags & float_flag_underflow ? FPUS_UE : 0) |
+-                   (flags & float_flag_inexact ? FPUS_PE : 0) |
+-                   (flags & float_flag_output_denormal_flushed ? FPUS_UE | FPUS_PE :
+-                    0));
++    env->mxcsr |= sse_exception_bits(get_float_exception_flags(&env->sse_status));
++}
++
++/* Sticky flags from LDMXCSR or a previous operation must neither cause
++ * a new fault nor suppress a second fault of the same kind. */
++static inline int sse_begin_op(CPUX86State *env)
++{
++    int saved = get_float_exception_flags(&env->sse_status);
++
++    set_float_exception_flags(0, &env->sse_status);
++    return saved;
++}
++
++static inline void sse_finish_op(CPUX86State *env, int saved, uintptr_t ra)
++{
++    int raised = get_float_exception_flags(&env->sse_status);
++    uint32_t bits = sse_exception_bits(raised);
++
++    set_float_exception_flags(saved | raised, &env->sse_status);
++    if (unlikely(bits & ~(env->mxcsr >> 7))) {
++        /* Commit status before faulting, but leave the destination intact. */
++        update_mxcsr_from_sse_status(env);
++        raise_exception_ra(env, (env->cr[4] & CR4_OSXMMEXCPT_MASK)
++                           ? 19 /* #XM */ : EXCP06_ILLOP, ra);
++    }
+ }
+
+--- a/target/i386/ops_sse.h
++++ b/target/i386/ops_sse.h
+@@ -468,7 +468,13 @@
+             Reg *d, Reg *v, Reg *s)                                     \
+     {                                                                   \
++        int saved = sse_begin_op(env);                                  \
++        float32 result[2 << SHIFT];                                     \
+         int i;                                                          \
+         for (i = 0; i < 2 << SHIFT; i++) {                              \
+-            d->ZMM_S(i) = F(32, v->ZMM_S(i), s->ZMM_S(i));              \
++            result[i] = F(32, v->ZMM_S(i), s->ZMM_S(i));                \
++        }                                                               \
++        sse_finish_op(env, saved, GETPC());                             \
++        for (i = 0; i < 2 << SHIFT; i++) {                              \
++            d->ZMM_S(i) = result[i];                                    \
+         }                                                               \
+     }                                                                   \
+@@ -477,7 +483,13 @@
+             Reg *d, Reg *v, Reg *s)                                     \
+     {                                                                   \
++        int saved = sse_begin_op(env);                                  \
++        float64 result[1 << SHIFT];                                     \
+         int i;                                                          \
+         for (i = 0; i < 1 << SHIFT; i++) {                              \
+-            d->ZMM_D(i) = F(64, v->ZMM_D(i), s->ZMM_D(i));              \
++            result[i] = F(64, v->ZMM_D(i), s->ZMM_D(i));                \
++        }                                                               \
++        sse_finish_op(env, saved, GETPC());                             \
++        for (i = 0; i < 1 << SHIFT; i++) {                              \
++            d->ZMM_D(i) = result[i];                                    \
+         }                                                               \
+     }
+@@ -490,6 +502,9 @@
+     void helper_ ## name ## ss(CPUX86State *env, Reg *d, Reg *v, Reg *s)\
+     {                                                                   \
++        int saved = sse_begin_op(env);                                  \
++        float32 result = F(32, v->ZMM_S(0), s->ZMM_S(0));               \
+         int i;                                                          \
+-        d->ZMM_S(0) = F(32, v->ZMM_S(0), s->ZMM_S(0));                  \
++        sse_finish_op(env, saved, GETPC());                             \
++        d->ZMM_S(0) = result;                                           \
+         for (i = 1; i < 2 << SHIFT; i++) {                              \
+             d->ZMM_L(i) = v->ZMM_L(i);                                  \
+@@ -499,6 +514,9 @@
+     void helper_ ## name ## sd(CPUX86State *env, Reg *d, Reg *v, Reg *s)\
+     {                                                                   \
++        int saved = sse_begin_op(env);                                  \
++        float64 result = F(64, v->ZMM_D(0), s->ZMM_D(0));               \
+         int i;                                                          \
+-        d->ZMM_D(0) = F(64, v->ZMM_D(0), s->ZMM_D(0));                  \
++        sse_finish_op(env, saved, GETPC());                             \
++        d->ZMM_D(0) = result;                                           \
+         for (i = 1; i < 1 << SHIFT; i++) {                              \
+             d->ZMM_Q(i) = v->ZMM_Q(i);                                  \

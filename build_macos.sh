@@ -6,9 +6,6 @@ export PATH="/opt/homebrew/opt/e2fsprogs/bin:/opt/homebrew/opt/e2fsprogs/sbin:/o
 export QEMU_FLAGS="-display cocoa,zoom-to-fit=on"
 
 case "$1" in
-    audit64)
-        python3 tools/audit64.py
-        ;;
     run)
         make run
         ;;
@@ -18,7 +15,7 @@ case "$1" in
     test)
         make smoketest
         ;;
-    release|release-check|stress64|longmode|xmtests|alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests|toolchain-check)
+    qemu-xm|audit64|release|release-check|stress64|longmode|xmtests|alltests|nettests|netstress|filetests|diskfaults|identitytests|ttytests|toolchain-check)
         make "$1"
         ;;
     clean)

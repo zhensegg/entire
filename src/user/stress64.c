@@ -47,7 +47,16 @@ static void worker(const char* path, int seed) {
         CHECK(cqe.uarg < 3 && !(seen & (1u << cqe.uarg)));
         seen |= 1u << cqe.uarg;
         CHECK(cqe.op == (cqe.uarg == 1 ? URING_OP_WRITE : URING_OP_READ));
-        CHECK(cqe.res == (cqe.uarg ? SIZE : 1));
+        if (cqe.res != (cqe.uarg ? SIZE : 1)) {
+            char value[9];
+            hex_to_str(cqe.res, value);
+            print(path);
+            print(cqe.uarg == 0 ? " pipe" : cqe.uarg == 1 ? " write" : " read");
+            print(" unexpected result 0x");
+            print(value);
+            print("\n");
+            exit(1);
+        }
         CHECK(cqe.fd == (unsigned int)(cqe.uarg == 0 ? fds[0] : cqe.uarg == 1 ? out : in));
     }
     CHECK(uring_wait(ring, &cqe, 1, 0) == 0 && byte == 'P');

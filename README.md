@@ -14,7 +14,7 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in
 
 | Subsystem | What it does |
 | --- | --- |
-| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and native `syscall`/`sysretq`. Earlier ELF64 binaries can still use `int 0x80`. The shell supports pipelines and background jobs. |
+| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2 and FAT32 support reads and writes over ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
 | **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
@@ -24,6 +24,10 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in
 Entire requires an x86-64 CPU with NX and SYSCALL/SYSRET support.
 For a prebuilt package, follow the guide bundled with your
 [release](https://github.com/zhensegg/entire/releases).
+
+**ABI change after v2.0.0.** Rebuild the kernel and user programs together.
+Keep the v2.0.0 VM with its original kernel. Binaries that issue `int 0x80`
+now terminate with SIGSEGV.
 
 ### Build from source
 
@@ -70,12 +74,14 @@ run, use `make longmode`.
 
 The headless QEMU tests use disk snapshots and report failures through their exit status.
 
-Run `./build_macos.sh audit64` or `python3 tools/audit64.py` for the
+Run `./build_macos.sh audit64` or `make audit64` for the
 [x86-64 validation matrix](docs/x86_64-validation.md). It builds fresh images
 in a private temporary directory and leaves existing VM disks alone. Install
 dosfstools for the filesystem checks. The command returns a failure if any
 case fails, including unmasked SIMD exception delivery (`xmtests`).
-For an independent check of that interrupt path, see the
+Stock QEMU 11.0.2 TCG misses unmasked SIMD traps. Run `make qemu-xm`
+once to build the [optional local QEMU](tools/qemu/README.md) with a fix
+for the tested arithmetic operations. For an independent check, see the
 [Bochs and QEMU comparison](docs/x86_64-validation.md#simd-exception-delivery-across-emulators).
 
 | Command | What it verifies |

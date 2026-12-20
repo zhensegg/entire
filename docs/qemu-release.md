@@ -1,4 +1,4 @@
-# Zhensegg Entire v2.0.0 for QEMU · x86-64
+# Zhensegg Entire for QEMU · x86-64
 
 This package boots the 64-bit kernel and ELF64 user space on macOS and Linux.
 It requires Python 3, QEMU with `qemu-system-x86_64` and e2fsprogs with
@@ -37,9 +37,10 @@ Use `exit` to return to the login screen.
   `console.log` in the VM directory. Type `quit` at the monitor to stop QEMU.
   Use the default graphical launch for interactive login.
 
-## Moving from v1.0.0
+## Moving from v1.0.0 or v2.0.0
 
-Keep the original `vm/` directory with its matching package.
-Back up that VM and transfer user files into a fresh x86-64 installation.
-The new launcher rejects existing VM directories without an x86-64 marker.
-The loader accepts only x86-64 ELF executables.
+Keep your old VM with its original package and back up your files.
+The native syscall ABI requires a matching kernel and user space.
+The launcher rejects older VM directories before opening the disk for
+writing. Choose a fresh directory with `--state-dir` and transfer your data.
+Rebuild programs that depend on the old syscall interface.

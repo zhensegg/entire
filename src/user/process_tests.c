@@ -51,11 +51,18 @@ static void test_syscall(void) {
     }
     CHECK(wait(pid) == 133); // SIGTRAP
 
-    // Old ELF64 programs pass the second argument in RCX via int 0x80.
-    char cwd[8];
-    result = 14;
-    asm volatile("int $0x80" : "+a"(result) : "b"(cwd), "c"(sizeof(cwd)) : "cc", "memory");
-    CHECK(result == 0 && !strcmp(cwd, "/"));
+    // Ring 3 must get #GP for the retired software interrupt, even with
+    // a valid syscall number. Only the child should be terminated.
+    pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        result = 25;
+        asm volatile("int $0x80" : "+a"(result) :: "cc", "memory");
+        exit(1);
+    }
+    CHECK(wait(pid) == 139);
+    CHECK(getuid() == 0);
+    print("INT80_BLOCKED_OK\n");
     print("SYSCALL_ABI_OK\n");
 }
 

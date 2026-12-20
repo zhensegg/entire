@@ -4,7 +4,7 @@
 
 On macOS run `./build_macos.sh audit64`. On other hosts put the cross toolchain,
 QEMU, e2fsprogs, e2tools, mtools and dosfstools on PATH and run
-`python3 tools/audit64.py` from the repository. Network tests use TCP and UDP
+`make audit64` from the repository. Network tests use TCP and UDP
 port 15555 on loopback. The largest guest is configured with 5 GiB of RAM.
 
 The runner builds both a locked template and a provisioned image in a private
@@ -53,7 +53,19 @@ to allow for heap reuse. This bound catches sustained growth and can miss
 smaller leaks. The host checks both filesystems on the disposable disk
 after QEMU stops.
 
-## Results for the x86-64 default build
+## Native syscall ABI results
+
+The complete audit passed all 21 scenarios on Apple silicon with the
+[local QEMU 11.0.2 TCG build](../tools/qemu/README.md). The release check
+also verified that the launcher rejects an existing v2.0.0 disk. A separate
+trace of the negative syscall test showed the Ring 3 software interrupt
+followed by #GP at the same instruction with error code `0x402`.
+
+An earlier run during a concurrent host build reported an unexpected I/O
+completion length in the 128 MiB mixed workload. The cause is unconfirmed.
+The test now prints the file, operation and return value on a mismatch.
+
+## Baseline before retiring the interrupt ABI
 
 Test environment on 2026-12-20 (Moscow time) used QEMU 11.0.2 with TCG on
 Apple silicon and x86_64-elf GCC 16.2.0. The installed QEMU binary listed
@@ -72,7 +84,7 @@ only TCG for x86-64.
 | Account and disk worker identity | 128 | Passed, including line input cleanup and denied reads and writes |
 | SIMD exception delivery in QEMU TCG | 128 | Masked operation passed. Both unmasked operations failed. |
 
-The final QEMU audit passed **20 of 21 scenarios**. Only `xmtests` failed.
+The baseline QEMU audit passed **20 of 21 scenarios**. Only `xmtests` failed.
 All three SIMD cases passed on Bochs 3.1 with the same build.
 The image checks run before the guest scenarios and are counted separately.
 The disk fault test covers both the first insertion into an empty shadow
@@ -88,10 +100,10 @@ disk faults at 16 and 384 MiB. General tests on the release passed at 32,
 network stress runs passed, two each at 16, 128 and 384 MiB, with packet
 loss and reordering in both protocols.
 
-### SIMD exception delivery across emulators
+## SIMD exception delivery across emulators
 
 A separate run used the same kernel, test boot sector, initial Ext2 image
-and 128 MiB of RAM on both backends. The Ring 3 test runs each `divss` in
+and 128 MiB of RAM on both backends. The original Ring 3 test runs each `divss` in
 a child and checks the parent's MXCSR and XMM7 after each wait.
 
 | Backend | Masked 1/0 | Unmasked 1/0 | Unmasked 0/0 |
@@ -108,6 +120,13 @@ continued past the faulting operation and exited with diagnostic status 2.
 This isolates the observed failure to exception delivery in the tested TCG
 configuration. Physical x86-64 hardware and KVM remain untested.
 
+The current test covers seven cases. It checks masked and unmasked
+division by zero and invalid operations, an exact division with a sticky
+flag, a second division by zero with that flag already set, and packed
+division with a fault in the last lane. Four children must receive SIGFPE.
+The parent checks MXCSR and XMM7 after each wait. The kernel handles
+vector 19 directly and never infers an exception from sticky flags.
+
 To repeat the check, put the x86-64 build tools and Bochs 3.1 with the
 `nogui` plugin on PATH. Set `BXSHARE` to the directory containing
 `BIOS-bochs-latest` and `VGABIOS-lgpl-latest.bin`. On Apple silicon with
@@ -117,14 +136,20 @@ Homebrew, run the following from the repository root.
 export PATH="/opt/homebrew/opt/e2fsprogs/bin:/opt/homebrew/opt/e2fsprogs/sbin:/opt/homebrew/sbin:$PATH"
 export BXSHARE="$(brew --prefix bochs)/share/bochs"
 python3 tools/xm-backends.py
-python3 tools/xm-backends.py --compare
+# After building the optional backend with make qemu-xm
+ENTIRE_QEMU="$PWD/build-qemu-xm/bin/qemu-system-x86_64" python3 tools/xm-backends.py --compare
 ```
 
 By default the script tests Bochs alone. With `--compare` it builds
 once in a private temporary directory and runs both emulators. It requires
-both guests to pass and QEMU's interrupt trace to contain two #XM entries.
-The comparison and the regular QEMU audit therefore still exit nonzero on
-the tested TCG build. No missing exception counts as a pass.
+both guests to pass and QEMU's interrupt trace to contain four #XM entries
+and zero entries for vector 0x80. Bochs 3.1 and the [patched QEMU build](../tools/qemu/README.md)
+passed all seven cases. Stock QEMU 11.0.2 TCG still fails the four unmasked
+cases. The audit reports those as failures.
+
+The long mode suite separately verifies all IDT gate privileges and attempts
+`int 0x80` from a child. The parent must receive status 139 and continue using
+native system calls.
 
 ## Remaining hardening work
 

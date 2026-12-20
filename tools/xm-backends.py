@@ -94,20 +94,25 @@ panic: action=fatal
 def qemu(work):
     print("=== QEMU TCG ===", flush=True)
     vm = subprocess.run([
-        "qemu-system-x86_64", "-accel", "tcg", "-cpu", "qemu64", "-m", "128",
+        os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-accel", "tcg", "-cpu", "qemu64", "-m", "128",
         "-boot", "a", "-snapshot", "-drive", "file=boot.img,format=raw,if=floppy",
         "-drive", "file=entire-locked.img,format=raw,if=ide", "-serial", "stdio",
         "-monitor", "none", "-display", "none", "-nic", "none", "-no-reboot",
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1", "-d", "int", "-D", "irq.log",
     ], cwd=work, timeout=90, stdout=subprocess.PIPE, text=True)
     vectors = Counter()
+    user_xm = 0
     with (work / "irq.log").open() as log:
         for line in log:
             match = re.match(r"\s*\d+:\s+v=([0-9a-fA-F]+)\s", line)
             if match:
-                vectors[int(match[1], 16)] += 1
-    print(f"Interrupt trace recorded {vectors[19]} #XM and {vectors[128]} int 0x80 entries")
-    return passed(vm.stdout) and vm.returncode == 33 and vectors[19] == 2
+                vector = int(match[1], 16)
+                vectors[vector] += 1
+                if vector == 19 and " i=0 cpl=3 " in line:
+                    user_xm += 1
+    print(f"Interrupt trace recorded {user_xm} user #XM and {vectors[128]} int 0x80 entries")
+    return (passed(vm.stdout) and vm.returncode == 33 and
+            vectors[19] == user_xm == 4 and vectors[128] == 0)
 
 
 def main():

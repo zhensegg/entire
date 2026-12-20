@@ -1,6 +1,7 @@
 """Run an Entire test mode and require both a guest result and a QEMU status."""
 
 import argparse
+import os
 import subprocess
 import sys
 import time
@@ -103,7 +104,7 @@ def main():
     network_test = mixed or stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-x86_64",
+        os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"),
         "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-kernel", args.kernel,
@@ -113,7 +114,8 @@ def main():
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "KERNEL_PAGE_FLAGS_OK", "IDT_TSS_OK", "COW_OK", "MEMORY_OK",
                       "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
-                      "RING3_OK", "SYSCALL_ABI_OK", "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
+                      "RING3_OK", "INT80_BLOCKED_OK", "SYSCALL_ABI_OK",
+                      "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
                       "EXEC_IO_LIFETIME_OK", "INTERRUPTED_IO_OK", "PROCESS_PERMISSIONS_OK",
                       "FORK_WAIT_OK", "\x1b[92mHello from a user process!\x1b[0m",
                       "ELF64_ARG_OK", "EXEC_OK", "SIGNALS_OK"]
@@ -138,6 +140,9 @@ def main():
         if not (mixed or disk_faults):
             command.append("-snapshot")
         checks = {
+            "xmtests": ["[PASS] xm/masked-divide", "[PASS] xm/masked-invalid",
+                        "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
+                        "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
             "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
                          "MIXED_COW_IO_OK", "MIXED_REAP_OK"],

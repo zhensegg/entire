@@ -45,10 +45,13 @@ def main():
         legacy = package / "vm"
         legacy.mkdir()
         (legacy / "entire.img").write_bytes(b"legacy")
-        result = subprocess.run(launch + ["--setup-only", "--state-dir", legacy],
-                                stderr=subprocess.PIPE, check=False)
-        if result.returncode == 0 or b"incompatible VM" not in result.stderr:
-            raise RuntimeError("launcher accepted an unmarked disk")
+        for marker in (None, b"x86_64\n"):
+            if marker:
+                (legacy / "architecture").write_bytes(marker)
+            result = subprocess.run(launch + ["--setup-only", "--state-dir", legacy],
+                                    stderr=subprocess.PIPE, check=False)
+            if result.returncode == 0 or b"incompatible VM" not in result.stderr:
+                raise RuntimeError(f"launcher accepted incompatible disk with marker {marker!r}")
 
         state = package / "vm-x86_64"
         subprocess.run(launch + ["--setup-only"], check=True)

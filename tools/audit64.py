@@ -1,5 +1,6 @@
 """Build fresh x86-64 images, then run isolated regression and protection checks."""
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -30,7 +31,7 @@ def console_test(build, command=None, *, reuse=False, version=None):
     serial = build / "console.log"
     serial.unlink(missing_ok=True)
     command = command or [
-        "qemu-system-x86_64", "-m", "128", "-display", "none", "-no-reboot",
+        os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-m", "128", "-display", "none", "-no-reboot",
         "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
         "-kernel", build / "kernel.bin", "-snapshot", "-hda", build / "entire.img",
     ]
@@ -82,6 +83,8 @@ def console_test(build, command=None, *, reuse=False, version=None):
 
 
 def main():
+    qemu = os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64")
+    subprocess.run([qemu, "--version"], check=True)
     failures = []
     passed = 0
     with tempfile.TemporaryDirectory(prefix="entire-audit-") as workdir:

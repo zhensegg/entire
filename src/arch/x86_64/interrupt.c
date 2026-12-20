@@ -91,6 +91,7 @@ static void install_syscall(void) {
 
 void interrupts_init(void) {
     install_tss();
+    // All IDT gates are DPL 0. Ring 3 enters the syscall dispatcher via LSTAR only.
     for (int i = 0; i < 256; i++) {
         uintptr_t handler = interrupt_vectors[i];
         idt[i] = (struct gate){
@@ -98,7 +99,6 @@ void interrupts_init(void) {
             .offset_middle = handler >> 16, .offset_high = handler >> 32,
         };
     }
-    idt[128].flags = 0xee; // DPL 3, interrupt gate
     idt[8].ist = 1;    // Double fault, including kernel stack overflow
     idt[2].ist = 2;    // NMI
     idt[18].ist = 3;   // Machine check
@@ -135,7 +135,7 @@ int interrupt_tests(void) {
                             ((uintptr_t)g->offset_high << 32);
         unsigned int ist = i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0;
         if (handler != interrupt_vectors[i] || g->selector != 8 || g->reserved ||
-            g->flags != (i == 128 ? 0xee : 0x8e) || g->ist != ist) return 0;
+            g->flags != 0x8e || g->ist != ist) return 0;
         if (ist && x86_tss.ist[ist - 1] != (uintptr_t)&emergency_stacks[ist - 1][2 * PAGE_SIZE])
             return 0;
     }
@@ -150,10 +150,6 @@ static void print_hex(uintptr_t value) {
 
 struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     unsigned int vector = frame->vector;
-    if (vector == 128 && frame->cs == USER_CS) {
-        syscall_dispatch(frame);
-        return frame;
-    }
     int hardware = vector >= 32 && vector < 48;
     if (hardware) {
         if (vector == 32) timer_ticks++;

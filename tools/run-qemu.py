@@ -9,8 +9,9 @@ import subprocess
 import sys
 import tempfile
 
-QEMU = "qemu-system-x86_64"
+QEMU = os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64")
 STATE_DIR = "vm-x86_64"
+VM_ABI = b"x86_64-syscall\n"
 
 
 def provision(package, state):
@@ -18,9 +19,9 @@ def provision(package, state):
         if not (state / "entire.img").is_file():
             raise RuntimeError(f"Incomplete VM directory: {state}")
         marker = state / "architecture"
-        if not marker.is_file() or marker.read_bytes() != b"x86_64\n":
+        if not marker.is_file() or marker.read_bytes() != VM_ABI:
             raise RuntimeError(f"Unrecognized or incompatible VM in {state}. "
-                               "Choose a new --state-dir for x86-64.")
+                               "Choose a new --state-dir for the native syscall ABI.")
         return
 
     debugfs = shutil.which("debugfs")
@@ -52,7 +53,7 @@ def provision(package, state):
                 or debug("-R", "cat /etc/shadow") != (staging / "shadow").read_bytes()):
             raise RuntimeError("Could not provision a private password database.")
         (staging / "shadow").unlink()
-        (staging / "architecture").write_bytes(b"x86_64\n")
+        (staging / "architecture").write_bytes(VM_ABI)
         staging.rename(state)
     print(f"Initial root password saved in {state / 'root-password.txt'}", flush=True)
 
