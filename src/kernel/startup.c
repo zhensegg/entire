@@ -114,10 +114,10 @@ void start_userspace(const char* cmdline) {
         }
         if (sfd > 2) fs_close(sfd);
 
-        int pid = tty_suite ? elf_load_console("/bin/ttytests.elf") : elf_load(
+        int pid = tty_suite ? elf_load_console("/bin/ttytests.elf") :
+                  slow_disk ? elf_load_console("/bin/slowdisk.elf") : elf_load(
                            longmode ? "/bin/process_tests.elf" :
                            disk_remount ? "/bin/diskremount.elf" :
-                           slow_disk ? "/bin/slowdisk.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :
                            identity_suite ? "/bin/identitytests.elf" :
                            file_suite ? "/bin/filetests.elf" :

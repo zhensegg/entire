@@ -5,11 +5,16 @@
 #include "../../kernel/task.h"
 
 #define ATA_PRIMARY_ALT_STATUS 0x3F6
+#define ATA_PRIMARY_CONTROL 0x3F6
+#define ATA_SRST 0x04
 #define ATA_LBA28_MAX 0x0FFFFFFFu
 #define ATA_TIMEOUT_TICKS (5u * PIT_TICKS_PER_SECOND)
 #define ATA_POLL_BATCH 4096u
+#define ATA_TIMEOUT (-2) // Internal only. Sector operations return -1 on failure.
 
 static int ata_lock;
+// Protected by ata_lock. Never keep a pointer into an expired request.
+static enum { ATA_IDLE, DRAIN_READ, ABORT_WRITE, FLUSH_WRITE } pending;
 
 static int acquire_ata_lock(void) {
     // All disk I/O runs after tasking_init. Refuse an atomic caller before
@@ -37,7 +42,7 @@ static int ata_wait(unsigned char required, unsigned char forbidden, int check_e
         unsigned int elapsed = get_ticks() - start;
         if (elapsed >= ATA_TIMEOUT_TICKS) {
             serial_write("ata: device wait timed out\n");
-            return -1;
+            return ATA_TIMEOUT;
         }
         // Keep ownership across the wait. Never reissue a pending write.
         if (elapsed) sleep(1000u / PIT_TICKS_PER_SECOND);
@@ -50,7 +55,48 @@ static void ata_delay(void) {
     for (int i = 0; i < 4; i++) inb(ATA_PRIMARY_ALT_STATUS);
 }
 
+static int ata_flush(void) {
+    outb(ATA_PRIMARY_COMM_STAT, ATA_CMD_CACHE_FLUSH);
+    ata_delay();
+    return ata_wait(0, ATA_SR_DRQ, 1);
+}
+
+// Hold SRST and then allow the device to settle for at least one full
+// PIT tick each, even if a pending signal interrupts sleep().
+static void reset_delay(void) {
+    unsigned int start = get_ticks();
+    while (get_ticks() - start < 2) sleep(1000u / PIT_TICKS_PER_SECOND);
+}
+
+// A timeout ends the caller's wait, not necessarily the device command.
+// Finish its data phase before selecting a drive or touching the next LBA.
+static int ata_recover(void) {
+    if (ata_wait(0, 0, 0) < 0) return -1;
+    unsigned char status = inb(ATA_PRIMARY_COMM_STAT);
+    if (pending == ABORT_WRITE && (status & ATA_SR_DRQ)) {
+        // The expired write never sent data. A late request for output
+        // cannot be drained or filled with bytes from the next request.
+        outb(ATA_PRIMARY_CONTROL, ATA_SRST);
+        reset_delay();
+        outb(ATA_PRIMARY_CONTROL, 0);
+        reset_delay();
+    } else if (pending == DRAIN_READ && (status & ATA_SR_DRQ)) {
+        // READ PIO always requests one sector. Discard its late data without
+        // exposing any of it to the next caller or their address space.
+        for (int i = 0; i < 256; i++) (void)inw(ATA_PRIMARY_DATA);
+        ata_delay();
+    } else if (pending == FLUSH_WRITE && !(status & (ATA_SR_ERR | ATA_SR_DF))) {
+        if (status & ATA_SR_DRQ) return -1;
+        // The data words were already sent. Only the cache flush is missing.
+        pending = ATA_IDLE;
+        return ata_flush();
+    }
+    pending = ATA_IDLE;
+    return ata_wait(0, ATA_SR_DRQ, 0);
+}
+
 static int ata_begin(unsigned int lba, unsigned char command) {
+    if (pending != ATA_IDLE && ata_recover() < 0) return -1;
     // Before drive selection the status port can read zero.
     if ((inb(ATA_PRIMARY_COMM_STAT) & ATA_SR_BSY) && ata_wait(0, 0, 0) < 0) return -1;
     outb(ATA_PRIMARY_DRV_HEAD, 0xE0 | (lba >> 24));
@@ -63,7 +109,10 @@ static int ata_begin(unsigned int lba, unsigned char command) {
     outb(ATA_PRIMARY_LBA_HI, (unsigned char)(lba >> 16));
     outb(ATA_PRIMARY_COMM_STAT, command);
     ata_delay();
-    return ata_wait(ATA_SR_DRQ, 0, 1);
+    int result = ata_wait(ATA_SR_DRQ, 0, 1);
+    if (result == ATA_TIMEOUT)
+        pending = command == ATA_CMD_READ_PIO ? DRAIN_READ : ABORT_WRITE;
+    return result;
 }
 
 void ata_init(void) {
@@ -83,7 +132,7 @@ int ata_read_sector(unsigned int lba, unsigned char* buffer) {
         result = ata_wait(0, ATA_SR_DRQ, 1);
     }
     __sync_lock_release(&ata_lock);
-    return result;
+    return result < 0 ? -1 : 0;
 }
 
 int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
@@ -96,14 +145,11 @@ int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
             outw(ATA_PRIMARY_DATA, word);
         }
         result = ata_wait(0, ATA_SR_DRQ, 1);
-        if (!result) {
-            outb(ATA_PRIMARY_COMM_STAT, ATA_CMD_CACHE_FLUSH);
-            ata_delay();
-            result = ata_wait(0, ATA_SR_DRQ, 1);
-        }
+        if (result == ATA_TIMEOUT) pending = FLUSH_WRITE;
+        if (!result) result = ata_flush();
     }
     __sync_lock_release(&ata_lock);
-    return result;
+    return result < 0 ? -1 : 0;
 }
 
 int ata_read_sectors(unsigned int lba, unsigned char* buffer, unsigned int count) {

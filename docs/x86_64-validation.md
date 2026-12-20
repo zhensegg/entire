@@ -81,10 +81,32 @@ the test extends a one-byte file, closes the descriptor and waits 30 ms.
 A pipe read on the same ring must finish before the single full-length write
 completion. The guest checks the data and EOF. After shutdown the host
 checks both filesystems, compares both files and verifies the FAT32 free
-cluster count when the original FSInfo count was known. A second boot
-limits writes to 64 bytes per second. An Ext2 overwrite with identical
-data must give the application one error completion after the ATA deadline.
-The host verifies both files and filesystems again.
+cluster count when the original FSInfo count was known.
+
+### Recovery after an ATA timeout
+
+During a second boot the monitor limits writes to 64 bytes per second,
+then applies the same limit to reads in a separate phase. It lifts each
+limit only after the guest receives the corresponding error completion.
+Both timeouts and all recovery checks run on the same ring in one VM.
+The Ext2 overwrite uses identical bytes because a timed-out command can
+still reach the disk.
+
+A late read used to leave DRQ asserted with status `0x58`. The next
+request waited for DRQ to clear and also timed out. The driver now tracks
+the unfinished phase under the ATA lock. It discards the late sector
+and flushes a completed write without resending the data.
+If a write times out before data transfer starts and the drive later
+requests those bytes, the driver resets the channel. This prevents a
+subsequent request from supplying data to the expired command.
+
+In each phase a pipe must make progress. Two queued reads and a FAT32
+write must complete once each. A descriptor duplicated with `dup2` checks
+that the failed operation preserved the file offset. The failed read
+must leave its destination untouched. The test then refills the ring
+with new writes and reads on both filesystems. The host checks for exactly
+two ATA timeouts, verifies distinct file contents and runs both filesystem
+checkers after shutdown.
 
 ## Baseline before retiring the interrupt ABI
 

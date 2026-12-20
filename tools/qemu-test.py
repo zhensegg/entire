@@ -29,12 +29,12 @@ def boot(command, mode, marker, disk_options, timeout, extra_markers=()):
         raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}{detail}")
 
 
-def tty_test(command, image, timeout):
-    with TemporaryDirectory(prefix="entire-tty-") as workdir:
+def monitor_test(command, mode, disk_options, timeout, steps, markers):
+    with TemporaryDirectory(prefix="entire-monitor-") as workdir:
         log = Path(workdir) / "serial.log"
         with subprocess.Popen(
-            command + ["-serial", f"file:{log}", "-monitor", "stdio", "-snapshot",
-                       "-append", "ttytests", "-hda", image],
+            command + ["-serial", f"file:{log}", "-monitor", "stdio",
+                       "-append", mode] + disk_options,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
         ) as qemu:
             deadline = time.monotonic() + timeout
@@ -44,25 +44,22 @@ def tty_test(command, image, timeout):
                     if log.exists() and marker in log.read_bytes().splitlines():
                         return
                     time.sleep(0.01)
-                raise RuntimeError(f"ttytests: guest did not report {marker.decode()}")
+                raise RuntimeError(f"{mode}: guest did not report {marker.decode()}")
 
             try:
-                wait_for(b"TTYTEST_FOREGROUND_READY")
-                qemu.stdin.write(b"sendkey ctrl-c\n")
-                qemu.stdin.flush()
-                wait_for(b"TTYTEST_IDLE_READY")
-                qemu.stdin.write(b"sendkey ctrl-c\n")
-                qemu.stdin.flush()
-                time.sleep(0.25)
-                qemu.stdin.write(b"sendkey x\n")
-                qemu.stdin.flush()
-                wait_for(b"TTYTEST_PIPELINE_READY")
-                qemu.stdin.write(b"sendkey ctrl-c\n")
-                qemu.stdin.flush()
+                for marker, action, delay in steps:
+                    wait_for(marker)
+                    qemu.stdin.write(action + b"\n")
+                    qemu.stdin.flush()
+                    if delay:
+                        time.sleep(delay)
                 status = qemu.wait(timeout=max(0, deadline - time.monotonic()))
                 lines = log.read_bytes().splitlines()
-                if status != 33 or b"TTYTEST_OK" not in lines or b"ALLTESTS_EXIT status=0" not in lines:
-                    raise RuntimeError(f"ttytests: unexpected guest result (QEMU exit status {status})")
+                if status != 33 or b"ALLTESTS_EXIT status=0" not in lines:
+                    raise RuntimeError(f"{mode}: unexpected guest result (QEMU exit status {status})")
+                for marker, count in markers.items():
+                    if lines.count(marker) != count:
+                        raise RuntimeError(f"{mode}: expected {count} occurrences of {marker.decode()}")
             finally:
                 if qemu.poll() is None:
                     qemu.kill()
@@ -128,9 +125,14 @@ def main():
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "ttytests":
-            tty_test(command, args.image, args.timeout)
+            monitor_test(command, mode, ["-snapshot", "-hda", args.image], args.timeout, [
+                (b"TTYTEST_FOREGROUND_READY", b"sendkey ctrl-c", 0),
+                (b"TTYTEST_IDLE_READY", b"sendkey ctrl-c", 0.25),
+                (b"TTYTEST_IDLE_READY", b"sendkey x", 0),
+                (b"TTYTEST_PIPELINE_READY", b"sendkey ctrl-c", 0),
+            ], {b"TTYTEST_OK": 1})
             return 0
-        command.extend(["-serial", "stdio", "-monitor", "none"])
+        headless = command + ["-serial", "stdio", "-monitor", "none"]
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
         disk_faults = args.test == "diskfaults"
@@ -140,7 +142,7 @@ def main():
         else:
             disk = nullcontext((["-hda", args.image], None, None))
         if not (mixed or disk_faults or slow):
-            command.append("-snapshot")
+            headless.append("-snapshot")
         checks = {
             "xmtests": ["[PASS] xm/masked-divide", "[PASS] xm/masked-invalid",
                         "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
@@ -164,15 +166,20 @@ def main():
         if args.test == "alltests" and args.memory >= 160:
             checks.append("[PASS] memory/above-128m")
         with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
-            boot(command, mode, marker, disk_options + fault_options, args.timeout, checks)
+            boot(headless, mode, marker, disk_options + fault_options, args.timeout, checks)
             if mixed or remount:
                 check_disk()
             if slow:
-                boot(command, mode, marker, remount, args.timeout,
-                     ["ata: device wait timed out", "ATA_TIMEOUT_URING_OK"])
-                check_disk()
+                throttle = b"block_set_io_throttle slowdrive 0 "
+                resume = throttle + b"0 0 0 0 0"
+                monitor_test(command, mode, remount, args.timeout, [
+                    (b"ATA_TIMEOUT_URING_OK", resume, 0),
+                    (b"ATA_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
+                    (b"ATA_READ_TIMEOUT_OK", resume, 0),
+                ], {b"ata: device wait timed out": 2, b"ATA_RECOVERY_OK": 1})
+                check_disk(recovered=True)
             elif remount:
-                boot(command, "diskremount", marker, remount, args.timeout,
+                boot(headless, "diskremount", marker, remount, args.timeout,
                      ["EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()
     except subprocess.TimeoutExpired as error:

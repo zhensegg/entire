@@ -108,14 +108,16 @@ def disk_test_image(image, write_faults=False, *, slow=False):
         path = str(boot).replace(",", ",,")
         drive = ["-drive", f"file={path},format=raw,if=ide"]
 
-        def verify():
+        def verify(*, recovered=False):
             check_disk_image(str(boot), fat, offset)
             if slow:
                 expected = bytes(1 + i % 251 for i in range(2048 + 19))
                 ext_data = subprocess.check_output(["e2cp", f"{boot}:/slow.bin", "-"])
                 fat_copy = Path(work) / "fat-copy"
                 subprocess.run(["mcopy", "-o", "-i", fat, "::slow.bin", fat_copy], check=True)
-                if ext_data != expected or fat_copy.read_bytes() != expected:
+                ext_expected = b"E" + expected[1:] if recovered else expected
+                fat_expected = b"F" + expected[1:] if recovered else expected
+                if ext_data != ext_expected or fat_copy.read_bytes() != fat_expected:
                     raise RuntimeError("delayed write did not persist the complete payload")
                 _, free_after = fat_space_info(fat)
                 added = (len(expected) - 1) // cluster_bytes
@@ -131,7 +133,7 @@ def disk_test_image(image, write_faults=False, *, slow=False):
             # First allow steady progress, then stall the second sector past
             # the ATA deadline on a fresh boot. Neither run injects errors.
             delayed = ["-drive", drive[1] + ",throttling.iops-write=8"]
-            stalled = ["-drive", drive[1] + ",throttling.bps-write=64"]
+            stalled = ["-drive", drive[1] + ",id=slowdrive,throttling.bps-write=64"]
             yield (delayed, stalled, verify)
         elif write_faults:
             config = Path(work) / "write-faults.conf"

@@ -8,69 +8,132 @@
 } while (0)
 
 static char data[2048 + 19], copy[sizeof(data) + 1];
+static const char* paths[] = { "/slow.bin", "/fat32/slow.bin" };
 
-static void slow_write(const char* path, int expect_timeout) {
-    int fd = open(path);
-    int ring = uring_create(2);
-    int ends[2];
-    CHECK(fd >= 0 && ring >= 0 && pipe(ends) == 0);
-
-    struct uring_sqe write_file = {
-        .op = URING_OP_WRITE, .fd = fd, .buf = data, .len = sizeof(data), .uarg = 1
-    };
-    struct uring_cqe result;
-    CHECK(uring_submit(ring, &write_file) == 0);
+static void submit(int ring, int op, int fd, char* buf, unsigned int len, unsigned int tag) {
+    struct uring_sqe sqe = { .op = op, .fd = fd, .buf = buf, .len = len, .uarg = tag };
+    CHECK(fd >= 0 && uring_submit(ring, &sqe) == 0);
     CHECK(close(fd) == 0);
-    // A short wait must not cancel the write.
-    CHECK(uring_wait(ring, &result, 1, 30) == 0);
+}
 
-    // Nonblocking requests must still make progress while ATA is busy.
+static void expect(int ring, unsigned int tag, int bytes, unsigned int timeout) {
+    struct uring_cqe result;
+    CHECK(uring_wait(ring, &result, 1, timeout) == 1);
+    CHECK(result.uarg == tag && result.res == bytes);
+}
+
+static void check_pipe(int ring) {
+    int ends[2];
     char byte = 0;
-    struct uring_sqe read_pipe = {
-        .op = URING_OP_READ, .fd = ends[0], .buf = &byte, .len = 1, .uarg = 2
-    };
-    CHECK(uring_submit(ring, &read_pipe) == 0);
+    CHECK(pipe(ends) == 0);
+    submit(ring, URING_OP_READ, ends[0], &byte, 1, 2);
     CHECK(write(ends[1], "P", 1) == 1);
-    CHECK(uring_wait(ring, &result, 1, 1000) == 1);
-    CHECK(result.uarg == 2 && result.res == 1 && byte == 'P');
-    if (expect_timeout) {
-        // The second sector takes eight seconds. ATA should give up after five.
-        CHECK(uring_wait(ring, &result, 1, 3000) == 0);
-        CHECK(uring_wait(ring, &result, 1, 4000) == 1);
-        CHECK(result.uarg == 1 && result.res == -1);
-    } else {
-        CHECK(uring_wait(ring, &result, 1, 15000) == 1);
-        CHECK(result.uarg == 1 && result.res == (int)sizeof(data));
-    }
+    expect(ring, 2, 1, 1000);
+    CHECK(byte == 'P' && close(ends[1]) == 0);
+}
+
+static void slow_write(const char* path) {
+    int ring = uring_create(2);
+    struct uring_cqe result;
+    CHECK(ring >= 0);
+    submit(ring, URING_OP_WRITE, open(path), data, sizeof(data), 1);
+    CHECK(uring_wait(ring, &result, 1, 30) == 0);
+    check_pipe(ring);
+    expect(ring, 1, sizeof(data), 15000);
     CHECK(uring_wait(ring, &result, 1, 0) == 0);
     CHECK(uring_free(ring) == 0);
-    CHECK(close(ends[0]) == 0 && close(ends[1]) == 0);
-    if (expect_timeout) return;
 
-    fd = open(path);
+    int fd = open(path);
     CHECK(fd >= 0 && read(fd, copy, sizeof(copy)) == (int)sizeof(data));
     CHECK(!memcmp(data, copy, sizeof(data)));
     CHECK(close(fd) == 0);
 }
 
+// Queue reads before the timeout. The disk worker holds the VFS lock while
+// stalled, so all descriptors must already be open. Consume one CQE at a time
+// to force compaction while the worker still has a request in flight.
+static void stall(int ring, int op) {
+    int fd = open(paths[0]);
+    // The failed transfer must leave its shared file offset unchanged.
+    int ext = dup2(fd, 20), fat = open(paths[1]), writer = open(paths[1]);
+    char mark = op == URING_OP_WRITE ? 'W' : 'R';
+    char queued[2][sizeof(copy)];
+    struct uring_cqe result;
+    CHECK(fd >= 0 && ext == 20 && fat >= 0 && writer >= 0);
+    if (op == URING_OP_READ) {
+        char key;
+        print("ATA_ARM_READ\n");
+        CHECK(read(0, &key, 1) == 1 && key == 'r');
+        memset(copy, 0, sizeof(copy));
+    }
+
+    // An expired write may still reach the disk. Use identical bytes here.
+    submit(ring, op, fd, op == URING_OP_WRITE ? data : copy, sizeof(data), 1);
+    submit(ring, URING_OP_READ, ext, queued[0], sizeof(copy), 3);
+    submit(ring, URING_OP_READ, fat, queued[1], sizeof(copy), 4);
+    CHECK(uring_wait(ring, &result, 1, 30) == 0);
+    check_pipe(ring);
+    submit(ring, URING_OP_WRITE, writer, &mark, 1, 5);
+    CHECK(uring_wait(ring, &result, 1, 3000) == 0);
+    expect(ring, 1, -1, 4000);
+    print(op == URING_OP_WRITE ? "ATA_TIMEOUT_URING_OK\n" : "ATA_READ_TIMEOUT_OK\n");
+    for (int i = 0; i < 2; i++) {
+        expect(ring, 3 + i, sizeof(data), 7000);
+        char first = i == 1 && op == URING_OP_READ ? 'W' : data[0];
+        CHECK(queued[i][0] == first && !memcmp(queued[i] + 1, data + 1, sizeof(data) - 1));
+    }
+    expect(ring, 5, 1, 2000);
+    char observed;
+    submit(ring, URING_OP_READ, open(paths[1]), &observed, 1, 6);
+    expect(ring, 6, 1, 2000);
+    CHECK(observed == mark);
+    if (op == URING_OP_READ) {
+        for (unsigned int i = 0; i < sizeof(copy); i++) CHECK(copy[i] == 0);
+    }
+    CHECK(uring_wait(ring, &result, 1, 0) == 0);
+}
+
+static void recovery(void) {
+    int ring = uring_create(4);
+    CHECK(ring >= 0);
+    stall(ring, URING_OP_WRITE);
+    stall(ring, URING_OP_READ);
+
+    // Refill the same ring with fresh writes and reads. Leave distinct
+    // payloads for the host to verify after the VM exits.
+    char marks[] = { 'E', 'F' };
+    char received[2][sizeof(copy)];
+    for (int i = 0; i < 2; i++) {
+        submit(ring, URING_OP_WRITE, open(paths[i]), &marks[i], 1, 7 + 2 * i);
+        submit(ring, URING_OP_READ, open(paths[i]), received[i], sizeof(copy), 8 + 2 * i);
+    }
+    for (int i = 0; i < 2; i++) {
+        expect(ring, 7 + 2 * i, 1, 2000);
+        expect(ring, 8 + 2 * i, sizeof(data), 2000);
+        CHECK(received[i][0] == marks[i]);
+        CHECK(!memcmp(received[i] + 1, data + 1, sizeof(data) - 1));
+    }
+    struct uring_cqe result;
+    CHECK(uring_wait(ring, &result, 1, 0) == 0);
+    CHECK(uring_free(ring) == 0);
+    print("ATA_RECOVERY_OK\n");
+}
+
 int main(void) {
     for (unsigned int i = 0; i < sizeof(data); i++) data[i] = 1 + i % 251;
-    // The second boot reuses the verified image. Overwrite with identical
-    // bytes because the device may finish a sector after the ATA deadline.
-    int fd = open("/slow.bin");
+    int fd = open(paths[0]);
     CHECK(fd >= 0);
     int len = read(fd, copy, sizeof(copy));
     CHECK(close(fd) == 0);
     if (len == (int)sizeof(data)) {
         CHECK(!memcmp(data, copy, sizeof(data)));
-        slow_write("/slow.bin", 1);
-        print("ATA_TIMEOUT_URING_OK\n");
+        recovery();
         return 0;
     }
     CHECK(len == 1 && copy[0] == 'A');
-    slow_write("/slow.bin", 0);
+    slow_write(paths[0]);
     print("EXT2_SLOW_URING_OK\n");
-    slow_write("/fat32/slow.bin", 0);
+    slow_write(paths[1]);
     print("FAT32_SLOW_URING_OK\n");
     return 0;
 }
