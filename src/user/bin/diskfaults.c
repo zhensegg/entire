@@ -76,9 +76,14 @@ int main(void) {
     char verifier[PASSWORD_HASH_SIZE], after[PASSWORD_HASH_SIZE];
     const char* replacement = "p1$00000000000000000000000000000000$"
                               "0000000000000000000000000000000000000000000000000000000000000000";
-    if (password_verifier("root", verifier) < 0 || !verifier[0] ||
-        update_password("root", verifier, replacement) != -1 ||
-        password_verifier("root", after) < 0 || strcmp(verifier, after)) return 34;
+    // A locked release template has no rows. Exercise first insertion there
+    // and replacement on a provisioned disk. Both must fail at inode commit.
+    struct fs_stat before, current;
+    if (stat("/etc/shadow", &before) < 0 || password_verifier("root", verifier) < 0 ||
+        (!verifier[0] && before.size)) return 34;
+    if (update_password("root", verifier, replacement) != -1) return 35;
+    if (stat("/etc/shadow", &current) < 0 || current.size != before.size ||
+        password_verifier("root", after) < 0 || strcmp(verifier, after)) return 36;
     print("SHADOW_INODE_WRITE_FAULT_OK\n");
 
     result = check_failure("/fat32/fault.bin");

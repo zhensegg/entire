@@ -34,7 +34,26 @@ test programs. Only use those modes on disposable images.
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
 | Network | ICMP, TCP and UDP round trips, socket aliases after fork and dup2, concurrent streams, queue pressure, packet loss and reordering in the QEMU test setup. |
 
-## Results for the working tree based on 51b3393
+## Mixed workload
+
+Run `make stress64` for one 128 MiB guest. The full audit also runs it with
+16 MiB and 5 GiB. Each boot starts a TCP and UDP test alongside the first
+group of workers. In each of 32 rounds the parent forks four children, two
+per filesystem. Each child times out on an empty pipe, then queues a write
+and a read of the same file through separate descriptors. It closes both
+descriptors and checks all three completions individually, in any order.
+The file contains 96 KiB plus 19 bytes. The child compares every byte and
+checks that the byte beyond EOF was untouched.
+
+Workers alternate between freeing a ring with a pending read and leaving
+it for exit cleanup. The parent waits in reverse order, checks its own
+buffers for changes and verifies that no child remains. After four warm-up
+rounds, allocated physical memory must stay within 64 KiB above the baseline
+to allow for heap reuse. This bound catches sustained growth and can miss
+smaller leaks. The host checks both filesystems on the disposable disk
+after QEMU stops.
+
+## Results for the x86-64 default build
 
 Test environment on 2026-12-20 (Moscow time) used QEMU 11.0.2 with TCG on
 Apple silicon and x86_64-elf GCC 16.2.0. The installed QEMU binary listed
@@ -42,25 +61,32 @@ only TCG for x86-64.
 
 | Check | Guest RAM in MiB | Result |
 | --- | --- | --- |
-| Locked and provisioned images | Host checks | 39 installed ELF64 programs checked per image |
+| Locked and provisioned images | Host checks | 40 installed ELF64 programs checked per image |
 | Console, smoke boot and TTY | 128 | Passed |
 | Long mode and process tests | 16, 128, 5120 | Passed |
 | General tests | 16, 128, 384 | 108, 108 and 109 passed respectively |
 | File and network transfers | 128, 5120 | Passed |
-| Disk faults and remount | 128 | Passed, including both filesystem checks |
+| Disk faults and remount | 16, 128 | Locked and provisioned images respectively. Both filesystems and the shadow database are checked after each boot. |
 | Network stress | 128 | Passed |
+| Mixed workload | 16, 128, 5120 | Passed all 32 rounds per boot and both filesystem checks after each run |
 | Account and disk worker identity | 128 | Passed, including line input cleanup and denied reads and writes |
 | SIMD exception delivery in QEMU TCG | 128 | Masked operation passed. Both unmasked operations failed. |
 
-The final runner reported **16 passed, 1 failed**. The image checks run before
-the 17 guest scenarios and are counted separately. The shared i386 paths
-also passed the general tests, identity, TTY, storage, disk faults and
-network exchanges in separate 128 MiB runs.
+The final QEMU audit passed **20 of 21 scenarios**. Only `xmtests` failed.
+All three SIMD cases passed on Bochs 3.1 with the same build.
+The image checks run before the guest scenarios and are counted separately.
+The disk fault test covers both the first insertion into an empty shadow
+database and replacement of an existing record. The original test assumed
+root already had a password and stopped before the write on locked images.
+The host now compares the complete database with its original bytes after
+the failed write and again after remount.
 
-The initial directory-access regression and the image ownership discrepancy
-were corrected in the working tree. A separate copy with a mismatched shell
-owner was rejected by the image checker. Previously generated images are
-unchanged. Back up user data before replacing an older image.
+Separate runs of the unpacked release passed file transfers and injected
+disk faults at 16 and 384 MiB. General tests on the release passed at 32,
+64 and 256 MiB. The launcher also passed two consecutive boots with login,
+`fetch`, a shell pipeline and a file retained between boots. Six additional
+network stress runs passed, two each at 16, 128 and 384 MiB, with packet
+loss and reordering in both protocols.
 
 ### SIMD exception delivery across emulators
 

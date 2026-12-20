@@ -34,8 +34,9 @@ static void finish_qemu_test(int status) {
 void start_userspace(const char* cmdline) {
 #ifdef __x86_64__
     int longmode = has_boot_option(cmdline, "longmode");
+    int mixed = has_boot_option(cmdline, "stress64");
 #else
-    int longmode = 0;
+    int longmode = 0, mixed = 0;
 #endif
     int disk_remount = has_boot_option(cmdline, "diskremount");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
@@ -44,7 +45,7 @@ void start_userspace(const char* cmdline) {
     int file_suite = has_boot_option(cmdline, "filetests");
     int xm_suite = has_boot_option(cmdline, "xmtests");
     int network_stress = has_boot_option(cmdline, "netstress");
-    int network_suite = network_stress || has_boot_option(cmdline, "nettests");
+    int network_suite = mixed || network_stress || has_boot_option(cmdline, "nettests");
     if (net_init() == 0) {
         netfs_init();
         serial_write("entire: /net mounted\n");
@@ -106,6 +107,7 @@ void start_userspace(const char* cmdline) {
                      tty_suite ? "entire: console tests\n" :
                      file_suite ? "entire: file tests\n" :
                      xm_suite ? "entire: SIMD exception tests\n" :
+                     mixed ? "entire: mixed x86_64 stress tests\n" :
                      network_suite ? "entire: network tests\n" : "entire: alltests mode\n");
         int sfd = fs_open("/dev/ttyS0");
         if (sfd < 0 || fs_dup2(sfd, 1) < 0 || fs_dup2(sfd, 2) < 0) {
@@ -121,6 +123,7 @@ void start_userspace(const char* cmdline) {
                            identity_suite ? "/bin/identitytests.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            xm_suite ? "/bin/xmtests.elf" :
+                           mixed ? "/bin/stress64.elf" :
                            network_stress ? "/bin/netstress.elf" :
                            network_suite ? "/bin/nettests.elf" : "/bin/alltests.elf");
         int status = pid >= 0 ? wait_for_task(pid) : -1;

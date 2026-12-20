@@ -132,7 +132,7 @@ $(KERNEL_OBJS): override CFLAGS += -O2
 ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
 KERNEL_ELF = $(BUILD_DIR)/kernel.elf
 
-USER_BIN_C_SRCS += src/user/process_tests.c
+USER_BIN_C_SRCS += src/user/process_tests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -161,10 +161,10 @@ run debug: $(IMAGE)
 	qemu-system-x86_64 $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) -hda $(IMAGE) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
-$(QEMU_TESTS) longmode: $(IMAGE)
+$(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --arch x86_64
 
-.PHONY: longmode
+.PHONY: longmode stress64
 check: longmode smoketest
 	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 16
 	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 5120

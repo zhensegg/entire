@@ -13,9 +13,10 @@ SUITES = (
     ("alltests", (16, 128, 384)),
     ("ttytests", (128,)),
     ("filetests", (128, 5120)),
-    ("diskfaults", (128,)),
+    ("diskfaults", (16, 128)),
     ("nettests", (128, 5120)),
     ("netstress", (128,)),
+    ("stress64", (16, 128, 5120)),
     ("identitytests", (128,)),
     ("xmtests", (128,)),
 )
@@ -97,11 +98,14 @@ def main():
         # disposable disk copy. A failure must not hide later suite results.
         for suite, sizes in SUITES:
             for mib in sizes:
-                case = f"{suite} {mib} MiB"
-                timeout = 300 if suite == "identitytests" else 120
+                # Exercise a failed first password insertion as well as replacement.
+                locked = suite == "diskfaults" and mib == 16
+                image = "entire-locked.img" if locked else "entire.img"
+                case = f"{suite} {mib} MiB" + (" locked" if locked else "")
+                timeout = 300 if suite in ("identitytests", "stress64") else 120
                 result = subprocess.run(
                     [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
-                     build / "entire.img", "--arch", "x86_64", "--memory", str(mib),
+                     build / image, "--arch", "x86_64", "--memory", str(mib),
                      "--timeout", str(timeout)], cwd=ROOT,
                 )
                 if result.returncode:

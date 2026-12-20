@@ -74,21 +74,26 @@ def tty_test(command, image, timeout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults",
-                                         "identitytests", "ttytests", "longmode", "xmtests"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
     parser.add_argument("image")
     parser.add_argument("--arch", choices=("i386", "x86_64"), default="x86_64")
-    parser.add_argument("--timeout", type=float, help="timeout in seconds (default: 30, or 240 for identitytests)")
+    parser.add_argument("--timeout", type=float,
+                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
     long_mode = args.test == "longmode"
+    mixed = args.test == "stress64"
+    if mixed and args.arch != "x86_64":
+        parser.error("stress64 requires x86_64")
     if args.timeout is None:
-        args.timeout = 240 if args.test == "identitytests" else 30
+        args.timeout = 240 if mixed or args.test == "identitytests" else 30
     mode, marker = {
         "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
+        "stress64": ("stress64", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
         "smoketest": ("test_all", "BOOT_SMOKE_OK"),
@@ -98,7 +103,7 @@ def main():
     }[args.test]
 
     stress = args.test == "netstress"
-    network_test = stress or args.test == "nettests"
+    network_test = mixed or stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
         "qemu-system-x86_64" if long_mode else f"qemu-system-{args.arch}",
@@ -129,12 +134,16 @@ def main():
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
         faults = frame_faults(args.timeout) if stress else nullcontext([])
         disk_faults = args.test == "diskfaults"
-        disk = (disk_test_image(args.image, disk_faults)
-                if disk_faults or args.test == "filetests" else nullcontext((["-hda", args.image], None, None)))
-        if not disk_faults:
+        if mixed or disk_faults or args.test == "filetests":
+            disk = disk_test_image(args.image, disk_faults)
+        else:
+            disk = nullcontext((["-hda", args.image], None, None))
+        if not (mixed or disk_faults):
             command.append("-snapshot")
         checks = {
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
+            "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
+                         "MIXED_COW_IO_OK", "MIXED_REAP_OK"],
             "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
             "filetests": ["EXT2_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
                           "EXT2_OFFSETS_OK", "FAT32_OFFSETS_OK"],
@@ -151,8 +160,9 @@ def main():
             checks.append("[PASS] memory/above-128m")
         with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
             boot(command, mode, marker, disk_options + fault_options, args.timeout, checks)
-            if remount:
+            if mixed or remount:
                 check_disk()
+            if remount:
                 boot(command, "diskremount", marker, remount, args.timeout,
                      ["EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()

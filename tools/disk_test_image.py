@@ -32,6 +32,7 @@ def disk_test_image(image, write_faults=False):
         subprocess.run(["mformat", "-i", str(fat), "-F", "::"], check=True)
         fault_sectors = []
         if write_faults:
+            shadow = subprocess.check_output(["e2cp", f"{boot}:/etc/shadow", "-"])
             fixture = Path(work) / "fixture"
             fixture.write_bytes(b"A" * 2048)
             subprocess.run(["debugfs", "-w", "-R", f"write {fixture} /fault.bin", str(boot)],
@@ -86,6 +87,18 @@ def disk_test_image(image, write_faults=False):
                                    offset // 512, fat.stat().st_size // 512))
             disk.seek(510)
             disk.write(b"\x55\xaa")
+        # Tell QEMU the format explicitly so writable tests and remounts
+        # exercise the same disk semantics as the release launcher.
+        path = str(boot).replace(",", ",,")
+        drive = ["-drive", f"file={path},format=raw,if=ide"]
+
+        def verify():
+            check_disk_image(str(boot), fat, offset)
+            if write_faults:
+                if subprocess.check_output(["e2cp", f"{boot}:/etc/shadow", "-"]) != shadow:
+                    raise RuntimeError("shadow database changed after an injected disk fault")
+                print("SHADOW_UNCHANGED_OK", flush=True)
+
         if write_faults:
             config = Path(work) / "write-faults.conf"
             config.write_text("".join(
@@ -93,10 +106,8 @@ def disk_test_image(image, write_faults=False):
                 'iotype = "write"\nerrno = "5"\nimmediately = "on"\n'
                 for sector in fault_sectors
             ))
-            yield (
-                ["-drive", f"file=blkdebug:{config}:{boot},format=raw,if=ide,werror=report"],
-                ["-hda", str(boot)],
-                lambda: check_disk_image(str(boot), fat, offset),
-            )
+            config_path = str(config).replace(",", ",,")
+            fault_drive = ["-drive", f"file=blkdebug:{config_path}:{path},format=raw,if=ide,werror=report"]
+            yield (fault_drive, drive, verify)
         else:
-            yield (["-hda", str(boot)], None, None)
+            yield (drive, None, verify)
