@@ -30,6 +30,7 @@ endif
 
 MKFS_FAT ?= mkfs.vfat
 PYTHON ?= python3
+HOST_CC ?= cc
 
 CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
 ASFLAGS = --fatal-warnings
@@ -47,7 +48,15 @@ qemu-xm:
 audit64:
 	$(PYTHON) tools/audit64.py
 
-QEMU_TESTS = smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
+.PHONY: blocktests storage-check
+storage-check: blocktests nvmeprobe smoketest filetests diskfaults
+
+blocktests:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/block.c src/drivers/block/block.c -o "$(BUILD_DIR)/tests/block"
+	"$(BUILD_DIR)/tests/block"
+
+QEMU_TESTS = nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.

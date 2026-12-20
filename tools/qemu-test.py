@@ -14,7 +14,7 @@ from net_faults import frame_faults
 from net_test_peer import network_peers
 
 
-def boot(command, mode, marker, disk_options, timeout, extra_markers=()):
+def boot(command, mode, marker, disk_options, timeout, extra_markers=(), *, expected_status=33):
     result = subprocess.run(
         command + ["-append", mode] + disk_options, stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT, timeout=timeout,
@@ -24,7 +24,7 @@ def boot(command, mode, marker, disk_options, timeout, extra_markers=()):
     # isa-debug-exit encodes success (0x10) as (0x10 << 1) | 1.
     lines = result.stdout.splitlines()
     missing = [expected for expected in (marker, *extra_markers) if expected.encode() not in lines]
-    if result.returncode != 33 or missing:
+    if result.returncode != expected_status or missing:
         detail = f", missing {', '.join(missing)}" if missing else ""
         raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}{detail}")
 
@@ -71,7 +71,7 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
+    parser.add_argument("test", choices=("nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
                                          "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
     parser.add_argument("image")
@@ -84,6 +84,7 @@ def main():
     if args.timeout is None:
         args.timeout = 240 if mixed or args.test == "identitytests" else 30
     mode, marker = {
+        "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
         "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
         "diskoutage": ("diskoutage", "ALLTESTS_EXIT status=0"),
@@ -109,6 +110,17 @@ def main():
         "-kernel", args.kernel,
     ]
     try:
+        if args.test == "nvmeprobe":
+            command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
+            # An IDE-only guest must take the explicit missing-controller path.
+            boot(command, mode, "NVME_PCI_MISSING", ["-snapshot", "-hda", args.image],
+                 args.timeout, expected_status=35)
+            # Exercise both QEMU topologies without issuing any NVMe I/O yet.
+            with disk_test_image(args.image, write_faults=True, transport="nvme") as (faults, clean, verify):
+                for options in (clean, faults):
+                    boot(command, mode, marker, options, args.timeout)
+                verify()
+            return 0
         if long_mode:
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "KERNEL_PAGE_FLAGS_OK", "IDT_TSS_OK", "COW_OK", "MEMORY_OK",
@@ -180,6 +192,8 @@ def main():
                               "[PASS] auth/shadow and system executables protected",
                               "[PASS] auth/login, account creation and password changes under real UID/GID"],
         }.get(args.test, [])
+        if args.test in ("smoketest", "filetests", "diskfaults"):
+            checks.append("entire: block=ata")
         if args.test == "alltests" and args.memory >= 160:
             checks.append("[PASS] memory/above-128m")
         with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
@@ -197,7 +211,7 @@ def main():
                 check_disk(recovered=True)
             elif remount:
                 boot(headless, "diskremount", marker, remount, args.timeout,
-                     ["EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
+                     ["entire: block=ata", "EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()
     except subprocess.TimeoutExpired as error:
         sys.stdout.buffer.write(error.stdout or b"")

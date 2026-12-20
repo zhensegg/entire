@@ -30,8 +30,20 @@ def fat_space_info(fat):
         return sector_bytes * bpb[13], struct.unpack("<I", source.read(4))[0]
 
 
+def disk_options(path, transport, options=""):
+    backend = f"file={path},format=raw{options}"
+    if transport == "ata":
+        return ["-drive", backend + ",if=ide"]
+    if transport == "nvme":
+        return ["-drive", backend + ",if=none,id=entire_disk",
+                "-device", "nvme,drive=entire_disk,serial=EntireTest,logical_block_size=512"]
+    raise ValueError(f"unknown disk transport {transport}")
+
+
 @contextmanager
-def disk_test_image(image, write_faults=False, *, slow=False, outage=False):
+def disk_test_image(image, write_faults=False, *, slow=False, outage=False, transport="ata"):
+    if (slow or outage) and transport != "ata":
+        raise ValueError("the timeout tests require the ATA monitor commands")
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
         boot = Path(work) / "entire.img"
         fat = Path(work) / "fat32.img"
@@ -111,7 +123,7 @@ def disk_test_image(image, write_faults=False, *, slow=False, outage=False):
         # Tell QEMU the format explicitly so writable tests and remounts
         # exercise the same disk semantics as the release launcher.
         path = str(boot).replace(",", ",,")
-        drive = ["-drive", f"file={path},format=raw,if=ide"]
+        drive = disk_options(path, transport)
 
         def verify(*, recovered=False):
             check_disk_image(str(boot), fat, offset)
@@ -170,7 +182,7 @@ def disk_test_image(image, write_faults=False, *, slow=False, outage=False):
                 for sector in fault_sectors
             ))
             config_path = str(config).replace(",", ",,")
-            fault_drive = ["-drive", f"file=blkdebug:{config_path}:{path},format=raw,if=ide,werror=report"]
+            fault_drive = disk_options(f"blkdebug:{config_path}:{path}", transport, ",werror=report")
             yield (fault_drive, drive, verify)
         else:
             yield (drive, None, verify)

@@ -90,6 +90,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh identitytests` | Console authentication, account creation, password changes, and protection of the password database. |
 | `./build_macos.sh ttytests` | Keyboard input isolation and Ctrl+C during a foreground pipeline. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
+| `./build_macos.sh storage-check` | [Block layer and NVMe preparation](docs/nvme.md). Checks ATA file I/O, write failures and remounts. NVMe coverage is limited to PCI discovery. |
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
 | `./build_macos.sh slowdisk` | Ext2 and FAT32 writes at eight disk writes per second. Checks pipe progress, wait timeouts and data after shutdown. A second boot forces ATA write and read timeouts, then verifies queued and fresh I/O on the same ring without a reboot. |
 | `./build_macos.sh diskoutage` | Repeated ATA timeouts and persistent read/write errors. Checks two full rings, fork, timer and pipe progress, recovery on the original descriptors, and file integrity. |

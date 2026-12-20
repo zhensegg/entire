@@ -3,6 +3,8 @@
 #include "task.h"
 #include "drivers/vga/vga.h"
 #include "drivers/ata/ata.h"
+#include "drivers/block/block.h"
+#include "drivers/nvme/probe.h"
 #include "drivers/keyboard/keyboard.h"
 #include "drivers/rtc/rtc.h"
 #include "kernel/gfx/fb.h"
@@ -80,7 +82,22 @@ void OSmain(unsigned int magic, unsigned int addr) {
     }
     vga_init();
     if (fb_init()) vga_enable_framebuffer();
-    ata_init();
+    if (has_boot_option(cmdline, "nvmeprobe")) {
+        struct nvme_pci_device controller;
+        int found = nvme_probe(&controller) == 0;
+        serial_write(found ? "NVME_PCI_OK\n" : "NVME_PCI_MISSING\n");
+        outb(0xf4, found ? 0x10 : 0x11);
+        return;
+    }
+    const struct block_device* disk = ata_init();
+    if (block_bind(disk) < 0) {
+        serial_write("entire: cannot bind boot disk\n");
+        outb(0xf4, 0x11);
+        return;
+    }
+    serial_write("entire: block=");
+    serial_write(disk->name);
+    serial_write("\n");
     fs_init();
     keyboard_init();
     irq_register_handler(1, keyboard_handler_main);

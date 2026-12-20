@@ -25,10 +25,6 @@
 #define ATA_SR_IDX               0x02
 #define ATA_SR_ERR               0x01
 
-void ata_init(void);
-int ata_read_sector(unsigned int lba, unsigned char* buffer);
-int ata_read_sectors(unsigned int lba, unsigned char* buffer, unsigned int count);
-int ata_write_sector(unsigned int lba, const unsigned char* buffer);
-int ata_write_sectors(unsigned int lba, const unsigned char* buffer, unsigned int count);
+const struct block_device* ata_init(void);
 
 #endif

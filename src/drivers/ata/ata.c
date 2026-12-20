@@ -1,4 +1,5 @@
 #include "ata.h"
+#include "../block/block.h"
 #include "../pit/pit.h"
 #include "../serial/serial.h"
 #include "../vga/vga.h"
@@ -126,11 +127,7 @@ static int ata_begin(unsigned int lba, unsigned char command) {
     return result;
 }
 
-void ata_init(void) {
-    vga_print("ATA PIO Primary Master initialized.\n");
-}
-
-int ata_read_sector(unsigned int lba, unsigned char* buffer) {
+static int ata_read_sector(unsigned int lba, unsigned char* buffer) {
     if (lba > ATA_LBA28_MAX) return -1;
     if (acquire_ata_lock() < 0) return -1;
     int result = ata_begin(lba, ATA_CMD_READ_PIO);
@@ -146,7 +143,7 @@ int ata_read_sector(unsigned int lba, unsigned char* buffer) {
     return result < 0 ? -1 : 0;
 }
 
-int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
+static int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
     if (lba > ATA_LBA28_MAX) return -1;
     if (acquire_ata_lock() < 0) return -1;
     int result = ata_begin(lba, ATA_CMD_WRITE_PIO);
@@ -163,18 +160,30 @@ int ata_write_sector(unsigned int lba, const unsigned char* buffer) {
     return result < 0 ? -1 : 0;
 }
 
-int ata_read_sectors(unsigned int lba, unsigned char* buffer, unsigned int count) {
+static int ata_read_sectors(uint64_t lba, unsigned char* buffer, unsigned int count) {
     if (count && (lba > ATA_LBA28_MAX || count - 1 > ATA_LBA28_MAX - lba)) return -1;
     for (unsigned int i = 0; i < count; i++) {
-        if (ata_read_sector(lba + i, buffer + i * 512) < 0) return -1;
+        if (ata_read_sector(lba + i, buffer + (size_t)i * BLOCK_SECTOR_SIZE) < 0) return -1;
     }
     return 0;
 }
 
-int ata_write_sectors(unsigned int lba, const unsigned char* buffer, unsigned int count) {
+static int ata_write_sectors(uint64_t lba, const unsigned char* buffer, unsigned int count) {
     if (count && (lba > ATA_LBA28_MAX || count - 1 > ATA_LBA28_MAX - lba)) return -1;
     for (unsigned int i = 0; i < count; i++) {
-        if (ata_write_sector(lba + i, buffer + i * 512) < 0) return -1;
+        if (ata_write_sector(lba + i, buffer + (size_t)i * BLOCK_SECTOR_SIZE) < 0) return -1;
     }
     return 0;
+}
+
+const struct block_device* ata_init(void) {
+    static const struct block_device device = {
+        .name = "ata",
+        .sector_size = BLOCK_SECTOR_SIZE,
+        .sector_limit = ATA_LBA28_MAX + 1ull,
+        .read = ata_read_sectors,
+        .write = ata_write_sectors,
+    };
+    vga_print("ATA PIO Primary Master initialized.\n");
+    return &device;
 }

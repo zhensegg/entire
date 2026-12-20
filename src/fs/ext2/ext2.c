@@ -1,6 +1,6 @@
 #include "ext2.h"
 #include "../../lib/lib.h"
-#include "../../drivers/ata/ata.h"
+#include "../../drivers/block/block.h"
 #include "../../memory/memory.h"
 #include "../../drivers/vga/vga.h"
 #include "../../kernel/task.h"
@@ -17,15 +17,15 @@ static uint32_t num_groups;
 static int ext2_read_block(uint32_t block, uint8_t* buffer) {
     if (block >= sb.s_blocks_count) return -1;
     uint32_t sectors_per_block = block_size / 512;
-    uint32_t lba = block * sectors_per_block;
-    return ata_read_sectors(lba, buffer, sectors_per_block);
+    uint64_t lba = (uint64_t)block * sectors_per_block;
+    return block_read_sectors(lba, buffer, sectors_per_block);
 }
 
 static int ext2_write_block(uint32_t block, const uint8_t* buffer) {
     if (block >= sb.s_blocks_count) return -1;
     uint32_t sectors_per_block = block_size / 512;
-    uint32_t lba = block * sectors_per_block;
-    return ata_write_sectors(lba, buffer, sectors_per_block);
+    uint64_t lba = (uint64_t)block * sectors_per_block;
+    return block_write_sectors(lba, buffer, sectors_per_block);
 }
 
 static int ext2_read_inode(uint32_t inode_num, ext2_inode_t* inode) {
@@ -53,15 +53,15 @@ static int ext2_read_inode(uint32_t inode_num, ext2_inode_t* inode) {
 
 static int ext2_write_superblock(void) {
     unsigned char sectors[1024];
-    if (ata_read_sectors(2, sectors, 2) < 0) return -1;
+    if (block_read_sectors(2, sectors, 2) < 0) return -1;
     memcpy(sectors, &sb, sizeof(sb));
-    return ata_write_sectors(2, sectors, 2);
+    return block_write_sectors(2, sectors, 2);
 }
 
 static int ext2_write_bgd(void) {
     uint32_t bgdt_block = sb.s_first_data_block + 1;
     uint32_t bgdt_sectors = (num_groups * sizeof(ext2_bg_descriptor_t) + 511) / 512;
-    return ata_write_sectors(bgdt_block * (block_size / 512),
+    return block_write_sectors(bgdt_block * (block_size / 512),
                              (const unsigned char*)bgd_table, bgdt_sectors);
 }
 
@@ -79,15 +79,15 @@ static int ext2_write_inode_sync(uint32_t inode_num, ext2_inode_t* inode) {
     
     // The VFS disk lock serializes inode and bitmap read-modify-write
     // operations, including updates to the group counters. Keep interrupts
-    // enabled throughout so the ATA driver and other tasks can use the PIT.
+    // enabled throughout so the disk driver and other tasks can use the PIT.
     unsigned int offset = offset_in_block % 512;
     if (offset + sizeof(*inode) > 512) return -1;
-    unsigned int lba = (inode_table_block + block_index) * (block_size / 512) + offset_in_block / 512;
+    uint64_t lba = ((uint64_t)inode_table_block + block_index) * (block_size / 512) + offset_in_block / 512;
     unsigned char sector[512];
-    int result = ata_read_sector(lba, sector);
+    int result = block_read_sector(lba, sector);
     if (result == 0) {
         memcpy(sector + offset, inode, sizeof(*inode));
-        result = ata_write_sector(lba, sector);
+        result = block_write_sector(lba, sector);
     }
     return result;
 }
@@ -809,7 +809,7 @@ int ext2_is_dir(const char* path) {
 
 int ext2_init(void) {
     unsigned char superblock[1024];
-    if (ata_read_sectors(2, superblock, 2) < 0) return -1;
+    if (block_read_sectors(2, superblock, 2) < 0) return -1;
     memcpy(&sb, superblock, sizeof(sb));
     if (sb.s_magic != EXT2_MAGIC || sb.s_log_block_size > 2 || sb.s_rev_level > 1 ||
         (sb.s_feature_incompat & ~2u) || (sb.s_feature_ro_compat & ~3u)) return -1;
@@ -820,7 +820,7 @@ int ext2_init(void) {
     unsigned int inode_size = sb.s_rev_level ? sb.s_inode_size : 128;
     if (sb.s_first_data_block != (block_size == 1024) ||
         sb.s_blocks_count <= sb.s_first_data_block ||
-        sb.s_blocks_count > (0x10000000u / (block_size / 512)) ||
+        !block_range_valid(0, (uint64_t)sb.s_blocks_count * (block_size / BLOCK_SECTOR_SIZE)) ||
         !blocks_per_group || blocks_per_group > block_size * 8 ||
         !inodes_per_group || inodes_per_group > block_size * 8 ||
         inode_size < sizeof(ext2_inode_t) || inode_size > block_size ||
@@ -830,13 +830,13 @@ int ext2_init(void) {
     num_groups = (data_blocks - 1) / blocks_per_group + 1;
     if ((sb.s_inodes_count - 1) / inodes_per_group >= num_groups) return -1;
 
-    unsigned int table_size = num_groups * sizeof(ext2_bg_descriptor_t);
+    size_t table_size = num_groups * sizeof(ext2_bg_descriptor_t);
     unsigned int sectors = (table_size + 511) / 512;
     unsigned int table_lba = (sb.s_first_data_block + 1) * (block_size / 512);
-    if (table_lba + sectors > sb.s_blocks_count * (block_size / 512)) return -1;
-    ext2_bg_descriptor_t* table = kmalloc(sectors * 512);
+    if (table_lba + sectors > (uint64_t)sb.s_blocks_count * (block_size / 512)) return -1;
+    ext2_bg_descriptor_t* table = kmalloc((size_t)sectors * BLOCK_SECTOR_SIZE);
     if (!table) return -1;
-    if (ata_read_sectors(table_lba, (uint8_t*)table, sectors) < 0) {
+    if (block_read_sectors(table_lba, (uint8_t*)table, sectors) < 0) {
         kfree(table);
         return -1;
     }
