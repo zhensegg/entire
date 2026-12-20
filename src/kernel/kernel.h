@@ -23,18 +23,6 @@
 extern unsigned int kernel_end;
 #define KERNEL_START 0x100000
 
-
-
-#define FS_MAX_FILES 64
-#define FS_MAX_NAME_LENGTH 32
-#define FS_MAX_FILE_SIZE 4096
-#define FS_MAX_DEPTH 4
-
-
-#define SHELL_MAX_INPUT 256
-#define SHELL_HISTORY_SIZE 20
-
-
 static inline unsigned char inb(unsigned short port) {
     unsigned char result;
     asm volatile("inb %1, %0" : "=a"(result) : "Nd"(port));
@@ -55,7 +43,7 @@ static inline void outw(unsigned short port, unsigned short data) {
     asm volatile("outw %0, %1" : : "a"(data), "Nd"(port));
 }
 
-// Save EFLAGS and disable interrupts. Restores the original IF state on
+// Save RFLAGS and disable interrupts. Restores the original IF state on
 // release, so the helpers are safe to nest (unlike bare cli/sti pairs).
 static inline uintptr_t irq_save(void) {
     uintptr_t flags;
@@ -70,7 +58,6 @@ static inline void irq_restore(uintptr_t flags) {
 void pic_remap(void);
 void irq_enable(int irq);
 void irq_disable(int irq);
-void exception_handler_c(unsigned int vector, unsigned int frame_ptr);
 typedef void (*irq_handler_t)(void);
 void irq_register_handler(int irq, irq_handler_t handler);
 void irq_handler_c(unsigned int irq, void* regs);

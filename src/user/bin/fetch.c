@@ -71,11 +71,7 @@ int main(void) {
     row(0, getpwuid(getuid(), &user) == 0 ? user.pw_name : "user");
     print("@entire\n");
     row(1, "OS: ");
-#ifdef __x86_64__
     print("Zhensegg Entire (x86_64)\n");
-#else
-    print("Zhensegg Entire (i686)\n");
-#endif
     row(2, "Kernel: ");
     print("Entire " ENTIRE_VERSION "\n");
     row(3, "Uptime: ");

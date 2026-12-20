@@ -87,7 +87,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="entire-audit-") as workdir:
         build = Path(workdir)
         for locked in (1, 0):
-            subprocess.run(["make", "-s", "ARCH=x86_64", f"BUILD_DIR={build}",
+            subprocess.run(["make", "-s", f"BUILD_DIR={build}",
                             f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
         try:
             console_test(build)
@@ -108,7 +108,7 @@ def main():
                 timeout = 300 if suite in ("identitytests", "stress64") else 120
                 result = subprocess.run(
                     [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
-                     build / image, "--arch", "x86_64", "--memory", str(mib),
+                     build / image, "--memory", str(mib),
                      "--timeout", str(timeout)], cwd=ROOT,
                 )
                 if result.returncode:

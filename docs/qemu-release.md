@@ -37,9 +37,9 @@ Use `exit` to return to the login screen.
   `console.log` in the VM directory. Type `quit` at the monitor to stop QEMU.
   Use the default graphical launch for interactive login.
 
-## Upgrading from i386
+## Moving from v1.0.0
 
-Keep the old `vm/` directory and its matching 32-bit package together.
+Keep the original `vm/` directory with its matching package.
 Back up that VM and transfer user files into a fresh x86-64 installation.
 The new launcher rejects existing VM directories without an x86-64 marker.
-The 32-bit system binaries cannot run under the ELF64 loader.
+The loader accepts only x86-64 ELF executables.

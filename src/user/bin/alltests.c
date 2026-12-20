@@ -557,22 +557,14 @@ static void test_load_user_path(void) {
           "loading a child lost the filename from the caller's heap");
 }
 
-// Invalid syscall pointers are rejected with -1 on x86-64. The i386 ABI
-// terminates the caller with SIGSEGV before returning from these syscalls.
-#ifdef __x86_64__
 #define EXPECT_INVALID(call) exit((call) == -1 ? 0 : 1)
-#define INVALID_STATUS 0
-#else
-#define EXPECT_INVALID(call) do { (call); exit(1); } while (0)
-#define INVALID_STATUS 139
-#endif
 
 static void test_memory_isolation(void) {
     int pid = fork();
     if (pid == 0) {
         EXPECT_INVALID(getcwd((char*)0x00100000u, 32));
     }
-    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/kernel-pointer",
+    check(pid > 0 && wait(pid) == 0, "memory/kernel-pointer",
           "syscall accepted a supervisor address");
 
     pid = fork();
@@ -582,7 +574,7 @@ static void test_memory_isolation(void) {
         heap[PAGE_SIZE - 1] = 'x';
         EXPECT_INVALID(open(heap + PAGE_SIZE - 1));
     }
-    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/cross-page-string",
+    check(pid > 0 && wait(pid) == 0, "memory/cross-page-string",
           "string validation crossed an unmapped page");
 
     pid = fork();
@@ -591,14 +583,14 @@ static void test_memory_isolation(void) {
         if (set_test_break((uintptr_t)heap + PAGE_SIZE) < 0) exit(2);
         EXPECT_INVALID(getcwd(heap + PAGE_SIZE - 1, 2));
     }
-    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/cross-page-buffer",
+    check(pid > 0 && wait(pid) == 0, "memory/cross-page-buffer",
           "syscall accepted a buffer ending in an unmapped page");
 
     pid = fork();
     if (pid == 0) {
         EXPECT_INVALID(getcwd((char*)USER_HEAP_LIMIT, 2 * PAGE_SIZE));
     }
-    check(pid > 0 && wait(pid) == INVALID_STATUS, "memory/guard-pointer",
+    check(pid > 0 && wait(pid) == 0, "memory/guard-pointer",
           "syscall accepted a buffer starting in the stack guard");
 
     pid = fork();
@@ -668,32 +660,12 @@ static void test_large_fork(void) {
     check(isolated, "fork/cow-isolation", "user, read or uring writes modified shared pages");
 }
 
-static int fork_with_null_segments(int* context_ok) {
+static int fork_with_direction_flag(int* context_ok) {
     int pid = 18;
-#ifdef __x86_64__
     uintptr_t flags;
     asm volatile("std; syscall; pushfq; popq %1; cld"
                  : "+a"(pid), "=r"(flags) :: "rcx", "r11", "cc", "memory");
     *context_ok = (flags & (1u << 10)) != 0;
-#else
-    unsigned int flags, segments;
-    // Keep all addressing in registers or on SS until the data segments are
-    // restored. Both fork return paths must preserve the selectors and DF.
-    asm volatile(
-        "xorl %%edx, %%edx\n\t"
-        "movw %%dx, %%ds\n\tmovw %%dx, %%es\n\t"
-        "movw %%dx, %%fs\n\tmovw %%dx, %%gs\n\t"
-        "std\n\tint $0x80\n\tpushfl\n\tpopl %%ecx\n\tcld\n\t"
-        "movw %%ds, %%dx\n\t"
-        "movw %%es, %%bx\n\torw %%bx, %%dx\n\t"
-        "movw %%fs, %%bx\n\torw %%bx, %%dx\n\t"
-        "movw %%gs, %%bx\n\torw %%bx, %%dx\n\t"
-        "movw $0x23, %%bx\n\t"
-        "movw %%bx, %%ds\n\tmovw %%bx, %%es\n\t"
-        "movw %%bx, %%fs\n\tmovw %%bx, %%gs"
-        : "+a"(pid), "=c"(flags), "=d"(segments) :: "ebx", "cc", "memory");
-    *context_ok = (flags & (1u << 10)) && (unsigned short)segments == 0;
-#endif
     return pid;
 }
 
@@ -788,10 +760,10 @@ static void test_cpu_context(void) {
           "UD2 did not terminate the child with SIGILL");
 
     int restored;
-    pid = fork_with_null_segments(&restored);
+    pid = fork_with_direction_flag(&restored);
     if (pid == 0) exit(restored ? 0 : 1);
     int status = pid > 0 ? wait(pid) : -1;
-    check(restored && status == 0, "cpu/segments-df", "fork did not restore both user frames");
+    check(restored && status == 0, "cpu/fork-df", "fork did not preserve DF in both user frames");
 
     const unsigned short parent_control = 0x077f, child_control = 0x0b7f;
     asm volatile("fninit; fldcw %0; fld1" :: "m"(parent_control) : "st");
@@ -904,7 +876,6 @@ static void test_orphan_memory(uintptr_t base, uintptr_t peak) {
 // pointer before switching back to the regular stack.
 static int fork_on_stack_boundary(uintptr_t sp) {
     int pid;
-#ifdef __x86_64__
     asm volatile("xchgq %%rsp, %1\n\t"
                  "syscall\n\t"
                  "movq %%rax, (%%rsp)\n\t"
@@ -912,15 +883,6 @@ static int fork_on_stack_boundary(uintptr_t sp) {
                  "addq $8, %%rsp\n\t"
                  "xchgq %%rsp, %1"
                  : "=a"(pid), "+&r"(sp) : "0"(18) : "rcx", "r11", "cc", "memory");
-#else
-    asm volatile("xchgl %%esp, %1\n\t"
-                 "int $0x80\n\t"
-                 "movl %%eax, (%%esp)\n\t"
-                 "pushl %%eax\n\t"
-                 "addl $4, %%esp\n\t"
-                 "xchgl %%esp, %1"
-                 : "=a"(pid), "+&r"(sp) : "0"(18) : "cc", "memory");
-#endif
     return pid;
 }
 

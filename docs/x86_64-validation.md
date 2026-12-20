@@ -133,9 +133,6 @@ the tested TCG build. No missing exception counts as a pass.
    compiler stack protector. Page guards and non-executable mappings cover
    different properties. Plan stack canaries and a position-independent
    loader separately and validate both in the guest.
-3. Review the separate i386 linker layout before drawing conclusions about
-   that build. The i386 linker reported writable executable LOAD segments
-   during the compatibility run. The ELF64 checks do not cover ELF32.
 
 ## Limits
 
@@ -144,5 +141,4 @@ isolation against arbitrary hostile programs or disk images. The runs used a
 single virtual CPU, a trusted boot path, emulated devices and local
 test peers. Real hardware, SMP, physical power loss and external networks
 remain outside this matrix. FAT32 is tested for data integrity and recovery.
-The Unix ownership checks apply to Ext2. ELF64 permission results apply only
-to the 64-bit build.
+The Unix ownership checks apply to Ext2.

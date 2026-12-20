@@ -1,6 +1,5 @@
 #include "fb.h"
 #include "../kernel.h"
-#include "../gdt.h"
 #include "../../memory/paging.h"
 #include "../../memory/memory.h"
 #include "../../drivers/vga/vga.h"

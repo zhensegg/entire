@@ -2,6 +2,8 @@
 #include "kernel/elf.h"
 #include "lib/lib.h"
 
+enum { PT_LOAD = 1, PT_DYNAMIC = 2, PT_INTERP = 3 };
+
 struct elf_header {
     uint8_t ident[16];
     uint16_t type, machine;

@@ -21,9 +21,9 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in
 
 ## Boot in QEMU
 
-The default target is x86-64. For a prebuilt package, use the guide bundled
-with your [release](https://github.com/zhensegg/entire/releases). The original
-v1.0.0 package targets i386. Keep its VM separate from x86-64 disks.
+Entire requires an x86-64 CPU with NX and SYSCALL/SYSRET support.
+For a prebuilt package, follow the guide bundled with your
+[release](https://github.com/zhensegg/entire/releases).
 
 ### Build from source
 
@@ -47,10 +47,6 @@ before rebuilding.
 
 Use `useradd <name>` to create an account and `passwd` to change your password.
 `exit` ends the console session and returns to the login prompt.
-
-The legacy build is available with `make ARCH=i386 run` or
-`ARCH=i386 ./build_macos.sh run`. It uses the i686 toolchain and the separate
-`build/` directory.
 
 ### Build the QEMU distribution
 

@@ -30,7 +30,7 @@ def main():
     # Never package a development disk, even if it has the expected file name.
     with tempfile.TemporaryDirectory(dir=DIST) as directory:
         work = Path(directory)
-        subprocess.run(["make", "-s", "ARCH=x86_64", "LOCK_ROOT=1",
+        subprocess.run(["make", "-s", "LOCK_ROOT=1",
                         f"BUILD_DIR={work.relative_to(ROOT)}", "all"], cwd=ROOT, check=True)
         archive = work / ARCHIVE
         with tarfile.open(archive, "w:gz") as tar:

@@ -27,9 +27,9 @@ def make_floppy(work):
             or not base <= entry < end <= bss <= (127 << 20)):
         raise ValueError("expected Entire's flat x86-64 Multiboot image")
     sectors = (len(kernel) + 511) // 512
-    subprocess.run([PREFIX + "as", "--32", "--defsym", f"SECTORS={sectors}",
+    subprocess.run([PREFIX + "as", "--64", "--defsym", f"SECTORS={sectors}",
                     ROOT / "tools/xm-boot.S", "-o", "boot.o"], cwd=work, check=True)
-    subprocess.run([PREFIX + "ld", "-m", "elf_i386", "-Ttext", "0x7c00", "--oformat",
+    subprocess.run([PREFIX + "ld", "-m", "elf_x86_64", "-Ttext", "0x7c00", "--oformat",
                     "binary", "boot.o", "-o", "boot.bin"], cwd=work, check=True)
     boot = (work / "boot.bin").read_bytes()
     if len(boot) != 512 or boot[-2:] != b"\x55\xaa":
@@ -122,7 +122,7 @@ def main():
         parser.error("bochs must be on PATH")
     with tempfile.TemporaryDirectory(prefix="entire-xm-") as directory:
         work = Path(directory)
-        subprocess.run(["make", "-s", "ARCH=x86_64", f"BUILD_DIR={work}",
+        subprocess.run(["make", "-s", f"BUILD_DIR={work}",
                         "LOCK_ROOT=1", "all"], cwd=ROOT, check=True)
         if (work / "entire-locked.img").stat().st_size != 64 << 20:
             raise ValueError("Bochs disk geometry requires a 64 MiB image")

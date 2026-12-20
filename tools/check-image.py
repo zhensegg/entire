@@ -57,7 +57,6 @@ def check_elf64(data, name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("arch", choices=("x86_64", "i386"))
     parser.add_argument("image", type=Path)
     parser.add_argument("programs", nargs="+", type=Path)
     parser.add_argument("--locked", action="store_true")
@@ -93,9 +92,8 @@ def main():
             data = installed.read_bytes()
             if data != path.read_bytes():
                 raise ValueError(f"{path.name}: installed binary differs from build")
-            if args.arch == "x86_64":
-                check_elf64(data, path.name)
-    print(f"IMAGE_CHECK_OK {args.arch} {len(names)} programs")
+            check_elf64(data, path.name)
+    print(f"IMAGE_CHECK_OK x86_64 {len(names)} programs")
 
 
 if __name__ == "__main__":

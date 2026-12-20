@@ -3,26 +3,18 @@
 
 ARCH ?= x86_64
 
-ifeq ($(ARCH),i386)
-TARGET_CPU := i686
-DEFAULT_BUILD_DIR := build
-ARCH_CFLAGS := -m32
-ARCH_ASFLAGS := --32
-ELF_EMULATION := elf_i386
-else ifeq ($(ARCH),x86_64)
-TARGET_CPU := x86_64
-DEFAULT_BUILD_DIR := build-x86_64
+ifneq ($(ARCH),x86_64)
+$(error Unsupported ARCH '$(ARCH)'. Entire requires x86_64)
+endif
+
 ARCH_CFLAGS := -m64 -mno-red-zone -fno-pie -fno-stack-protector
 ARCH_ASFLAGS := --64
 ELF_EMULATION := elf_x86_64
-else
-$(error Unsupported ARCH '$(ARCH)'. Use i386 or x86_64)
-endif
 
 ifeq ($(shell uname -s),Darwin)
-CROSS_COMPILE ?= $(TARGET_CPU)-elf-
+CROSS_COMPILE ?= x86_64-elf-
 else
-CROSS_COMPILE ?= $(TARGET_CPU)-linux-gnu-
+CROSS_COMPILE ?= x86_64-linux-gnu-
 endif
 
 # GNU Make already supplies host tool names as defaults.
@@ -41,7 +33,7 @@ PYTHON ?= python3
 
 CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
 ASFLAGS = --fatal-warnings
-BUILD_DIR ?= $(DEFAULT_BUILD_DIR)
+BUILD_DIR ?= build-x86_64
 KERNEL = $(BUILD_DIR)/kernel.bin
 QEMU_FLAGS ?=
 
@@ -69,61 +61,6 @@ IMAGE = $(BUILD_DIR)/entire.img
 endif
 SHELL_ELF = $(BUILD_DIR)/shell.elf
 
-ifeq ($(ARCH),i386)
-LDFLAGS = -T src/kernel/link.ld -Map=$(BUILD_DIR)/kernel.map
-
-# Source files
-KERNEL_C_SRCS = $(filter-out src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c, $(wildcard src/kernel/*.c src/kernel/gfx/*.c src/kernel/net/*.c src/drivers/*/*.c src/memory/*.c src/fs/*.c src/fs/*/*.c src/shell/*.c src/lib/*.c))
-# Object files (in build/)
-KERNEL_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(KERNEL_C_SRCS))
-USER_LIB_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_LIB_SRCS))
-USER_BIN_OBJS = $(patsubst src/%.c, $(BUILD_DIR)/src/%.o, $(USER_BIN_C_SRCS))
-
-ASM_OBJ = $(BUILD_DIR)/src/boot/boot.o
-# Output ELFs
-USER_BIN_ELFS = $(patsubst src/%.c, $(BUILD_DIR)/bin/%.elf, $(USER_BIN_C_SRCS))
-
-$(KERNEL): $(KERNEL_OBJS) $(ASM_OBJ) src/kernel/link.ld
-	$(LD) -m $(ELF_EMULATION) $(LDFLAGS) -o $@ $(KERNEL_OBJS) $(ASM_OBJ)
-
-$(SHELL_ELF): $(BUILD_DIR)/src/user/shell.o $(USER_LIB_OBJS) src/user/user_link.ld
-	$(LD) -m $(ELF_EMULATION) -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
-
-$(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/src/%.o $(USER_LIB_OBJS) src/user/user_link.ld
-	@mkdir -p $(dir $@)
-	$(LD) -m $(ELF_EMULATION) -T src/user/user_link.ld -o $@ $< $(USER_LIB_OBJS)
-
-$(BUILD_DIR)/src/lib/crypto.o: override CFLAGS += -O2
-
--include $(USER_LIB_OBJS:.o=.d) $(USER_BIN_OBJS:.o=.d) $(BUILD_DIR)/src/user/shell.d
-
-run: $(IMAGE)
-	qemu-system-i386 $(QEMU_FLAGS) \
-		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80 \
-		-kernel $(KERNEL) -hda $(IMAGE)
-
-# Boot checks run against snapshots so they cannot modify the disk image.
-$(QEMU_TESTS): $(IMAGE)
-	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --arch i386
-
-debug: $(IMAGE)
-	qemu-system-i386 -s -S $(QEMU_FLAGS) -kernel $(KERNEL) -hda $(IMAGE)
-
-check:
-	@echo "Checking compilation and linkage (-Werror)..."
-	@$(MAKE) clean && $(MAKE) all
-	@echo "Checking for undefined symbols in ELF files..."
-	@for f in $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS); do \
-		if nm $$f | grep -q " U "; then echo "Undefined symbol in $$f"; nm $$f | grep " U "; exit 1; fi; \
-	done
-	@echo "Running Sparse on all C files..."
-	@for file in $(sort $(KERNEL_C_SRCS) $(USER_LIB_SRCS) $(USER_BIN_C_SRCS) src/user/shell.c); do \
-		echo "Checking $$file"; \
-		sparse -m32 -Wbitwise -Wcontext -Wdecl -Werror -Isrc -I$$($(CC) -print-file-name=include) $$file || exit 1; \
-	done
-	@echo "All static checks passed perfectly."
-
-else
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
 KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c \
                 $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/startup.c src/lib/stdio.c
@@ -168,27 +105,21 @@ run debug: $(IMAGE)
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
-	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --arch x86_64
+	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
 
 .PHONY: longmode stress64
 check: longmode smoketest
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 16
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --arch x86_64 --memory 5120
-endif
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --memory 16
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --memory 5120
 
 all: $(IMAGE)
 
 .PHONY: release release-check
-ifeq ($(ARCH),x86_64)
 release:
 	$(PYTHON) tools/release.py
 
 release-check: release
 	$(PYTHON) tools/check-release.py
-else
-release release-check:
-	@echo "The QEMU distribution requires ARCH=x86_64." >&2; exit 1
-endif
 
 .DELETE_ON_ERROR:
 $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py tools/check-image.py Makefile
@@ -229,7 +160,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 	debugfs -w -R 'sif /message.txt mode 0100644' $(IMAGE)
-	$(PYTHON) tools/check-image.py $(ARCH) $(IMAGE) $(SHELL_ELF) $(USER_BIN_ELFS) $(CREDENTIAL_FLAGS)
+	$(PYTHON) tools/check-image.py $(IMAGE) $(SHELL_ELF) $(USER_BIN_ELFS) $(CREDENTIAL_FLAGS)
 
 # Keep kernel C code independent of the FPU/SSE state.
 $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only

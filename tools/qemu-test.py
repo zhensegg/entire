@@ -77,15 +77,12 @@ def main():
                                          "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
     parser.add_argument("image")
-    parser.add_argument("--arch", choices=("i386", "x86_64"), default="x86_64")
     parser.add_argument("--timeout", type=float,
                         help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     args = parser.parse_args()
     long_mode = args.test == "longmode"
     mixed = args.test == "stress64"
-    if mixed and args.arch != "x86_64":
-        parser.error("stress64 requires x86_64")
     if args.timeout is None:
         args.timeout = 240 if mixed or args.test == "identitytests" else 30
     mode, marker = {
@@ -106,7 +103,7 @@ def main():
     network_test = mixed or stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
-        "qemu-system-x86_64" if long_mode else f"qemu-system-{args.arch}",
+        "qemu-system-x86_64",
         "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-kernel", args.kernel,

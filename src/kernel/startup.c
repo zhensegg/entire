@@ -32,12 +32,8 @@ static void finish_qemu_test(int status) {
 }
 
 void start_userspace(const char* cmdline) {
-#ifdef __x86_64__
     int longmode = has_boot_option(cmdline, "longmode");
     int mixed = has_boot_option(cmdline, "stress64");
-#else
-    int longmode = 0, mixed = 0;
-#endif
     int disk_remount = has_boot_option(cmdline, "diskremount");
     int disk_faults = has_boot_option(cmdline, "diskfaults");
     int identity_suite = has_boot_option(cmdline, "identitytests");
