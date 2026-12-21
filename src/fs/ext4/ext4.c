@@ -5,14 +5,15 @@
 #include "lib/lib.h"
 
 enum { HAS_JOURNAL = 4, FILETYPE = 2, EXTENT_FEATURE = 64, FIRST_INODE = 11,
-       SEARCH = 1, MODIFY = 2, VIEW = 4, WRITE_BATCH = 64 * 1024 };
+       SEARCH = 1, MODIFY = 2, VIEW = 4, REPLACE_LIMIT = 64 * 1024 };
 
 // Only immutable geometry is cached. All mutable counts live in staged
 // blocks, so discarding an operation also rolls back bitmap accounting.
+unsigned ext4_block_size;
 static uint32_t blocks, inodes, groups, bpg, ipg, inode_size, table_blocks;
-static group_t layout[EXT4_BLOCK / sizeof(group_t)];
-static uint32_t scratch[EXT4_BLOCK / 4], inode_buffer[EXT4_BLOCK / 4];
-static uint8_t directory[EXT4_BLOCK];
+static group_t layout[EXT4_MAX_BLOCK / sizeof(group_t)];
+static uint32_t scratch[EXT4_MAX_BLOCK / 4], inode_buffer[EXT4_MAX_BLOCK / 4];
+static uint8_t directory[EXT4_MAX_BLOCK];
 
 static int inode_location(uint32_t number, uint32_t* block, unsigned* offset) {
     if (!number || number > inodes) return -1;
@@ -48,19 +49,23 @@ static int store_inode(uint32_t number, const inode_t* inode, int reset) {
     return 0;
 }
 
+static unsigned block_group(unsigned block) {
+    return (block - EXT4_FIRST) / bpg;
+}
+
 int ext4_data_range(uint32_t block, unsigned length) {
     // Checking only the endpoints would allow an extent to span the
     // journal or the next group's bitmap and inode table.
-    return !jbd_reserved(block, length) && block / bpg == (block + length - 1) / bpg &&
-           block >= layout[block / bpg].bg_inode_table + table_blocks;
+    return !jbd_reserved(block, length) && block_group(block) == block_group(block + length - 1) &&
+           block >= layout[block_group(block)].bg_inode_table + table_blocks;
 }
 
 static uint32_t allocate(int inode, int dir) {
     uint32_t stride = inode ? ipg : bpg;
-    group_t* table = jbd_edit(1);
-    uint8_t* first = jbd_edit(0);
+    group_t* table = jbd_edit(EXT4_FIRST + 1);
+    uint8_t* first = jbd_edit(EXT4_FIRST);
     if (!table || !first) return 0;
-    super_t* sb = (void*)(first + 1024);
+    super_t* sb = (void*)(first + EXT4_SB_OFFSET);
     if (!inode && current_task->euid && sb->s_free_blocks_count <= sb->s_r_blocks_count)
         return 0;
     for (unsigned i = 0; i < groups; i++) {
@@ -73,7 +78,7 @@ static uint32_t allocate(int inode, int dir) {
             if (!available) continue;
             unsigned bit = byte * 8 + __builtin_ctz(available);
             if (bit >= stride) return 0;
-            uint32_t value = i * stride + bit + inode;
+            uint32_t value = i * stride + bit + (inode ? 1 : EXT4_FIRST);
             if (inode) {
                 if (value < FIRST_INODE || value > inodes || !sb->s_free_inodes_count) return 0;
                 g->bg_free_inodes_count--;
@@ -97,12 +102,13 @@ uint32_t ext4_allocate(void) { return allocate(0, 0); }
 static int release(uint32_t value, int inode, int dir) {
     if (inode ? (value < FIRST_INODE || value > inodes) : !ext4_data_range(value, 1)) return -1;
     uint32_t stride = inode ? ipg : bpg;
-    uint32_t bit = (value - inode) % stride;
-    group_t* table = jbd_edit(1);
-    uint8_t* first = jbd_edit(0);
+    uint32_t index = value - (inode ? 1 : EXT4_FIRST);
+    uint32_t bit = index % stride;
+    group_t* table = jbd_edit(EXT4_FIRST + 1);
+    uint8_t* first = jbd_edit(EXT4_FIRST);
     if (!table || !first) return -1;
-    super_t* sb = (void*)(first + 1024);
-    group_t* g = &table[(value - inode) / stride];
+    super_t* sb = (void*)(first + EXT4_SB_OFFSET);
+    group_t* g = &table[index / stride];
     uint8_t* map = jbd_edit(inode ? g->bg_inode_bitmap : g->bg_block_bitmap);
     if (!map || !(map[bit / 8] & (1u << (bit % 8)))) return -1;
     map[bit / 8] &= ~(1u << (bit % 8));
@@ -249,9 +255,9 @@ static int write_batch(const char* path, const char* data, unsigned size, unsign
         int fresh = !block;
         if (fresh) block = ext4_insert_block(index);
         if (!block) return -1;
-        uint8_t* buf = jbd_edit(block);
+        uint8_t* buf = fresh || n == EXT4_BLOCK ? jbd_overwrite(block) : jbd_edit(block);
         if (!buf) return -1;
-        if (fresh) memset(buf, 0, EXT4_BLOCK);
+        if (fresh && n != EXT4_BLOCK) memset(buf, 0, EXT4_BLOCK);
         memcpy(buf + within, data + done, n);
         offset += n;
         done += n;
@@ -266,7 +272,7 @@ static int write_file(const char* path, const char* data, size_t size, unsigned 
     unsigned done = 0;
     while (done < size) {
         unsigned n = size - done;
-        if (n > WRITE_BATCH) n = WRITE_BATCH;
+        if (n > jbd_write_limit()) n = jbd_write_limit();
         int rc = jbd_finish(write_batch(path, data + done, n, offset + done, NULL, 0));
         if (rc < 0) return done ? (int)done : -1;
         done += n;
@@ -276,7 +282,7 @@ static int write_file(const char* path, const char* data, size_t size, unsigned 
 
 static int ext4_replace(const char* path, const char* expected, unsigned old_size,
                         const char* data, unsigned size) {
-    if (current_task->euid || size > WRITE_BATCH || old_size > WRITE_BATCH) return -1;
+    if (current_task->euid || size > REPLACE_LIMIT || old_size > REPLACE_LIMIT) return -1;
     return jbd_finish(write_batch(path, data, size, 0, old_size ? expected : "", old_size)) < 0 ? -1 : 0;
 }
 
@@ -317,7 +323,7 @@ static int link_child(inode_t* parent, const char* name, unsigned number, int di
     }
     if (parent->i_size > __INT_MAX__ - EXT4_BLOCK) return -1;
     uint32_t block = ext4_insert_block(pages);
-    uint8_t* buf = block ? jbd_edit(block) : NULL;
+    uint8_t* buf = block ? jbd_overwrite(block) : NULL;
     if (!buf) return -1;
     record(buf, EXT4_BLOCK, name, number, dir);
     parent->i_size += EXT4_BLOCK;
@@ -349,7 +355,7 @@ static int create(const char* path, int dir) {
     if (dir) {
         if (ext4_load_map(&child) < 0) return -1;
         uint32_t block = ext4_insert_block(0);
-        uint8_t* buf = block ? jbd_edit(block) : NULL;
+        uint8_t* buf = block ? jbd_overwrite(block) : NULL;
         if (!buf || ext4_save_map(&child) < 0) return -1;
         record(buf, 12, ".", number, 1);
         record(buf + 12, EXT4_BLOCK - 12, "..", p, 1);
@@ -508,62 +514,113 @@ static int geometry(struct journal_location* log) {
     if (block_read_sectors(2, (void*)scratch, 2) < 0) return -1;
     const super_t* sb = (void*)scratch;
     if (sb->s_magic != EXT2_MAGIC || sb->s_state != 1 || sb->s_rev_level != 1 ||
-        sb->s_log_block_size != 2 || sb->s_log_frag_size != 2 || sb->s_first_data_block ||
+        sb->s_log_block_size > 2 || sb->s_log_frag_size != sb->s_log_block_size ||
         sb->s_feature_compat != HAS_JOURNAL || sb->s_first_ino != FIRST_INODE ||
         (sb->s_feature_incompat & ~EXT4_RECOVER) != (FILETYPE | EXTENT_FEATURE) ||
         (sb->s_feature_ro_compat & ~3u) ||
         scratch[224 / 4] != 8 || scratch[228 / 4] || scratch[232 / 4]) return -1;
     int dirty = !!(sb->s_feature_incompat & EXT4_RECOVER);
     memcpy(log->uuid, sb->s_uuid, 16);
+    ext4_block_size = 1024u << sb->s_log_block_size;
     blocks = sb->s_blocks_count;
     inodes = sb->s_inodes_count;
     bpg = sb->s_blocks_per_group;
     ipg = sb->s_inodes_per_group;
     inode_size = sb->s_inode_size;
-    if (!blocks || !block_range_valid(0, (uint64_t)blocks * 8) ||
-        !bpg || bpg > 32768 || bpg != sb->s_frags_per_group || ipg < FIRST_INODE ||
-        ipg > 32768 || (inode_size != 128 && inode_size != 256)) return -1;
-    groups = (blocks - 1) / bpg + 1;
-    if (groups > sizeof(layout) / sizeof(*layout) || inodes != groups * ipg ||
-        block_read_sectors(8, (void*)layout, 8) < 0) return -1;
+    unsigned sectors = EXT4_BLOCK / 512;
+    if (sb->s_first_data_block != EXT4_FIRST || blocks <= EXT4_FIRST ||
+        !block_range_valid(0, (uint64_t)blocks * sectors) ||
+        !bpg || bpg > EXT4_BLOCK * 8 || bpg != sb->s_frags_per_group || ipg < FIRST_INODE ||
+        ipg > EXT4_BLOCK * 8 || (inode_size != 128 && inode_size != 256)) return -1;
+    groups = (blocks - EXT4_FIRST - 1) / bpg + 1;
+    if (groups > EXT4_BLOCK / sizeof(*layout) || inodes != groups * ipg ||
+        block_read_sectors((EXT4_FIRST + 1) * sectors, (void*)layout, sectors) < 0) return -1;
     table_blocks = (ipg * inode_size + EXT4_BLOCK - 1) / EXT4_BLOCK;
     for (unsigned i = 0; i < groups; i++) {
         const group_t* g = &layout[i];
-        unsigned end = i + 1 == groups ? blocks : (i + 1) * bpg;
+        unsigned end = i + 1 == groups ? blocks : EXT4_FIRST + (i + 1) * bpg;
         int backup = !(sb->s_feature_ro_compat & 1) || i < 2 ||
                      power_of(i, 3) || power_of(i, 5) || power_of(i, 7);
-        if (g->bg_block_bitmap < i * bpg + (backup ? 2 : 0) ||
+        if (g->bg_block_bitmap < EXT4_FIRST + i * bpg + (backup ? 2 : 0) ||
             g->bg_inode_bitmap <= g->bg_block_bitmap || g->bg_inode_table <= g->bg_inode_bitmap ||
             g->bg_inode_table >= end || table_blocks > end - g->bg_inode_table) return -1;
     }
     uint32_t block, offset;
     if (inode_location(8, &block, &offset) < 0 ||
-        block_read_sectors((uint64_t)block * 8, (void*)inode_buffer, 8) < 0) return -1;
+        block_read_sectors((uint64_t)block * sectors, (void*)inode_buffer, sectors) < 0) return -1;
     const inode_t* journal = (const void*)((uint8_t*)inode_buffer + offset);
     const struct extent_header* h = (const void*)journal->i_block;
     const struct extent* e = (const void*)(h + 1);
     if (journal->i_flags != EXTENTS || (journal->i_mode & EXT2_S_IFMT) != EXT2_S_IFREG ||
         journal->i_dir_acl || h->magic != EXTENT_MAGIC || h->count != 1 || h->depth ||
         h->capacity != 4 || e->logical || e->high || !e->length || e->length > 32768 ||
-        e->length * EXT4_BLOCK != journal->i_size || e->physical >= blocks ||
+        e->length * EXT4_BLOCK != journal->i_size || e->physical < EXT4_FIRST || e->physical >= blocks ||
         e->length > blocks - e->physical ||
-        e->physical / bpg != (e->physical + e->length - 1) / bpg ||
-        e->physical < layout[e->physical / bpg].bg_inode_table + table_blocks) return -1;
+        block_group(e->physical) != block_group(e->physical + e->length - 1) ||
+        e->physical < layout[block_group(e->physical)].bg_inode_table + table_blocks) return -1;
     log->first = e->physical;
     log->length = e->length;
     return dirty;
 }
 
-int ext4_init(void) {
-    struct journal_location log, after;
-    int dirty = geometry(&log);
-    uint32_t total = blocks;
-    if (dirty < 0 || jbd_mount(blocks, log.first, log.length, log.uuid, dirty) < 0) return -1;
-    if (dirty && (geometry(&after) != 0 || blocks != total || memcmp(&log, &after, sizeof(log))))
-        return -1;
+static int marked(const uint8_t* bitmap, unsigned bit) {
+    return !!(bitmap[bit / 8] & (1u << (bit % 8)));
+}
+
+// Geometry left the raw superblock and journal inode table in scratch
+// and inode_buffer. The staged view may change counters, never their
+// immutable geometry or the location of the journal itself.
+static int consistent_volume(const struct journal_location* log) {
+    uint32_t block, offset;
+    if (inode_location(8, &block, &offset) < 0 || jbd_read(block, directory) < 0 ||
+        memcmp(directory + offset, (uint8_t*)inode_buffer + offset, inode_size) ||
+        jbd_read(EXT4_FIRST, directory) < 0) return 0;
+    const super_t* sb = (const void*)(directory + EXT4_SB_OFFSET);
+    // Only the two 32-bit free counters (bytes 12..19) are mutable here.
+    if (memcmp(sb, scratch, 12) || memcmp((const uint8_t*)sb + 20,
+                                         (uint8_t*)scratch + 20, 1024 - 20)) return 0;
+    unsigned free_blocks = sb->s_free_blocks_count, free_inodes = sb->s_free_inodes_count;
+    if (jbd_read(EXT4_FIRST + 1, directory) < 0) return 0;
+    const group_t* table = (const void*)directory;
+    uint8_t* bitmap = (void*)scratch;
+    for (unsigned i = 0; i < groups; i++) {
+        const group_t* g = &table[i];
+        if (memcmp(g, &layout[i], offsetof(group_t, bg_free_blocks_count)) ||
+            g->bg_free_blocks_count > free_blocks || g->bg_free_inodes_count > free_inodes ||
+            jbd_read(g->bg_block_bitmap, bitmap) < 0) return 0;
+        unsigned start = EXT4_FIRST + i * bpg;
+        unsigned n = blocks - start < bpg ? blocks - start : bpg;
+        unsigned unused = 0;
+        for (unsigned j = 0; j < n; j++) {
+            if (marked(bitmap, j)) continue;
+            unsigned address = start + j;
+            if (address < g->bg_inode_table + table_blocks ||
+                (address >= log->first && address < log->first + log->length)) return 0;
+            unused++;
+        }
+        if (unused != g->bg_free_blocks_count || jbd_read(g->bg_inode_bitmap, bitmap) < 0)
+            return 0;
+        unused = 0;
+        for (unsigned j = 0; j < ipg; j++) {
+            if (marked(bitmap, j)) continue;
+            if (!i && j + 1 < FIRST_INODE) return 0;
+            unused++;
+        }
+        if (unused != g->bg_free_inodes_count || g->bg_used_dirs_count > ipg - unused)
+            return 0;
+        free_blocks -= g->bg_free_blocks_count;
+        free_inodes -= g->bg_free_inodes_count;
+    }
     inode_t root;
-    if (read_inode(2, &root) < 0 || !is_dir(&root) || ext4_load_map(&root) < 0) return -1;
-    if (!ext4_lookup_block(0)) return -1;
+    return !free_blocks && !free_inodes && read_inode(2, &root) == 0 && is_dir(&root) &&
+           ext4_load_map(&root) == 0 && ext4_data_range(ext4_lookup_block(0), 1);
+}
+
+int ext4_init(void) {
+    struct journal_location log;
+    int dirty = geometry(&log);
+    if (dirty < 0 || jbd_mount(blocks, log.first, log.length, log.uuid, dirty) < 0) return -1;
+    if (jbd_complete_mount(dirty, consistent_volume(&log)) < 0) return -1;
     serial_write("entire: root=ext4 data=journal\n");
     return 0;
 }

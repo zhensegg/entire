@@ -5,8 +5,10 @@
 #include "drivers/block/block.h"
 #include "fs/fs.h"
 #include "lib/lib.h"
+#include "memory/memory.h"
+#include "fs/ext4/jbd2.h"
 
-static unsigned cut, fail, writes, commit;
+static unsigned cut, fail, writes, commit, partial, commits;
 static char data[8192 + 19], buffer[sizeof(data)];
 
 extern void __real_OSmain(unsigned magic, unsigned addr);
@@ -23,6 +25,7 @@ void __wrap_OSmain(unsigned magic, unsigned addr) {
             while (*args >= '0' && *args <= '9') cut = 10 * cut + *args++ - '0';
             break;
         }
+        partial = has_boot_option((const void*)(uintptr_t)info->cmdline, "partial");
         fail = has_boot_option((const void*)(uintptr_t)info->cmdline, "fail");
     }
     __real_OSmain(magic, addr);
@@ -31,9 +34,16 @@ void __wrap_OSmain(unsigned magic, unsigned addr) {
 int __wrap_block_write_sectors(uint64_t lba, const uint8_t* buf, uint32_t count) {
     writes++;
     if (fail && writes == cut) return -1;
+    if (partial && writes == cut) {
+        if (count < 2) return -1;
+        count /= 2;
+    }
     int result = __real_block_write_sectors(lba, buf, count);
     if (result < 0) return result;
-    if (count == 1 && !memcmp(buf, "\xc0\x3b\x39\x98\0\0\0\2", 8)) commit = writes;
+    if (count == 1 && !memcmp(buf, "\xc0\x3b\x39\x98\0\0\0\2", 8)) {
+        commit = writes;
+        commits++;
+    }
     if (writes == cut) {
         serial_write("EXT4_POWER_CUT\n");
         outb(0xf4, 0x12);
@@ -59,7 +69,37 @@ static int sparse(void) {
     return 0;
 }
 
+static int large_write(void) {
+    unsigned size = jbd_write_limit();
+    unsigned npages = (size + 4095) / 4096;
+    char* bytes = pmm_alloc_pages(npages);
+    if (!bytes) return -1;
+    for (unsigned i = 0; i < size; i++) bytes[i] = i * 37 + 13;
+    for (unsigned i = 0; i < size; i += EXT4_BLOCK)
+        memcpy(bytes + i, "\xc0\x3b\x39\x98", 4);
+    int fd = fs_open("/journal.bin");
+    int rc = fd < 0 ? -1 : fs_write(fd, bytes, size);
+    for (unsigned i = 0; i < npages; i++) pmm_free_page(bytes + i * 4096);
+    return rc == (int)size && commits == 1 && !fs_close(fd) ? 0 : -1;
+}
+
+static int split_tree(void) {
+    int fd = fs_open("/tree");
+    if (fd < 0) return -1;
+    for (unsigned i = 0; i < 12; i++) {
+        if (fs_seek(fd, i * 8192) || fs_write(fd, "Z", 1) != 1) return -1;
+    }
+    for (unsigned i = 0; i < 1356; i++) {
+        if (fs_seek(fd, i * 8192 + 4096) || fs_read(fd, buffer, 1) != 1 || buffer[0] != 'A')
+            return -1;
+    }
+    return fs_close(fd);
+}
+
 static int run(const char* args) {
+    if (has_boot_option(args, "large")) return large_write();
+    if (has_boot_option(args, "split")) return split_tree();
+    if (has_boot_option(args, "unlink")) return fs_delete("/tree");
     if (has_boot_option(args, "mount")) return 0;
     if (has_boot_option(args, "sparse")) return sparse();
     if (has_boot_option(args, "remove"))
@@ -71,7 +111,11 @@ static int run(const char* args) {
     int fd = fs_open("/journal.bin");
     if (fd < 0) return -1;
     int rc = fs_write(fd, data, sizeof(data));
-    if (fail) return rc >= 0 || fs_open("/journal.bin") >= 0 || (cut && writes != cut);
+    if (fail) {
+        if (rc >= 0 || (cut && writes != cut)) return -1;
+        if (cut == 1) return fs_read(fd, buffer, sizeof(buffer)) != 4096;
+        return fs_open("/journal.bin") >= 0;
+    }
     if (has_boot_option(args, "full")) {
         // The first allocation succeeded in memory but the second failed.
         // Abort all changes, including the overwrite of the first page.

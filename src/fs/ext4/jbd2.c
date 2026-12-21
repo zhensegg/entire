@@ -4,13 +4,16 @@
 #include "memory/memory.h"
 #include "lib/lib.h"
 
-// Full data journaling, one outstanding transaction and one descriptor.
+// Full data journaling with one outstanding transaction and a bounded log.
 // Checkpoint before reusing the log, so no transaction needs revocations.
 enum {
     MAGIC = 0xc03b3998u, DESCRIPTOR = 1, COMMIT = 2, SUPER_V2 = 4,
     ESCAPE = 1, SAME_UUID = 2, LAST = 8, CSUM_V3 = 16, CRC32C = 4,
-    MAX_BLOCKS = 64, SECTORS = EXT4_BLOCK / BLOCK_SECTOR_SIZE
+    MAX_BLOCKS = 256, METADATA_RESERVE = 32
 };
+
+#define SECTORS (EXT4_BLOCK / BLOCK_SECTOR_SIZE)
+#define RECOVER_WORD ((EXT4_SB_OFFSET + 96) / 4)
 
 struct header { uint32_t magic, type, sequence; };
 struct tag { uint32_t home, flags, high, checksum; };
@@ -25,14 +28,26 @@ struct journal_super {
 };
 _Static_assert(sizeof(struct journal_super) == 1024, "JBD2 superblock");
 _Static_assert(offsetof(struct journal_super, checksum) == 0xfc, "JBD2 checksum");
-_Static_assert(12 + MAX_BLOCKS * sizeof(struct tag) + 16 + 4 <= EXT4_BLOCK, "descriptor capacity");
+// Each descriptor has a 12-byte header, one UUID and a 4-byte tail.
+static unsigned tags_per_descriptor(void) {
+    return (EXT4_BLOCK - 32) / sizeof(struct tag);
+}
+
+static unsigned capacity;
+
+unsigned jbd_write_limit(void) {
+    // Includes slack for an unaligned write, sparse tail, tree splits,
+    // inode, bitmaps, group table and superblock.
+    return (capacity - METADATA_RESERVE) * EXT4_BLOCK;
+}
 
 static struct journal_super js;
 static uint32_t base, limit, total, seed;
 static struct { uint32_t home; uint8_t* bytes; } tx[MAX_BLOCKS];
 static unsigned count;
-static int offline;
-static uint32_t descriptor[EXT4_BLOCK / 4], commit[EXT4_BLOCK / 4];
+static int offline, pending_marker;
+static int mark_recovery(int dirty);
+static uint32_t descriptor[EXT4_MAX_BLOCK / 4], commit[EXT4_MAX_BLOCK / 4];
 static uint32_t crc_table[256];
 
 static uint32_t be(uint32_t x) { return __builtin_bswap32(x); }
@@ -52,7 +67,7 @@ static int write_raw(uint32_t block, const void* data) {
 }
 
 int jbd_reserved(uint32_t block, uint32_t length) {
-    return !length || block >= total || length > total - block ||
+    return !length || block < EXT4_FIRST || block >= total || length > total - block ||
            (block < limit && block + length > base);
 }
 
@@ -64,6 +79,13 @@ static uint8_t* staged(uint32_t block) {
 
 int jbd_read(uint32_t block, void* buffer) {
     if (offline || jbd_reserved(block, 1)) return -1;
+    // The device drains a timed-out command before the next read. If
+    // publication stopped at its very first sector, no journal entry or
+    // home block could have been written. Reconcile only that marker.
+    if (pending_marker) {
+        if (mark_recovery(0) < 0) return -1;
+        pending_marker = 0;
+    }
     uint8_t* bytes = staged(block);
     if (!bytes) return read_raw(block, buffer);
     memcpy(buffer, bytes, EXT4_BLOCK);
@@ -71,7 +93,7 @@ int jbd_read(uint32_t block, void* buffer) {
 }
 
 static uint8_t* reserve(uint32_t block) {
-    if (count == MAX_BLOCKS || jbd_reserved(block, 1)) return NULL;
+    if (count == capacity || jbd_reserved(block, 1)) return NULL;
     uint8_t* bytes = pmm_alloc_page();
     if (!bytes) return NULL;
     tx[count].home = block;
@@ -88,6 +110,14 @@ void* jbd_edit(uint32_t block) {
     return bytes;
 }
 
+// Caller supplies the entire block. In particular a newly allocated page
+// never needs a read of the previous owner's contents.
+void* jbd_overwrite(uint32_t block) {
+    if (offline) return NULL;
+    uint8_t* bytes = staged(block);
+    return bytes ? bytes : reserve(block);
+}
+
 static void discard(void) {
     while (count) pmm_free_page(tx[--count].bytes);
 }
@@ -98,6 +128,7 @@ static void discard(void) {
 static int mark_recovery(int dirty) {
     uint32_t sector[128];
     if (block_read_sector(2, (uint8_t*)sector) < 0) return -1;
+    if (!dirty && !(sector[24] & EXT4_RECOVER)) return 0;
     if (dirty) sector[24] |= EXT4_RECOVER;
     else sector[24] &= ~EXT4_RECOVER;
     return block_write_sector(2, (uint8_t*)sector);
@@ -125,37 +156,64 @@ static struct tag* tag_at(unsigned i) {
     return (struct tag*)((uint8_t*)descriptor + 12 + i * sizeof(struct tag) + (i ? 16 : 0));
 }
 
-static int publish(void) {
-    memset(descriptor, 0, sizeof(descriptor));
+// Pack adjacent journal payloads into a single device write and flush.
+// The final commit always has its own persistence barrier. The original
+// staged pages remain unchanged for checkpoint, including escaped data.
+static uint32_t payload[32 * 1024 / 4];
+
+static int write_descriptor(unsigned pos, unsigned first, unsigned n, uint32_t data_seed) {
+    memset(descriptor, 0, EXT4_BLOCK);
     descriptor[0] = be(MAGIC);
     descriptor[1] = be(DESCRIPTOR);
     descriptor[2] = js.sequence;
     memcpy(tag_at(0) + 1, js.uuid, 16);
-    uint32_t data_seed = crc(seed, &js.sequence, 4);
-    uint32_t end = base + 2 + count;
-
-    // Invalidate the previous commit and terminate the next scan before
-    // publishing s_start. A crash during preparation leaves an empty log.
-    memset(commit, 0, sizeof(commit));
-    if (mark_recovery(1) < 0 || write_raw(end, commit) < 0 ||
-        write_raw(end + 1, commit) < 0) return -1;
-    for (unsigned i = 0; i < count; i++) {
-        uint32_t* words = (void*)tx[i].bytes;
-        if (!tx[i].home) words[256 + 24] |= EXT4_RECOVER;
+    unsigned buffered = 0;
+    for (unsigned i = 0; i < n; i++) {
+        unsigned index = first + i;
+        uint32_t* words = payload + buffered * (EXT4_BLOCK / 4);
+        if (tx[index].home == EXT4_FIRST)
+            ((uint32_t*)tx[index].bytes)[RECOVER_WORD] |= EXT4_RECOVER;
+        memcpy(words, tx[index].bytes, EXT4_BLOCK);
         unsigned flags = i ? SAME_UUID : 0;
-        if (i + 1 == count) flags |= LAST;
-        uint32_t first = words[0];
-        if (first == be(MAGIC)) {
+        if (i + 1 == n) flags |= LAST;
+        if (words[0] == be(MAGIC)) {
             flags |= ESCAPE;
             words[0] = 0;
         }
-        *tag_at(i) = (struct tag){be(tx[i].home), be(flags), 0,
+        *tag_at(i) = (struct tag){be(tx[index].home), be(flags), 0,
                                   be(crc(data_seed, words, EXT4_BLOCK))};
-        if (write_raw(base + 2 + i, words) < 0) return -1;
-        words[0] = first;
+        buffered++;
+        if (buffered * EXT4_BLOCK == sizeof(payload) || i + 1 == n) {
+            uint32_t start = pos + 2 + i - buffered;
+            if (block_write_sectors((uint64_t)start * SECTORS, (const void*)payload,
+                                    buffered * SECTORS) < 0) return -1;
+            buffered = 0;
+        }
     }
     descriptor[EXT4_BLOCK / 4 - 1] = be(crc(seed, descriptor, EXT4_BLOCK));
-    if (write_raw(base + 1, descriptor) < 0 || log_position(1) < 0) return -1;
+    return write_raw(pos, descriptor);
+}
+
+static int publish(void) {
+    unsigned tags = tags_per_descriptor();
+    uint32_t end = base + 1 + count + (count + tags - 1) / tags;
+    if (end + 1 >= limit) return -1;
+    // Never expose an old commit or a stale next transaction to replay.
+    memset(commit, 0, EXT4_BLOCK);
+    if (mark_recovery(1) < 0) {
+        pending_marker = 1;
+        return -1;
+    }
+    if (write_raw(end, commit) < 0 || write_raw(end + 1, commit) < 0) return -1;
+    uint32_t data_seed = crc(seed, &js.sequence, 4);
+    unsigned pos = base + 1;
+    for (unsigned i = 0; i < count; i += tags) {
+        unsigned n = count - i;
+        if (n > tags) n = tags;
+        if (write_descriptor(pos, i, n, data_seed) < 0) return -1;
+        pos += 1 + n;
+    }
+    if (log_position(1) < 0) return -1;
 
     // The remainder of the commit block was zeroed and flushed above.
     commit[0] = be(MAGIC);
@@ -170,8 +228,10 @@ int jbd_finish(int result) {
     if (result >= 0 && count && publish() < 0) {
         // A timed-out command may still complete. Never overwrite evidence
         // or serve a partially checkpointed image from this mount.
-        offline = 1;
-        serial_write("ext4: journal I/O failed, remount required\n");
+        offline = !pending_marker;
+        result = -1;
+        serial_write(offline ? "ext4: journal I/O failed, remount required\n" :
+                               "ext4: journal I/O failed before publication\n");
     }
     discard();
     return offline ? -1 : result;
@@ -183,55 +243,71 @@ static int valid_checksum(uint32_t* block, unsigned index) {
     return saved == be(crc(seed, block, EXT4_BLOCK));
 }
 
-static int replay(void) {
-    if (js.start != be(1) || js.incompat != be(CSUM_V3) ||
-        read_raw(base + 1, descriptor) < 0 || descriptor[0] != be(MAGIC) ||
-        descriptor[1] != be(DESCRIPTOR) || descriptor[2] != js.sequence ||
-        !valid_checksum(descriptor, EXT4_BLOCK / 4 - 1) ||
+static int read_descriptor(unsigned pos, uint32_t data_seed) {
+    if (descriptor[2] != js.sequence || !valid_checksum(descriptor, EXT4_BLOCK / 4 - 1) ||
         memcmp(tag_at(0) + 1, js.uuid, 16)) return -1;
-
-    unsigned n = 0;
-    do {
-        if (n == MAX_BLOCKS) return -1;
-        struct tag* tag = tag_at(n);
-        unsigned flags = be(tag->flags);
-        if (tag->high || (flags & ~(ESCAPE | LAST | SAME_UUID)) ||
-            !!(flags & SAME_UUID) != !!n) return -1;
-        n++;
-    } while (!(be(tag_at(n - 1)->flags) & LAST));
-
-    if (read_raw(base + 2 + n, commit) < 0) return -1;
-    if (!commit[0]) {
-        for (unsigned i = 1; i < EXT4_BLOCK / 4; i++) if (commit[i]) return -1;
-        serial_write("ext4: discarded incomplete transaction\n");
-        return checkpoint();
-    }
-    if (commit[0] != be(MAGIC) || commit[1] != be(COMMIT) ||
-        commit[2] != js.sequence || !valid_checksum(commit, 4)) return -1;
-    // Refuse a foreign multi-transaction log before applying any home block.
-    if (read_raw(base + 3 + n, commit) < 0 || commit[0] == be(MAGIC)) return -1;
-    uint32_t data_seed = crc(seed, &js.sequence, 4);
-    for (unsigned i = 0; i < n; i++) {
+    for (unsigned i = 0; i < tags_per_descriptor(); i++) {
         struct tag* tag = tag_at(i);
+        unsigned flags = be(tag->flags);
         uint32_t home = be(tag->home);
-        if (staged(home)) return -1;
+        if (tag->high || (flags & ~(ESCAPE | LAST | SAME_UUID)) ||
+            !!(flags & SAME_UUID) != !!i || staged(home) || pos + i + 3 >= limit) return -1;
         uint32_t* words = (void*)reserve(home);
-        if (!words || read_raw(base + 2 + i, words) < 0 ||
+        if (!words || read_raw(pos + 1 + i, words) < 0 ||
             tag->checksum != be(crc(data_seed, words, EXT4_BLOCK))) return -1;
-        if (be(tag->flags) & ESCAPE) {
+        if (flags & ESCAPE) {
             if (words[0]) return -1;
             words[0] = be(MAGIC);
         }
-        if (!home && !(words[256 + 24] & EXT4_RECOVER)) return -1;
+        if (home == EXT4_FIRST && !(words[RECOVER_WORD] & EXT4_RECOVER)) return -1;
+        if (flags & LAST) return i + 1;
     }
-    if (checkpoint() < 0) return -1;
-    serial_write("ext4: replayed committed transaction\n");
+    return -1;
+}
+
+static int scan(void) {
+    if (js.start != be(1) || js.incompat != be(CSUM_V3)) return -1;
+    uint32_t data_seed = crc(seed, &js.sequence, 4);
+    unsigned pos = base + 1;
+    for (;;) {
+        if (pos + 1 >= limit || read_raw(pos, descriptor) < 0) return -1;
+        if (descriptor[0] != be(MAGIC) || descriptor[1] != be(DESCRIPTOR)) break;
+        int n = read_descriptor(pos, data_seed);
+        if (n < 0) return -1;
+        pos += 1 + n;
+    }
+    if (!count) return -1;
+    if (!descriptor[0]) {
+        for (unsigned i = 1; i < EXT4_BLOCK / 4; i++) if (descriptor[i]) return -1;
+        discard();
+        return 0;
+    }
+    if (descriptor[0] != be(MAGIC) || descriptor[1] != be(COMMIT) ||
+        descriptor[2] != js.sequence || !valid_checksum(descriptor, 4)) return -1;
+    if (read_raw(pos + 1, commit) < 0 || commit[0] == be(MAGIC)) return -1;
     return 0;
+}
+
+// A valid checksum establishes that a payload matches its descriptor.
+// Let Ext4 validate the resulting filesystem through jbd_read before any
+// recovery write, even when an old checkpoint stopped partway through.
+int jbd_complete_mount(int dirty, int valid) {
+    int result = valid ? 0 : -1;
+    if (valid && dirty) {
+        if (js.start) {
+            result = checkpoint();
+            if (!result) serial_write(count ? "ext4: replayed committed transaction\n" :
+                                              "ext4: discarded incomplete transaction\n");
+        } else result = mark_recovery(0);
+    }
+    discard();
+    offline = result < 0;
+    return result;
 }
 
 int jbd_mount(uint32_t blocks, uint32_t first, uint32_t length, const uint8_t* uuid, int dirty) {
     if (count || length < 1024 || first >= blocks || length > blocks - first) return -1;
-    offline = 0;
+    pending_marker = offline = 0;
     base = first;
     limit = first + length;
     total = blocks;
@@ -250,9 +326,13 @@ int jbd_mount(uint32_t blocks, uint32_t first, uint32_t length, const uint8_t* u
         js.checksum = 0;
         if (js.checksum_type != CRC32C || saved != be(crc(~0u, &js, sizeof(js)))) return -1;
     }
+    // Bound the dirty working set even for a very large external image.
+    capacity = length / 4;
+    if (capacity > MAX_BLOCKS) capacity = MAX_BLOCKS;
     seed = crc(~0u, uuid, 16);
-    if (!dirty) return js.start ? -1 : 0;
-    int result = js.start ? replay() : mark_recovery(0);
-    discard();
-    return result;
+    if (js.start && (!dirty || scan() < 0)) {
+        discard();
+        return -1;
+    }
+    return 0;
 }

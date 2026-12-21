@@ -57,6 +57,56 @@ def boot(args, image, mode, status=33, marker="EXT4_TEST_OK", fault=None):
     return result.stdout
 
 
+def geometry_tests(args, work):
+    disk = work / "disk.img"
+    base = work / "geometry.img"
+    copy = work / "independent.img"
+    for size in (1024, 2048, 4096):
+        base.unlink(missing_ok=True)
+        command("mke2fs", "-q", "-F", "-t", "ext4", "-b", str(size), "-I", "256",
+                "-O", "none,extent,filetype,has_journal,sparse_super,large_file",
+                "-E", "lazy_itable_init=0", base, str((64 << 20) // size))
+        for name, contents in [("journal", OLD), ("neighbor", NEIGHBOR)]:
+            seed = work / name
+            seed.write_bytes(contents)
+            command("debugfs", "-w", "-R", f"write {seed} /{name}.bin", base)
+        block = bytes.fromhex("c03b3998") + bytes((i * 37 + 13) & 255 for i in range(4, size))
+        expected = block * 224
+        shutil.copyfile(base, disk)
+        output = boot(args, disk, "large")
+        check(disk, expected)
+        commit = int(re.search(r"COMMIT=(\d+)", output).group(1))
+        for point in (commit - 1, commit):
+            shutil.copyfile(base, disk)
+            boot(args, disk, f"large cut={point}", 37, "EXT4_POWER_CUT")
+            shutil.copyfile(disk, copy)
+            boot(args, disk, "mount")
+            require("recovering journal" in command("e2fsck", "-fy", copy), "no replay")
+            for image in (disk, copy):
+                check(image, OLD if point < commit else expected)
+        print(f"EXT4_LARGE_TRANSACTION_OK block={size}", flush=True)
+
+    # Fill all four leaf pointers with an independent extent writer.
+    # Insert into the first leaf, then check every hole and delete the tree.
+    contents = bytearray(1356 * 8192)
+    contents[4096::8192] = b"A" * 1356
+    seed = work / "tree"
+    seed.write_bytes(contents)
+    command("debugfs", "-w", "-R", f"write {seed} /tree", base)
+    boot(args, base, "split")
+    check(base, OLD)
+    for i in range(12):
+        contents[i * 8192] = ord("Z")
+    dump = work / "after"
+    command("debugfs", "-R", f"dump /tree {dump}", base)
+    require(dump.read_bytes() == contents, "extent split lost data")
+    require(re.search(r"^ *0/ *2 ", command("debugfs", "-R", "extents /tree", base), re.M),
+            "expected depth two")
+    boot(args, base, "unlink")
+    check(base, OLD)
+    print("EXT4_TREE_SPLIT_OK", flush=True)
+
+
 def exercise(args, work):
     base = work / "base.img"
     disk = work / "disk.img"
@@ -87,6 +137,14 @@ def exercise(args, work):
             require("replayed committed" in output, output)
         check(disk, OLD if point < commit else NEW)
     print(f"{args.disk}: {writes} power cuts, commit at {commit}", flush=True)
+
+    # Stop inside a multi-sector write, on both sides of the commit.
+    for point in (4, commit + 1):
+        shutil.copyfile(base, disk)
+        boot(args, disk, f"partial cut={point}", 37, "EXT4_POWER_CUT")
+        boot(args, disk, "mount")
+        check(disk, OLD if point < commit else NEW)
+    print("EXT4_PARTIAL_TRANSFER_OK", flush=True)
 
     # Interrupted replay must be repeatable even after updating the bitmap.
     for point in range(1, writes - commit + 1):
@@ -144,6 +202,22 @@ def exercise(args, work):
         require(before == hashlib.sha256(disk.read_bytes()).digest(), "modified corrupt image")
     print("EXT4_CHECKSUM_REJECTION_OK", flush=True)
 
+    # The committed file growth does not touch the inode bitmap. Damage
+    # to this unjournaled block must stop replay before any home write.
+    for source in (base, saved):
+        shutil.copyfile(source, disk)
+        with disk.open("r+b") as f:
+            f.seek(4096 + 4)
+            inode_map = int.from_bytes(f.read(4), "little")
+            f.seek(inode_map * 4096)
+            bits = f.read(1)[0]
+            f.seek(inode_map * 4096)
+            f.write(bytes([bits & ~2]))
+        before = hashlib.sha256(disk.read_bytes()).digest()
+        boot(args, disk, "mount", 35, "root mount failed")
+        require(before == hashlib.sha256(disk.read_bytes()).digest(), "replayed invalid volume")
+    print("EXT4_BITMAP_REJECTION_OK", flush=True)
+
     shutil.copyfile(base, disk)
     boot(args, disk, "sparse")
     check(disk, OLD)
@@ -192,6 +266,7 @@ def exercise(args, work):
     boot(args, disk, "full")
     check(disk, OLD + b"z")
     print("EXT4_ENOSPC_ROLLBACK_OK", flush=True)
+    geometry_tests(args, work)
 
 
 if __name__ == "__main__":
