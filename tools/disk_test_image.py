@@ -1,4 +1,4 @@
-"""Add a FAT32 test partition to a temporary copy of the Ext2 boot image."""
+"""Add a FAT32 test partition to a temporary copy of the root disk image."""
 
 import re
 import shutil
@@ -18,7 +18,7 @@ def check_disk_image(image, fat_partition, fat_offset):
         if result.returncode:
             raise RuntimeError(f"{command[0]} reported filesystem errors:\n"
                                f"{result.stdout}{result.stderr}")
-    print("EXT2_AND_FAT32_FSCK_OK", flush=True)
+    print("ROOT_AND_FAT32_FSCK_OK", flush=True)
 
 
 def fat_space_info(fat):

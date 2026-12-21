@@ -8,14 +8,14 @@
   An x86-64 operating system built around its own kernel, drivers, and user space.
 </p>
 
-Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
+Entire boots in QEMU, mounts an Ext2 or [journaled Ext4](docs/ext4.md) root filesystem, and runs ELF64 programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
 
 ## Inside Entire
 
 | Subsystem | What it does |
 | --- | --- |
 | **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling on up to 32 logical CPUs, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
-| **Storage** | Ext2 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
+| **Storage** | Ext2, Ext4 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext4 journals data and metadata together, checks CRC32C and replays committed changes on boot. |
 | **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
@@ -55,6 +55,10 @@ in `build-x86_64/`. Log in as `root` with the initial password from
 `build-x86_64/root-password.txt`. Keep that file private. Rebuilding the
 image replaces its contents and generates a new password. Back up your VM
 before rebuilding.
+
+For [Ext4](docs/ext4.md), use `make FS=ext4 DISK=nvme run` or
+`FS=ext4 DISK=nvme ./build_macos.sh run`. The image and initial password
+live in `build-x86_64/ext4/`. Ext2 remains the default.
 
 Use `useradd <name>` to create an account and `passwd` to change your password.
 `exit` ends the console session and returns to the login prompt.
@@ -101,6 +105,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
 | `./build_macos.sh slowdisk` | Ext2 and FAT32 writes at eight disk writes per second. Checks pipe progress, wait timeouts and data after shutdown. A second boot forces write and read timeouts, then verifies queued and fresh I/O on the same ring without a reboot. |
 | `./build_macos.sh diskoutage` | Repeated disk timeouts and persistent read/write errors. Checks two full rings, fork, timer and pipe progress, recovery on the original descriptors, and file integrity. |
+| `./build_macos.sh ext4-check` | Interrupt Ext4 writes and recovery in QEMU, inject disk errors, and verify independent journal replay with e2fsck. |
 | `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
@@ -115,7 +120,7 @@ The network tests use TCP and UDP port `15555` on host loopback. The disk tests 
 - [Memory map](docs/memory_map.md)
 - [System call ABI](docs/syscalls.md)
 - [I/O queues and the disk worker](src/kernel/uring.c)
-- [Ext2](src/fs/ext2/ext2.c) and [FAT32](src/fs/fat32/fat32.c)
+- [Ext2](src/fs/ext2/ext2.c), [Ext4](src/fs/ext4/ext4.c), [JBD2](src/fs/ext4/jbd2.c) and [FAT32](src/fs/fat32/fat32.c)
 - [Network stack](src/kernel/net) and [e1000 driver](src/drivers/net/e1000.c)
 
 <sub>Zhensegg Entire is an experimental systems engineering project. QEMU is its primary development and verification target.</sub>

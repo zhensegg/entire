@@ -4,7 +4,7 @@
 
 Run `make DISK=nvme run` or `DISK=nvme ./build_macos.sh run` on macOS.
 QEMU loads the kernel directly and exposes the usual raw disk image as an
-NVMe namespace. The kernel mounts the Ext2 root from that namespace.
+NVMe namespace. The kernel mounts the Ext2 or [Ext4](ext4.md) root from that namespace.
 Use `make run` for the ATA PIO reference path. Both commands use the same
 image in the selected build directory. Use separate build directories for
 independent writable installations.

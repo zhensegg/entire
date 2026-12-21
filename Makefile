@@ -92,11 +92,28 @@ toolchain-check:
 USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
+FS ?= ext2
+ifeq ($(FS),ext4)
+IMAGE_DIR = $(BUILD_DIR)/ext4
+ifneq ($(filter diskfaults slowdisk diskoutage storage-check audit64 release release-check,$(MAKECMDGOALS)),)
+$(error This target requires FS=ext2. Use ext4-check for journal recovery tests)
+endif
+format_root = mke2fs -t ext4 -b 4096 -I 256 -O none,extent,filetype,has_journal,sparse_super,large_file -E lazy_itable_init=0 $(IMAGE)
+image_mkdir = debugfs -w -R "mkdir $(1)" $(IMAGE)
+image_write = debugfs -w -R "write $(1) $(2)" $(IMAGE)
+else ifeq ($(FS),ext2)
+IMAGE_DIR = $(BUILD_DIR)
+format_root = mke2fs -t ext2 -b 1024 $(IMAGE)
+image_mkdir = e2mkdir $(IMAGE):$(1)
+image_write = e2cp $(1) $(IMAGE):$(2)
+else
+$(error Unsupported FS '$(FS)'. Choose ext2 or ext4)
+endif
 ifeq ($(LOCK_ROOT),1)
-IMAGE = $(BUILD_DIR)/entire-locked.img
+IMAGE = $(IMAGE_DIR)/entire-locked.img
 CREDENTIAL_FLAGS = --locked
 else
-IMAGE = $(BUILD_DIR)/entire.img
+IMAGE = $(IMAGE_DIR)/entire.img
 endif
 SHELL_ELF = $(BUILD_DIR)/shell.elf
 
@@ -179,23 +196,23 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
 	umask 077; dd if=/dev/zero of=$(IMAGE) bs=1M count=64
-	mke2fs -t ext2 -b 1024 $(IMAGE)
-	e2mkdir $(IMAGE):/bin
-	e2mkdir $(IMAGE):/etc
-	e2mkdir $(IMAGE):/root
-	e2mkdir $(IMAGE):/home
-	e2cp src/etc/passwd $(IMAGE):/etc/passwd
-	e2cp src/etc/groups $(IMAGE):/etc/groups
-	$(PYTHON) tools/init-credentials.py $(BUILD_DIR) $(CREDENTIAL_FLAGS)
-	e2cp $(BUILD_DIR)/shadow $(IMAGE):/etc/shadow
-	echo "Hello from Ext2 real disk!" > $(BUILD_DIR)/message.txt
-	e2cp $(BUILD_DIR)/message.txt $(IMAGE):/message.txt
-	e2cp $(SHELL_ELF) $(IMAGE):/shell.elf
+	$(format_root)
+	$(call image_mkdir,/bin)
+	$(call image_mkdir,/etc)
+	$(call image_mkdir,/root)
+	$(call image_mkdir,/home)
+	$(call image_write,src/etc/passwd,/etc/passwd)
+	$(call image_write,src/etc/groups,/etc/groups)
+	$(PYTHON) tools/init-credentials.py $(IMAGE_DIR) $(CREDENTIAL_FLAGS)
+	$(call image_write,$(IMAGE_DIR)/shadow,/etc/shadow)
+	echo "Hello from $(if $(filter ext4,$(FS)),Ext4,Ext2) real disk!" > $(IMAGE_DIR)/message.txt
+	$(call image_write,$(IMAGE_DIR)/message.txt,/message.txt)
+	$(call image_write,$(SHELL_ELF),/shell.elf)
 	debugfs -w -R 'sif /shell.elf mode 0100755' $(IMAGE)
-	e2cp $(SHELL_ELF) $(IMAGE):/bin/shell.elf
+	$(call image_write,$(SHELL_ELF),/bin/shell.elf)
 	debugfs -w -R 'sif /bin/shell.elf mode 0100755' $(IMAGE)
 	set -e; for elf in $(USER_BIN_ELFS); do \
-		e2cp $$elf $(IMAGE):/bin/; \
+		$(call image_write,$$elf,/bin/$$(basename $$elf)); \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE); \
 	done
 	@set -e; for path in / /etc /bin /home /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
@@ -208,12 +225,14 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
-	rm -f $(BUILD_DIR)/shadow
+	rm -f $(IMAGE_DIR)/shadow
 	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
 	debugfs -w -R 'sif /message.txt mode 0100644' $(IMAGE)
 	$(PYTHON) tools/check-image.py $(IMAGE) $(SHELL_ELF) $(USER_BIN_ELFS) $(CREDENTIAL_FLAGS)
+
+$(BUILD_DIR)/src/fs/ext4/%.o: override CFLAGS += -fno-strict-aliasing
 
 # Keep kernel C code independent of the FPU/SSE state.
 $(KERNEL_OBJS): override CFLAGS += -mgeneral-regs-only
@@ -242,3 +261,24 @@ $(BUILD_DIR)/tests/nvme.bin: tests/nvme.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld --wrap=fs_init \
 		-o $(BUILD_DIR)/tests/nvme.elf $(ASM_OBJ) $(KERNEL_OBJS) $(BUILD_DIR)/tests/nvme.o
 	$(OBJCOPY) -O binary $(BUILD_DIR)/tests/nvme.elf $@
+
+# Fault injection is linked exclusively into this test kernel.
+EXT4_TEST = $(BUILD_DIR)/tests/ext4.bin
+$(BUILD_DIR)/tests/ext4.o: tests/ext4.c Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -mgeneral-regs-only -O2 -MMD -MP -c -o $@ $<
+
+-include $(BUILD_DIR)/tests/ext4.d
+
+$(EXT4_TEST): $(BUILD_DIR)/tests/ext4.o $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
+		--wrap=OSmain --wrap=start_userspace --wrap=block_write_sectors \
+		-o $@.elf $(ASM_OBJ) $(KERNEL_OBJS) $<
+	$(OBJCOPY) -O binary $@.elf $@
+
+.PHONY: ext4-check ext4-recovery
+ext4-check:
+	$(MAKE) FS=ext4 LOCK_ROOT=1 ext4-recovery
+
+ext4-recovery: $(IMAGE) $(EXT4_TEST)
+	$(PYTHON) tools/ext4-recovery.py "$(EXT4_TEST)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)

@@ -2,6 +2,8 @@
 #include "../lib/lib.h"
 #include "fat32/fat32.h"
 #include "ext2/ext2.h"
+#include "ext4/ext4.h"
+#include "drivers/block/block.h"
 #include "../memory/memory.h"
 #include "pipe.h"
 #include "../kernel/task.h"
@@ -124,13 +126,12 @@ static struct fs_file* take_fd(struct task* task, int fd) {
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
 
 static struct fs_driver fat32_fs_driver;
-extern struct fs_driver ext2_fs_driver;
 extern struct fs_driver netfs_fs_driver;
 static struct task* disk_fs_owner;
 static unsigned int disk_fs_depth;
 
 static int is_disk_fs(const struct fs_driver* driver) {
-    return driver == &ext2_fs_driver || driver == &fat32_fs_driver;
+    return driver == &ext2_fs_driver || driver == &ext4_fs_driver || driver == &fat32_fs_driver;
 }
 
 // A signal can wake a waiter, but cannot retire a suspended syscall.
@@ -279,15 +280,16 @@ static struct fs_driver fat32_fs_driver = {
 
 extern void devfs_init(void);
 
-void fs_init(void) {
-    int fat_mounted = fat32_init() == 0;
-    int ext_mounted = ext2_init() == 0;
-    
+int fs_init(void) {
+    uint32_t sector[128];
+    if (block_read_sector(2, (void*)sector) < 0) return -1;
+    int journaled = sector[92 / 4] & 4;
+    if ((journaled ? ext4_init() : ext2_init()) < 0) return -1;
     for (int i = 0; i < MAX_MOUNT_POINTS; i++) mount_points[i].used = 0;
-    
-    if (ext_mounted) fs_mount("/", &ext2_fs_driver);
-    if (fat_mounted) fs_mount("/fat32", &fat32_fs_driver);
+    if (fs_mount("/", journaled ? &ext4_fs_driver : &ext2_fs_driver) < 0) return -1;
+    if (fat32_init() == 0) fs_mount("/fat32", &fat32_fs_driver);
     devfs_init();
+    return 0;
 }
 
 int fs_pipe(int fd_array[2]) {
@@ -681,7 +683,7 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         if (strlen(dev) < output_size) strcpy(output, dev);
     }
     
-    if (driver == &ext2_fs_driver || driver == &netfs_fs_driver) {
+    if (driver == &ext2_fs_driver || driver == &ext4_fs_driver || driver == &netfs_fs_driver) {
         unsigned int prefix = strlen(output);
         int result = FS_CALL(driver, driver->list_dir(rel_path, output + prefix,
                                                     output_size - prefix, detailed));

@@ -811,7 +811,7 @@ int ext2_init(void) {
     if (block_read_sectors(2, superblock, 2) < 0) return -1;
     memcpy(&sb, superblock, sizeof(sb));
     if (sb.s_magic != EXT2_MAGIC || sb.s_log_block_size > 2 || sb.s_rev_level > 1 ||
-        (sb.s_feature_incompat & ~2u) || (sb.s_feature_ro_compat & ~3u)) return -1;
+        (sb.s_feature_compat & 4u) || (sb.s_feature_incompat & ~2u) || (sb.s_feature_ro_compat & ~3u)) return -1;
 
     block_size = 1024u << sb.s_log_block_size;
     inodes_per_group = sb.s_inodes_per_group;

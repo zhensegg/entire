@@ -56,7 +56,7 @@ struct mount_point {
 int fs_mount(const char* prefix, struct fs_driver* driver);
 struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path);
 
-void fs_init(void);
+int fs_init(void);
 int fs_init_task_files(struct task* task, const struct task* parent);
 void fs_close_task_files(struct task* task);
 

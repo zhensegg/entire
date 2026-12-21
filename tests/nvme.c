@@ -39,7 +39,7 @@ static int check_io(void) {
     return !bytes[0] && !bytes[BYTES + 1];
 }
 
-void __wrap_fs_init(void) {
+int __wrap_fs_init(void) {
     outb(0xf4, check_io() ? 0x10 : 0x11);
     for (;;) asm volatile("hlt");
 }

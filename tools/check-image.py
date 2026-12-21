@@ -1,4 +1,4 @@
-"""Check the files actually installed in a fresh Entire Ext2 image."""
+"""Check the files actually installed in a fresh Entire root image."""
 
 import argparse
 from pathlib import Path

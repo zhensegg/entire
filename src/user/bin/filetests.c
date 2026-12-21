@@ -101,13 +101,13 @@ int main(void) {
     if (ring < 0) return 1;
     int status = background_file(ring, "/ringfile.bin", sizeof(payload));
     if (status) return 10 + status;
-    print("EXT2_BACKGROUND_IO_OK\n");
+    print("ROOT_BACKGROUND_IO_OK\n");
     status = background_file(ring, "/fat32/ringfile.bin", sizeof(payload));
     if (status) return 20 + status;
     print("FAT32_BACKGROUND_IO_OK\n");
     status = boundary_io("/edges.bin");
     if (status) return 30 + status;
-    print("EXT2_OFFSETS_OK\n");
+    print("ROOT_OFFSETS_OK\n");
     status = boundary_io("/fat32/edges.bin");
     if (status) return 40 + status;
     print("FAT32_OFFSETS_OK\n");

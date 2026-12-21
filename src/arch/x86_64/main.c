@@ -130,7 +130,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
     serial_write("entire: block=");
     serial_write(disk->name);
     serial_write("\n");
-    fs_init();
+    if (fs_init() < 0) {
+        serial_write("entire: root mount failed\n");
+        outb(0xf4, 0x11);
+        return;
+    }
     keyboard_init();
     irq_register_handler(1, keyboard_handler_main);
     irq_enable(1);
