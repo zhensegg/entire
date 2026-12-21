@@ -62,7 +62,7 @@ static void stall(int ring, int op) {
     CHECK(fd >= 0 && ext == 20 && fat >= 0 && writer >= 0);
     if (op == URING_OP_READ) {
         char key;
-        print("ATA_ARM_READ\n");
+        print("DISK_ARM_READ\n");
         CHECK(read(0, &key, 1) == 1 && key == 'r');
         memset(copy, 0, sizeof(copy));
     }
@@ -76,7 +76,7 @@ static void stall(int ring, int op) {
     submit(ring, URING_OP_WRITE, writer, &mark, 1, 5);
     CHECK(uring_wait(ring, &result, 1, 3000) == 0);
     expect(ring, 1, -1, 4000);
-    print(op == URING_OP_WRITE ? "ATA_TIMEOUT_URING_OK\n" : "ATA_READ_TIMEOUT_OK\n");
+    print(op == URING_OP_WRITE ? "DISK_TIMEOUT_URING_OK\n" : "DISK_READ_TIMEOUT_OK\n");
     for (int i = 0; i < 2; i++) {
         expect(ring, 3 + i, sizeof(data), 7000);
         char first = i == 1 && op == URING_OP_READ ? 'W' : data[0];
@@ -96,6 +96,10 @@ static void stall(int ring, int op) {
 static void recovery(void) {
     int ring = uring_create(4);
     CHECK(ring >= 0);
+    // QEMU permits one write before throttling. Consume it with a single
+    // FAT sector so the first Ext2 command stalls at either transfer size.
+    int prime = open(paths[1]);
+    CHECK(prime >= 0 && write(prime, data, 1) == 1 && close(prime) == 0);
     stall(ring, URING_OP_WRITE);
     stall(ring, URING_OP_READ);
 
@@ -116,7 +120,7 @@ static void recovery(void) {
     struct uring_cqe result;
     CHECK(uring_wait(ring, &result, 1, 0) == 0);
     CHECK(uring_free(ring) == 0);
-    print("ATA_RECOVERY_OK\n");
+    print("DISK_RECOVERY_OK\n");
 }
 
 int main(void) {

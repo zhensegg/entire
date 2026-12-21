@@ -26,6 +26,7 @@ extern pte_t* kernel_page_dir;
 
 #define FB_VIRT_BASE 0xffffffffc0000000ul
 #define NIC_VIRT_BASE (FB_VIRT_BASE + 24 * 1024 * 1024)
+#define NVME_VIRT_BASE (FB_VIRT_BASE + 32 * 1024 * 1024)
 int map_device_page(uintptr_t virt, uintptr_t phys);
 pte_t* active_root(void);
 int paging_init(void);

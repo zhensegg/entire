@@ -134,6 +134,10 @@ int main(void) {
         }
         print("WRITE_OUTAGE_READY\n");
         CHECK(read(0, &mode, 1) == 1 && mode == 'w');
+        // Consume QEMU's initial write allowance without changing either
+        // test descriptor's offset or the contents of the fixture.
+        int prime = open(paths[1]);
+        CHECK(prime >= 0 && write(prime, payload, 1) == 1 && close(prime) == 0);
         outage(mode);
     }
     for (int j = 0; j < 2; j++) CHECK(close(files[j]) == 0 && uring_free(rings[j]) == 0);

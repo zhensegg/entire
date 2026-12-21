@@ -9,15 +9,16 @@ from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from disk_test_image import disk_test_image
+from disk_test_image import disk_test_image, disk_options
 from net_faults import frame_faults
 from net_test_peer import network_peers
+from nvme_test import raw_tests
 
 
 def boot(command, mode, marker, disk_options, timeout, extra_markers=(), *, expected_status=33):
     result = subprocess.run(
         command + ["-append", mode] + disk_options, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, timeout=timeout,
+        stderr=subprocess.PIPE, timeout=timeout,
     )
     sys.stdout.buffer.write(result.stdout)
     sys.stdout.buffer.flush()
@@ -25,6 +26,7 @@ def boot(command, mode, marker, disk_options, timeout, extra_markers=(), *, expe
     lines = result.stdout.splitlines()
     missing = [expected for expected in (marker, *extra_markers) if expected.encode() not in lines]
     if result.returncode != expected_status or missing:
+        sys.stderr.buffer.write(result.stderr[-4096:])
         detail = f", missing {', '.join(missing)}" if missing else ""
         raise RuntimeError(f"{mode}: QEMU exit status {result.returncode}{detail}")
 
@@ -32,10 +34,13 @@ def boot(command, mode, marker, disk_options, timeout, extra_markers=(), *, expe
 def monitor_test(command, mode, disk_options, timeout, steps, markers):
     with TemporaryDirectory(prefix="entire-monitor-") as workdir:
         log = Path(workdir) / "serial.log"
-        with subprocess.Popen(
+        # QEMU logs every injected NVMe error to stderr. Keep diagnostics
+        # separate from serial markers and bound output on failure.
+        errors = Path(workdir) / "qemu.log"
+        with errors.open("wb") as error_log, subprocess.Popen(
             command + ["-serial", f"file:{log}", "-monitor", "stdio",
                        "-append", mode] + disk_options,
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=error_log,
         ) as qemu:
             deadline = time.monotonic() + timeout
 
@@ -60,6 +65,9 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
                 for marker, count in markers.items():
                     if lines.count(marker) != count:
                         raise RuntimeError(f"{mode}: expected {count} occurrences of {marker.decode()}")
+            except Exception:
+                sys.stderr.buffer.write(errors.read_bytes()[-4096:])
+                raise
             finally:
                 if qemu.poll() is None:
                     qemu.kill()
@@ -71,19 +79,26 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
+    parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
                                          "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
     parser.add_argument("kernel")
-    parser.add_argument("image")
+    parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
                         help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
+    parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
     args = parser.parse_args()
+    if not args.image and args.test != "nvmeraw":
+        parser.error("this test requires an image")
+    selected = "entire: block=" + args.disk
+    timeout_marker = (args.disk + ": device wait timed out").encode()
+    throttle = b"block_set_io_throttle entire_disk 0 "
     long_mode = args.test == "longmode"
     mixed = args.test == "stress64"
     if args.timeout is None:
         args.timeout = 240 if mixed or args.test == "identitytests" else 30
     mode, marker = {
+        "nvmeraw": ("", ""),
         "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
         "xmtests": ("xmtests", "XMTEST_OK"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
@@ -100,6 +115,8 @@ def main():
         "ttytests": ("ttytests", "TTYTEST_OK"),
     }[args.test]
 
+    suffix = " disk=" + args.disk
+    mode += suffix
     stress = args.test == "netstress"
     network_test = mixed or stress or args.test == "nettests"
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
@@ -110,12 +127,29 @@ def main():
         "-kernel", args.kernel,
     ]
     try:
+        if args.test == "nvmeraw":
+            command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
+            raw_tests(command, boot, args.timeout)
+            return 0
+        base_disk = disk_options(args.image.replace(",", ",,"), args.disk)
         if args.test == "nvmeprobe":
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             # An IDE-only guest must take the explicit missing-controller path.
             boot(command, mode, "NVME_PCI_MISSING", ["-snapshot", "-hda", args.image],
                  args.timeout, expected_status=35)
-            # Exercise both QEMU topologies without issuing any NVMe I/O yet.
+            boot(command, "disk=nvme test_all", "nvme: no controller", ["-snapshot", "-hda", args.image],
+                 args.timeout, ["entire: cannot bind boot disk"], expected_status=35)
+            for selector in ("disk=unknown", "disk=ata disk=nvme"):
+                boot(command, selector + " test_all", "entire: cannot bind boot disk",
+                     ["-snapshot", "-hda", args.image], args.timeout, expected_status=35)
+            boot(command, "disk=nvme test_all", "nvme: no active namespace",
+                 ["-device", "nvme,serial=Empty"], args.timeout,
+                 ["entire: cannot bind boot disk"], expected_status=35)
+            # Even with a working ATA disk, an unsupported namespace must fail closed.
+            boot(command, "disk=nvme test_all", "nvme: unsupported namespace format",
+                 ["-snapshot", "-hda", args.image, "-drive", "if=none,id=fourk,format=raw,file=null-co://",
+                  "-device", "nvme,drive=fourk,serial=FourK,logical_block_size=4096,physical_block_size=4096"],
+                 args.timeout, ["entire: cannot bind boot disk"], expected_status=35)
             with disk_test_image(args.image, write_faults=True, transport="nvme") as (faults, clean, verify):
                 for options in (clean, faults):
                     boot(command, mode, marker, options, args.timeout)
@@ -134,27 +168,26 @@ def main():
                 checks.append("COW_OOM_OK")
             if args.memory > 4096:
                 checks.append("PHYSICAL_ABOVE_4G_OK")
-            boot(command, mode, marker, ["-snapshot", "-hda", args.image], args.timeout, checks)
+            boot(command, mode, marker, ["-snapshot"] + base_disk, args.timeout, checks + [selected])
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "diskoutage":
-            with disk_test_image(args.image, outage=True) as (drive, failed, verify):
-                throttle = b"block_set_io_throttle outage 0 "
+            with disk_test_image(args.image, outage=True, transport=args.disk) as (drive, failed, verify):
                 resume = throttle + b"0 0 0 0 0\nsendkey g"
                 monitor_test(command, mode, drive, args.timeout, [
                     (b"OUTAGE_READY", throttle + b"1 0 0 0 0\nsendkey r", 0),
                     (b"READ_OUTAGE_DRAINED", resume, 0),
                     (b"WRITE_OUTAGE_READY", throttle + b"0 1 0 0 0\nsendkey w", 0),
                     (b"WRITE_OUTAGE_DRAINED", resume, 0),
-                ], {b"ata: device wait timed out": 4, b"OUTAGE_RECOVERED": 2})
+                ], {selected.encode(): 1, timeout_marker: 4, b"OUTAGE_RECOVERED": 2})
                 verify()
                 monitor_test(command, mode, failed, args.timeout, [
                     (b"OUTAGE_READY", b"sendkey e", 0),
-                ], {b"ata: device wait timed out": 0, b"EIO_8192_MEMORY_OK": 1, b"OUTAGE_EIO_OK": 1})
+                ], {selected.encode(): 1, timeout_marker: 0, b"EIO_8192_MEMORY_OK": 1, b"OUTAGE_EIO_OK": 1})
                 verify()
             return 0
         if args.test == "ttytests":
-            monitor_test(command, mode, ["-snapshot", "-hda", args.image], args.timeout, [
+            monitor_test(command, mode, ["-snapshot"] + base_disk, args.timeout, [
                 (b"TTYTEST_FOREGROUND_READY", b"sendkey ctrl-c", 0),
                 (b"TTYTEST_IDLE_READY", b"sendkey ctrl-c", 0.25),
                 (b"TTYTEST_IDLE_READY", b"sendkey x", 0),
@@ -167,9 +200,9 @@ def main():
         disk_faults = args.test == "diskfaults"
         slow = args.test == "slowdisk"
         if mixed or disk_faults or slow or args.test == "filetests":
-            disk = disk_test_image(args.image, disk_faults, slow=slow)
+            disk = disk_test_image(args.image, disk_faults, slow=slow, transport=args.disk)
         else:
-            disk = nullcontext((["-hda", args.image], None, None))
+            disk = nullcontext((base_disk, None, None))
         if not (mixed or disk_faults or slow):
             headless.append("-snapshot")
         checks = {
@@ -192,32 +225,30 @@ def main():
                               "[PASS] auth/shadow and system executables protected",
                               "[PASS] auth/login, account creation and password changes under real UID/GID"],
         }.get(args.test, [])
-        if args.test in ("smoketest", "filetests", "diskfaults"):
-            checks.append("entire: block=ata")
+        checks.append(selected)
         if args.test == "alltests" and args.memory >= 160:
             checks.append("[PASS] memory/above-128m")
-        with disk as (disk_options, remount, check_disk), peers, faults as fault_options:
-            boot(headless, mode, marker, disk_options + fault_options, args.timeout, checks)
+        with disk as (drive, remount, check_disk), peers, faults as fault_options:
+            boot(headless, mode, marker, drive + fault_options, args.timeout, checks)
             if mixed or remount:
                 check_disk()
             if slow:
-                throttle = b"block_set_io_throttle slowdrive 0 "
                 resume = throttle + b"0 0 0 0 0"
                 monitor_test(command, mode, remount, args.timeout, [
-                    (b"ATA_TIMEOUT_URING_OK", resume, 0),
-                    (b"ATA_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
-                    (b"ATA_READ_TIMEOUT_OK", resume, 0),
-                ], {b"ata: device wait timed out": 2, b"ATA_RECOVERY_OK": 1})
+                    (b"DISK_TIMEOUT_URING_OK", resume, 0),
+                    (b"DISK_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
+                    (b"DISK_READ_TIMEOUT_OK", resume, 0),
+                ], {selected.encode(): 1, timeout_marker: 2, b"DISK_RECOVERY_OK": 1})
                 check_disk(recovered=True)
             elif remount:
-                boot(headless, "diskremount", marker, remount, args.timeout,
-                     ["entire: block=ata", "EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
+                boot(headless, "diskremount" + suffix, marker, remount, args.timeout,
+                     [selected, "EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()
     except subprocess.TimeoutExpired as error:
         sys.stdout.buffer.write(error.stdout or b"")
         print(f"{args.test} timed out after {args.timeout:g} seconds", file=sys.stderr)
         return 1
-    except (OSError, RuntimeError) as error:
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(f"QEMU test failed: {error}", file=sys.stderr)
         return 1
 

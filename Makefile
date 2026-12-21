@@ -36,6 +36,16 @@ CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
 ASFLAGS = --fatal-warnings
 BUILD_DIR ?= build-x86_64
 KERNEL = $(BUILD_DIR)/kernel.bin
+DISK ?= ata
+ifeq ($(DISK),ata)
+QEMU_DISK = -hda $(IMAGE)
+else ifeq ($(DISK),nvme)
+QEMU_DISK = -drive file=$(IMAGE),if=none,id=entire_disk,format=raw \
+            -device nvme,drive=entire_disk,serial=Entire,logical_block_size=512 -append disk=nvme
+else
+$(error Unsupported DISK '$(DISK)'. Choose ata or nvme)
+endif
+
 QEMU_FLAGS ?=
 # An explicit override also allows testing against the unmodified host QEMU.
 LOCAL_QEMU := $(CURDIR)/build-qemu-xm/bin/qemu-system-x86_64
@@ -46,10 +56,12 @@ qemu-xm:
 	tools/qemu/build-xm.sh
 
 audit64:
-	$(PYTHON) tools/audit64.py
+	$(PYTHON) tools/audit64.py --disk $(DISK)
 
 .PHONY: blocktests storage-check
-storage-check: blocktests nvmeprobe smoketest filetests diskfaults
+storage-check: blocktests nvmeprobe nvmeraw
+	$(MAKE) DISK=ata smoketest filetests diskfaults
+	$(MAKE) DISK=nvme smoketest filetests diskfaults
 
 blocktests:
 	@mkdir -p "$(BUILD_DIR)/tests"
@@ -120,16 +132,16 @@ $(KERNEL): $(KERNEL_ELF)
 
 debug: QEMU_FLAGS += -s -S
 run debug: $(IMAGE)
-	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) -hda $(IMAGE) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
-	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)"
+	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK)
 
 .PHONY: longmode stress64
 check: longmode smoketest
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --memory 16
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --memory 5120
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --memory 16
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --memory 5120
 
 all: $(IMAGE)
 
@@ -196,3 +208,15 @@ $(BUILD_DIR)/src/%.o: src/%.asm Makefile
 
 clean:
 	rm -rf $(BUILD_DIR)
+
+# Link the destructive raw block tests only into a separate test kernel.
+.PHONY: nvmeraw
+nvmeraw: $(BUILD_DIR)/tests/nvme.bin
+	$(PYTHON) tools/qemu-test.py nvmeraw "$<"
+
+$(BUILD_DIR)/tests/nvme.bin: tests/nvme.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -mgeneral-regs-only -O2 -c -o $(BUILD_DIR)/tests/nvme.o $<
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld --wrap=fs_init \
+		-o $(BUILD_DIR)/tests/nvme.elf $(ASM_OBJ) $(KERNEL_OBJS) $(BUILD_DIR)/tests/nvme.o
+	$(OBJCOPY) -O binary $(BUILD_DIR)/tests/nvme.elf $@

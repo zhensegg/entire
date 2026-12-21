@@ -1,11 +1,14 @@
 """Build fresh x86-64 images, then run isolated regression and protection checks."""
 
+import argparse
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import time
+
+from disk_test_image import disk_options
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = (
@@ -25,7 +28,7 @@ SUITES = (
 )
 
 
-def console_test(build, command=None, *, reuse=False, version=None):
+def console_test(build, command=None, *, reuse=False, version=None, disk="ata"):
     # Only use the credential generated in this invocation's private directory.
     password = (build / "root-password.txt").read_text(encoding="ascii").strip()
     if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
@@ -35,7 +38,8 @@ def console_test(build, command=None, *, reuse=False, version=None):
     command = command or [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-m", "128", "-display", "none", "-no-reboot",
         "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
-        "-kernel", build / "kernel.bin", "-snapshot", "-hda", build / "entire.img",
+        "-kernel", build / "kernel.bin", "-snapshot", "-append", "disk=" + disk,
+        *disk_options(str(build / "entire.img").replace(",", ",,"), disk),
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
         deadline = time.monotonic() + 90
@@ -85,6 +89,9 @@ def console_test(build, command=None, *, reuse=False, version=None):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
+    args = parser.parse_args()
     qemu = os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64")
     subprocess.run([qemu, "--version"], check=True)
     failures = []
@@ -95,7 +102,7 @@ def main():
             subprocess.run(["make", "-s", f"BUILD_DIR={build}",
                             f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
         try:
-            console_test(build)
+            console_test(build, disk=args.disk)
             print("PASS console login, pipe, logout", flush=True)
             passed += 1
         except (OSError, RuntimeError) as error:
@@ -114,7 +121,7 @@ def main():
                 result = subprocess.run(
                     [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
                      build / image, "--memory", str(mib),
-                     "--timeout", str(timeout)], cwd=ROOT,
+                     "--timeout", str(timeout), "--disk", args.disk], cwd=ROOT,
                 )
                 if result.returncode:
                     failures.append(case)

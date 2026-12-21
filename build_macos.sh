@@ -15,7 +15,7 @@ case "$1" in
     test)
         make smoketest
         ;;
-    qemu-xm|blocktests|nvmeprobe|storage-check|audit64|release|release-check|stress64|longmode|xmtests|alltests|nettests|netstress|filetests|diskfaults|slowdisk|diskoutage|identitytests|ttytests|toolchain-check)
+    qemu-xm|blocktests|nvmeprobe|nvmeraw|storage-check|audit64|release|release-check|stress64|longmode|xmtests|alltests|nettests|netstress|filetests|diskfaults|slowdisk|diskoutage|identitytests|ttytests|toolchain-check)
         make "$1"
         ;;
     clean)

@@ -33,7 +33,7 @@ def fat_space_info(fat):
 def disk_options(path, transport, options=""):
     backend = f"file={path},format=raw{options}"
     if transport == "ata":
-        return ["-drive", backend + ",if=ide"]
+        return ["-drive", backend + ",if=ide,id=entire_disk"]
     if transport == "nvme":
         return ["-drive", backend + ",if=none,id=entire_disk",
                 "-device", "nvme,drive=entire_disk,serial=EntireTest,logical_block_size=512"]
@@ -42,8 +42,6 @@ def disk_options(path, transport, options=""):
 
 @contextmanager
 def disk_test_image(image, write_faults=False, *, slow=False, outage=False, transport="ata"):
-    if (slow or outage) and transport != "ata":
-        raise ValueError("the timeout tests require the ATA monitor commands")
     with tempfile.TemporaryDirectory(prefix="entire-disks-") as work:
         boot = Path(work) / "entire.img"
         fat = Path(work) / "fat32.img"
@@ -165,14 +163,12 @@ def disk_test_image(image, write_faults=False, *, slow=False, outage=False, tran
                 'errno = "5"\nimmediately = "on"\n'
             )
             config_path = str(config).replace(",", ",,")
-            failed = ["-drive", f"file=blkdebug:{config_path}:{path},format=raw,if=ide,"
-                      "rerror=report,werror=report"]
-            yield (["-drive", drive[1] + ",id=outage"], failed, verify)
+            failed = disk_options(f"blkdebug:{config_path}:{path}", transport, ",rerror=report,werror=report")
+            yield (drive, failed, verify)
         elif slow:
-            # First allow steady progress, then stall the second sector past
-            # the ATA deadline on a fresh boot. Neither run injects errors.
-            delayed = ["-drive", drive[1] + ",throttling.iops-write=8"]
-            stalled = ["-drive", drive[1] + ",id=slowdrive,throttling.bps-write=64"]
+            # First allow steady progress, then stall writes on a fresh boot.
+            delayed = disk_options(path, transport, ",throttling.iops-write=8")
+            stalled = disk_options(path, transport, ",throttling.bps-write=64")
             yield (delayed, stalled, verify)
         elif write_faults:
             config = Path(work) / "write-faults.conf"

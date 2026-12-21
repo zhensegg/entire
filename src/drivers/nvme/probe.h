@@ -12,4 +12,7 @@ struct nvme_pci_device {
 // Read-only discovery on PCI bus 0. No MMIO mapping, DMA or controller reset.
 int nvme_probe(struct nvme_pci_device* controller);
 
+uint64_t nvme_claim_bar(const struct nvme_pci_device* pci);
+void nvme_bus_master(const struct nvme_pci_device* pci, int enable);
+
 #endif
