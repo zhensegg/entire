@@ -90,7 +90,7 @@ make CPUS=32 DISK=nvme audit64
 - Each mixed run also starts 128 disk workers in 32 rounds. Ring 3 CPUID
   reports must cover every active processor exactly once per complete
   rotation. The runner compares the number of distinct IDs with QEMU's
-  requested count. Workers check Ext2 and FAT32 contents, queued I/O,
+  requested count. Workers check the root disk and FAT32 contents, queued I/O,
   pipe timeouts and cleanup. The host checks both filesystems after exit.
 - `slowdisk` parks three tasks behind the disk worker and sends SIGKILL to
   the middle waiter. The other two must return successfully and the disk

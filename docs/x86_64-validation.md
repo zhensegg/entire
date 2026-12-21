@@ -9,8 +9,9 @@ port 15555 on loopback. The largest guest is configured with 5 GiB of RAM.
 Use `make CPUS=32 DISK=nvme audit64` for the 32-CPU matrix and
 [`make smp-check`](smp.md) for all supported processor counts.
 
-The runner builds both a locked template and a provisioned image in a private
-temporary directory. Interactive input goes to a new QEMU instance via its
+The runner builds locked and provisioned images in a private temporary
+directory. The main suites use Ext4. The journal suite checks recovery
+and independent replay. Ext2 sector fault fixtures run on control disks. Interactive input goes to a new QEMU instance via its
 monitor. Only the newly generated password is used. Guests run against snapshots
 or temporary copies. Each suite must return its expected status and print its
 own completion markers. A failed suite leaves the final status nonzero.
@@ -18,7 +19,7 @@ own completion markers. A failed suite leaves the final status nonzero.
 ## Review scope
 
 The checks cover the guest boundary between Ring 3 and the kernel, process and
-descriptor ownership, access to Ext2 objects under real and effective IDs,
+descriptor ownership, access to Ext4 objects under real and effective IDs,
 and error handling during asynchronous operations. The trusted base includes
 the build host, boot configuration, kernel and original disk image. The test
 operator controls QEMU boot arguments, including modes that start privileged
@@ -31,8 +32,8 @@ test programs. Only use those modes on disposable images.
 | Memory and interrupts | Kernel text, constants, writable data, guard pages, direct-map exclusions, user mapping flags, copy-on-write, low-memory rollback, high frames, all 256 IDT descriptors, TSS and emergency stacks. |
 | Processes | Preemption, x87/SSE state, fork and exec, exit status, orphan and zombie cleanup, signal permissions, denied waits and interruption during pipe reads or a timed queue wait. |
 | Accounts | Input boundaries, clearing incomplete input, account creation, password changes, real and effective IDs, protected files and disk worker credentials. |
-| Ext2 access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
-| Storage | Byte equality after multi-megabyte queued transfers on Ext2 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
+| Root filesystem access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
+| Storage | Byte equality after multi-megabyte queued transfers on Ext4 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
 | Network | ICMP, TCP and UDP round trips, socket aliases after fork and dup2, concurrent streams, queue pressure, packet loss and reordering in the QEMU test setup. |
 
@@ -91,7 +92,7 @@ During a second boot the monitor limits writes to 64 bytes per second,
 then applies the same limit to reads in a separate phase. It lifts each
 limit only after the guest receives the corresponding error completion.
 Both timeouts and all recovery checks run on the same ring in one VM.
-The Ext2 overwrite uses identical bytes because a timed-out command can
+The root disk overwrite uses identical bytes because a timed-out command can
 still reach the disk.
 
 A late read used to leave DRQ asserted with status `0x58`. The next
@@ -238,4 +239,4 @@ isolation against arbitrary hostile programs or disk images. The checks support 
 virtual CPUs, a trusted boot path, emulated devices and local test peers.
 Real hardware, systems above 32 CPUs, physical power loss and external networks
 remain outside this matrix. FAT32 is tested for data integrity and recovery.
-The Unix ownership checks apply to Ext2.
+Unix ownership applies to both Ext4 and Ext2.

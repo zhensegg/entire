@@ -92,12 +92,15 @@ toolchain-check:
 USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
-FS ?= ext2
+FS ?= ext4
 ifeq ($(FS),ext4)
 IMAGE_DIR = $(BUILD_DIR)/ext4
-ifneq ($(filter diskfaults slowdisk diskoutage storage-check audit64 release release-check,$(MAKECMDGOALS)),)
-$(error This target requires FS=ext2. Use ext4-check for journal recovery tests)
-endif
+# The older fault fixture addresses specific 1 KiB Ext2 sectors. Run
+# it on an isolated control disk after the journal recovery suite.
+QEMU_TESTS := $(filter-out diskfaults,$(QEMU_TESTS))
+diskfaults: ext4-check
+	$(MAKE) FS=ext2 IMAGE_DIR=$(BUILD_DIR)/tests/ext2 diskfaults
+
 format_root = mke2fs -t ext4 -b 4096 -I 256 -O none,extent,filetype,has_journal,sparse_super,large_file -E lazy_itable_init=0 $(IMAGE)
 image_mkdir = debugfs -w -R "mkdir $(1)" $(IMAGE)
 image_write = debugfs -w -R "write $(1) $(2)" $(IMAGE)

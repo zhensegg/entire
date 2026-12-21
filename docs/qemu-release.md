@@ -21,10 +21,15 @@ cd zhensegg-entire-x86_64-qemu
 python3 run-qemu.py
 ```
 
-The first run creates a private writable disk in `vm-x86_64/`. Log in as
+The first run creates a private writable Ext4 disk in `vm-x86_64/`. Log in as
 `root` with the initial password stored in `vm-x86_64/root-password.txt`.
 Keep it private. Run `passwd` in the guest to change the password. Subsequent
 launches reuse your disk. The packaged `entire.img` stays locked.
+
+The kernel replays the journal at startup if a write was interrupted.
+Existing compatible VM directories retain their original filesystem and
+password. Use a fresh `--state-dir` to try Ext4 alongside an older Ext2 VM.
+Keep a backup before replacing your existing VM.
 
 Try `fetch`, `sleep 10000 &` followed by `ps`, and `ping 10.0.2.2`.
 Use `exit` to return to the login screen.

@@ -238,7 +238,7 @@ def main():
             "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
             "filetests": ["ROOT_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
                           "ROOT_OFFSETS_OK", "FAT32_OFFSETS_OK"],
-            "slowdisk": ["EXT2_SLOW_URING_OK", "FAT32_SLOW_URING_OK"],
+            "slowdisk": ["ROOT_SLOW_URING_OK", "FAT32_SLOW_URING_OK"],
             "diskfaults": ["EXT2_WRITE_FAULT_OK", "EXT2_METADATA_WRITE_FAULT_OK",
                            "SHADOW_INODE_WRITE_FAULT_OK", "FAT32_WRITE_FAULT_OK"],
             "alltests": ["[PASS] access/no-search", "[PASS] access/write-setid",

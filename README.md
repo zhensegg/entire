@@ -8,7 +8,7 @@
   An x86-64 operating system built around its own kernel, drivers, and user space.
 </p>
 
-Entire boots in QEMU, mounts an Ext2 or [journaled Ext4](docs/ext4.md) root filesystem, and runs ELF64 programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
+Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by default, and runs ELF64 programs in user mode. Files, pipes, and sockets share a common descriptor interface. Its asynchronous I/O queue can write a multi-megabyte file with a single request while the kernel reuses a 32 KiB transfer buffer. The same queue can receive TCP or UDP data, with a timed wait that leaves pending requests available for later completion.
 
 ## Inside Entire
 
@@ -50,15 +50,15 @@ works with the QEMU test targets and `audit64`.
 Use `make CPUS=32 DISK=nvme run` or `CPUS=32 DISK=nvme ./build_macos.sh run`
 for [SMP scheduling](docs/smp.md) on QEMU PC. The default is one CPU.
 
-The build places `kernel.bin`, `kernel.elf` (debug symbols) and `entire.img`
-in `build-x86_64/`. Log in as `root` with the initial password from
-`build-x86_64/root-password.txt`. Keep that file private. Rebuilding the
-image replaces its contents and generates a new password. Back up your VM
-before rebuilding.
+The build places `kernel.bin` and `kernel.elf` in `build-x86_64/`.
+The default [Ext4](docs/ext4.md) disk is `build-x86_64/ext4/entire.img`.
+Log in as `root` with the password in `build-x86_64/ext4/root-password.txt`.
+Keep it private. Rebuilding the selected image replaces its contents and
+generates a new password. Back up your VM before rebuilding.
 
-For [Ext4](docs/ext4.md), use `make FS=ext4 DISK=nvme run` or
-`FS=ext4 DISK=nvme ./build_macos.sh run`. The image and initial password
-live in `build-x86_64/ext4/`. Ext2 remains the default.
+`make FS=ext2 run` selects the optional Ext2 build. The default Ext4 build
+keeps the previous Ext2 image and password in `build-x86_64/` untouched.
+There is no automatic conversion of existing disks.
 
 Use `useradd <name>` to create an account and `passwd` to change your password.
 `exit` ends the console session and returns to the login prompt.
@@ -67,7 +67,7 @@ Use `useradd <name>` to create an account and `passwd` to change your password.
 
 Run `make release` or `./build_macos.sh release` to create
 `dist/zhensegg-entire-x86_64-qemu.tar.gz` and `dist/SHA256SUMS`. Packaging
-builds a fresh Ext2 template with root locked. The [release launcher](docs/qemu-release.md)
+builds a fresh Ext4 template with root locked. The [release launcher](docs/qemu-release.md)
 creates a private VM and a unique password on first use.
 
 Run `make release-check` to build, verify and unpack the archive, then boot
@@ -97,20 +97,20 @@ for the tested arithmetic operations. For an independent check, see the
 
 | Command | What it verifies |
 | --- | --- |
-| `./build_macos.sh test` | Kernel boot and a read from the Ext2 boot image. |
+| `./build_macos.sh test` | Kernel boot and a read from the Ext4 boot image. |
 | `./build_macos.sh identitytests` | Console authentication, account creation, password changes, and protection of the password database. |
 | `./build_macos.sh ttytests` | Keyboard input isolation and Ctrl+C during a foreground pipeline. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
 | `./build_macos.sh storage-check` | [ATA and NVMe comparison](docs/nvme.md). Checks large file transfers, write errors and remounts on both drivers. Also verifies NVMe I/O across 2 TiB and flush errors using disposable disks. Requires `qemu-img` and `qemu-io`. |
-| `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext2 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
-| `./build_macos.sh slowdisk` | Ext2 and FAT32 writes at eight disk writes per second. Checks pipe progress, wait timeouts and data after shutdown. A second boot forces write and read timeouts, then verifies queued and fresh I/O on the same ring without a reboot. |
+| `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext4 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
+| `./build_macos.sh slowdisk` | Ext4 and FAT32 writes at eight disk writes per second. Checks pipe progress, wait timeouts and data after shutdown. A second boot forces write and read timeouts, then verifies queued and fresh I/O on the same ring without a reboot. |
 | `./build_macos.sh diskoutage` | Repeated disk timeouts and persistent read/write errors. Checks two full rings, fork, timer and pipe progress, recovery on the original descriptors, and file integrity. |
 | `./build_macos.sh ext4-check` | Interrupt Ext4 writes and recovery in QEMU, inject disk errors, and verify independent journal replay with e2fsck. |
-| `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
+| `./build_macos.sh diskfaults` | Ext4 recovery plus injected write errors and remounts on a separate Ext2 and FAT32 control disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh smp-check` | Tests 1–32 CPUs, sparse APIC IDs, SMT and the CPU limit. Compares concurrent fork and disk I/O on 1, 2, 7 and 32 CPUs over ATA and NVMe. |
-| `./build_macos.sh stress64` | 32 rounds of four concurrent workers on Ext2 and FAT32, with TCP and UDP during the first round. Checks copy-on-write, queued I/O, timeouts, process cleanup and both filesystems after shutdown. |
+| `./build_macos.sh stress64` | 32 rounds of four concurrent workers on Ext4 and FAT32, with TCP and UDP during the first round. Checks copy-on-write, queued I/O, timeouts, process cleanup and both filesystems after shutdown. |
 
 The network tests use TCP and UDP port `15555` on host loopback. The disk tests build a temporary FAT32 partition with `mformat`. `stress64`, `slowdisk`, `diskoutage` and `diskfaults` use read-only `e2fsck` and `fsck.fat` checks. Install e2fsprogs and dosfstools for these commands. The fault test repeats the checks after reboot.
 

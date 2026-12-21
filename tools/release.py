@@ -1,4 +1,4 @@
-"""Build the x86-64 QEMU distribution from a fresh, locked Ext2 image."""
+"""Build the x86-64 QEMU distribution from a fresh, locked Ext4 image."""
 
 import hashlib
 from pathlib import Path
@@ -12,7 +12,7 @@ PACKAGE = "zhensegg-entire-x86_64-qemu"
 ARCHIVE = PACKAGE + ".tar.gz"
 FILES = {
     "kernel.bin": "kernel.bin",
-    "entire.img": "entire-locked.img",
+    "entire.img": "ext4/entire-locked.img",
     "run-qemu.py": ROOT / "tools/run-qemu.py",
     "init-credentials.py": ROOT / "tools/init-credentials.py",
     "README.md": ROOT / "docs/qemu-release.md",
@@ -30,7 +30,7 @@ def main():
     # Never package a development disk, even if it has the expected file name.
     with tempfile.TemporaryDirectory(dir=DIST) as directory:
         work = Path(directory)
-        subprocess.run(["make", "-s", "LOCK_ROOT=1",
+        subprocess.run(["make", "-s", "FS=ext4", "LOCK_ROOT=1",
                         f"BUILD_DIR={work.relative_to(ROOT)}", "all"], cwd=ROOT, check=True)
         archive = work / ARCHIVE
         with tarfile.open(archive, "w:gz") as tar:

@@ -4,7 +4,7 @@
 
 Run `make DISK=nvme run` or `DISK=nvme ./build_macos.sh run` on macOS.
 QEMU loads the kernel directly and exposes the usual raw disk image as an
-NVMe namespace. The kernel mounts the Ext2 or [Ext4](ext4.md) root from that namespace.
+NVMe namespace. The kernel mounts the [Ext4](ext4.md) or legacy Ext2 root from that namespace.
 Use `make run` for the ATA PIO reference path. Both commands use the same
 image in the selected build directory. Use separate build directories for
 independent writable installations.
@@ -64,7 +64,7 @@ make DISK=nvme audit64
 
 | Check | Coverage |
 | --- | --- |
-| `storage-check` | Host block tests, NVMe discovery and raw I/O, then the same `smoketest`, `filetests` and `diskfaults` on ATA and NVMe. Both filesystem fault runs reboot on the affected image and check Ext2 and FAT32 from the host. |
+| `storage-check` | Host block tests, NVMe discovery and raw I/O, then the same `smoketest`, `filetests` and `diskfaults` on ATA and NVMe. The default fault runs verify Ext4 replay and check Ext2 and FAT32 on a separate control disk. |
 | `nvmeprobe` | Missing controller, invalid selectors, absent namespace, unsupported 4 KiB sector format with ATA also present and PCI discovery on plain and fault-injecting backends. |
 | `nvmeraw` | A separate test kernel uses disposable disks. NSID 7, two-entry queues, an unaligned buffer, 17 sectors crossing 2 TiB, end-of-namespace checks and an injected Flush failure. The host checks both images independently. |
 | `slowdisk` | Delayed transfers and late read and write completions while other queued work progresses. |

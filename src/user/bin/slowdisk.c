@@ -125,7 +125,7 @@ static void recovery(void) {
     int ring = uring_create(4);
     CHECK(ring >= 0);
     // QEMU permits one write before throttling. Consume it with a single
-    // FAT sector so the first Ext2 command stalls at either transfer size.
+    // FAT sector so the first root disk command stalls at either transfer size.
     int prime = open(paths[1]);
     CHECK(prime >= 0 && write(prime, data, 1) == 1 && close(prime) == 0);
     stall(ring, URING_OP_WRITE);
@@ -164,7 +164,7 @@ int main(void) {
     }
     CHECK(len == 1 && copy[0] == 'A');
     slow_write(paths[0]);
-    print("EXT2_SLOW_URING_OK\n");
+    print("ROOT_SLOW_URING_OK\n");
     slow_write(paths[1]);
     print("FAT32_SLOW_URING_OK\n");
     return 0;

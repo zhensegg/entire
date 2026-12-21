@@ -53,13 +53,15 @@ def disk_test_image(image, write_faults=False, *, slow=False, outage=False, tran
             # Start with allocated files, then force both drivers to extend them.
             seed = Path(work) / "seed"
             seed.write_bytes(b"A")
-            subprocess.run(["e2cp", seed, f"{boot}:/slow.bin"], check=True)
+            subprocess.run(["debugfs", "-w", "-R", f"write {seed} /slow.bin", boot],
+                           check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["mcopy", "-i", fat, seed, "::slow.bin"], check=True)
             cluster_bytes, free_before = fat_space_info(fat)
         if outage:
             fixture = Path(work) / "outage"
             fixture.write_bytes(b"A" * 1024)
-            subprocess.run(["e2cp", fixture, f"{boot}:/outage.bin"], check=True)
+            subprocess.run(["debugfs", "-w", "-R", f"write {fixture} /outage.bin", boot],
+                           check=True, stdout=subprocess.DEVNULL)
             subprocess.run(["mcopy", "-i", fat, fixture, "::outage.bin"], check=True)
         fault_sectors = []
         if write_faults:

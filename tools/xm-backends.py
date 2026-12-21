@@ -46,7 +46,7 @@ def passed(serial):
 
 def bochs(work, share):
     print("=== Bochs ===", flush=True)
-    # Use private copies. The kernel may write to Ext2 during boot.
+    # Use private copies. The kernel may write to the root disk during boot.
     shutil.copyfile(work / "entire-locked.img", work / "disk.img")
     for name in ("BIOS-bochs-latest", "VGABIOS-lgpl-latest.bin"):
         shutil.copyfile(share / name, work / name)
@@ -128,7 +128,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix="entire-xm-") as directory:
         work = Path(directory)
         subprocess.run(["make", "-s", f"BUILD_DIR={work}",
-                        "LOCK_ROOT=1", "all"], cwd=ROOT, check=True)
+                        "FS=ext4", "LOCK_ROOT=1", "all"], cwd=ROOT, check=True)
+        (work / "ext4" / "entire-locked.img").rename(work / "entire-locked.img")
         if (work / "entire-locked.img").stat().st_size != 64 << 20:
             raise ValueError("Bochs disk geometry requires a 64 MiB image")
         make_floppy(work)

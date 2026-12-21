@@ -38,7 +38,7 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
     command = command or [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-m", "128", "-display", "none", "-no-reboot",
         "-smp", str(cpus), "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
-        "-kernel", build / "kernel.bin", "-snapshot", "-append", "disk=" + disk,
+        "-kernel", build.parent / "kernel.bin", "-snapshot", "-append", "disk=" + disk,
         *disk_options(str(build / "entire.img").replace(",", ",,"), disk),
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
@@ -99,11 +99,18 @@ def main():
     passed = 0
     with tempfile.TemporaryDirectory(prefix="entire-audit-") as workdir:
         build = Path(workdir)
-        for locked in (1, 0):
-            subprocess.run(["make", "-s", f"BUILD_DIR={build}",
-                            f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
+        for fs in ("ext2", "ext4"):
+            for locked in (1, 0):
+                subprocess.run(["make", "-s", f"BUILD_DIR={build}", f"FS={fs}",
+                                f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
+        recovery = subprocess.run(["make", "-s", f"BUILD_DIR={build}",
+                                   f"DISK={args.disk}", f"CPUS={args.cpus}", "ext4-check"], cwd=ROOT)
+        if recovery.returncode:
+            failures.append("Ext4 journal recovery")
+        else:
+            passed += 1
         try:
-            console_test(build, disk=args.disk, cpus=args.cpus)
+            console_test(build / "ext4", disk=args.disk, cpus=args.cpus)
             print("PASS console login, pipe, logout", flush=True)
             passed += 1
         except (OSError, RuntimeError) as error:
@@ -116,12 +123,13 @@ def main():
             for mib in sizes:
                 # Exercise a failed first password insertion as well as replacement.
                 locked = suite == "diskfaults" and mib == 16
+                root = build if suite == "diskfaults" else build / "ext4"
                 image = "entire-locked.img" if locked else "entire.img"
                 case = f"{suite} {mib} MiB" + (" locked" if locked else "")
                 timeout = 300 if suite in ("identitytests", "stress64") else 120
                 result = subprocess.run(
                     [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
-                     build / image, "--memory", str(mib),
+                     root / image, "--memory", str(mib),
                      "--timeout", str(timeout), "--disk", args.disk, "--cpus", str(args.cpus)], cwd=ROOT,
                 )
                 if result.returncode:

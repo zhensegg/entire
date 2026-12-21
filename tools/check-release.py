@@ -40,6 +40,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="entire-release-") as directory:
         package = unpack(Path(directory))
         template = package / "entire.img"
+        subprocess.run(["e2fsck", "-fn", template], check=True)
         original = hashlib.sha256(template.read_bytes()).digest()
         launch = [sys.executable, package / "run-qemu.py"]
         legacy = package / "vm"
@@ -61,13 +62,16 @@ def main():
         password = (state / "root-password.txt").read_bytes()
         console_test(state, launch + ["--headless"], version=version)
         console_test(state, launch + ["--headless"], reuse=True)
+        if b"entire: root=ext4 data=journal" not in (state / "console.log").read_bytes().splitlines():
+            raise RuntimeError("release did not boot a journaled Ext4 root")
+        subprocess.run(["e2fsck", "-fn", state / "entire.img"], check=True)
         if (state / "root-password.txt").read_bytes() != password:
             raise RuntimeError("launch reset initial credentials")
         if (legacy / "entire.img").read_bytes() != b"legacy":
             raise RuntimeError("legacy VM was modified")
         if hashlib.sha256(template.read_bytes()).digest() != original:
             raise RuntimeError("release template was modified")
-        print("RELEASE_OK x86_64 archive, provisioning, login, fetch, pipe, logout and disk persistence")
+        print("RELEASE_OK x86_64 Ext4 archive, provisioning, login, fetch, pipe, logout and disk persistence")
 
 
 if __name__ == "__main__":
