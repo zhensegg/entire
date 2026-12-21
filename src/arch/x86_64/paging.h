@@ -12,6 +12,8 @@
 #define USER_STACK_PAGES 4
 #define USER_STACK_BASE (USER_STACK_TOP - USER_STACK_PAGES * PAGE_SIZE)
 #define USER_HEAP_LIMIT (USER_STACK_BASE - PAGE_SIZE)
+// Reserve the top GiB below the main guard for guarded native stacks.
+#define USER_BRK_LIMIT (USER_HEAP_LIMIT - (1ul << 30))
 
 static inline void* pmm_address(uintptr_t physical) {
     return (void*)(DIRECT_BASE + physical);

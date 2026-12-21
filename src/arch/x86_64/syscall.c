@@ -1,5 +1,6 @@
 #include "process.h"
 #include "abi/system.h"
+#include "abi/thread.h"
 #include "drivers/pit/pit.h"
 #include "drivers/vga/vga.h"
 #include "drivers/rtc/rtc.h"
@@ -13,6 +14,13 @@ static int check_range(uintptr_t addr, size_t size, int writable, int prepare) {
     if (addr < USER_IMAGE_BASE || addr >= USER_STACK_TOP || size > USER_STACK_TOP - addr)
         return 0;
     pte_t* root = active_root();
+    // A concurrent brk can still fail and roll back its provisional pages.
+    // A syscall may keep a pointer across sleeps only below the committed
+    // break or in the stack arena. uring revalidates each borrowed mapping
+    // under the scheduler lock, without carrying a mapping across sleeps.
+    struct process* p = current_task->process;
+    if (p && addr < USER_BRK_LIMIT &&
+        addr + size > ((p->heap_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul))) return 0;
     for (uintptr_t page = addr & ~(PAGE_SIZE - 1ul); page < addr + size; page += PAGE_SIZE) {
         pte_t entry = vmm_lookup(root, page);
         if ((entry & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
@@ -45,28 +53,45 @@ static int copy_string(char* dst, size_t capacity, uintptr_t addr) {
 
 static uintptr_t heap_break(uintptr_t requested) {
     struct process* p = current_task->process;
-    if (!requested) return p->heap_end;
-    if (requested < p->heap_start || requested > USER_HEAP_LIMIT) return -1;
+    uintptr_t flags = irq_save();
+    uintptr_t result = (uintptr_t)-1;
+    if (!requested) {
+        result = p->heap_end;
+        goto out;
+    }
+    // A blocking syscall on another CPU may already hold a validated
+    // pointer. Shrinking is safe only after all workers have been joined.
+    if (p->heap_busy || requested < p->heap_start || requested > USER_BRK_LIMIT ||
+        (p->threads && requested < p->heap_end)) goto out;
+    p->heap_busy = 1;
+    irq_restore(flags);
+
     uintptr_t old = (p->heap_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul);
     uintptr_t top = (requested + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul);
     pte_t* root = current_task->page_dir;
-    if (top > old && top - old > memory_get_free()) return -1;
+    if (top > old && top - old > memory_get_free()) goto finish;
     for (uintptr_t addr = old; addr < top; addr += PAGE_SIZE) {
         void* page = pmm_alloc_page();
-        if (!page || current_task->signal || vmm_map_page_ex(root, addr, pmm_physical(page),
-                                                           PAGE_USER | PAGE_WRITE | PAGE_NX) < 0) {
+        if (!page || current_task->signal ||
+            vmm_map_page_ex(root, addr, pmm_physical(page),
+                            PAGE_USER | PAGE_WRITE | PAGE_NX) < 0) {
             if (page) pmm_free_page(page);
             while (addr > old) {
                 addr -= PAGE_SIZE;
                 vmm_free_user_page(root, addr);
             }
-            return -1;
+            goto finish;
         }
     }
     for (uintptr_t addr = top; addr < old; addr += PAGE_SIZE)
         vmm_free_user_page(root, addr);
-    p->heap_end = requested;
-    return requested;
+    p->heap_end = result = requested;
+finish:
+    flags = irq_save();
+    p->heap_busy = 0;
+out:
+    irq_restore(flags);
+    return result;
 }
 
 static uintptr_t dispatch(struct interrupt_frame* frame) {
@@ -74,6 +99,16 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
     uintptr_t a = frame->rdi, b = frame->rsi, c = frame->rdx;
     uintptr_t d = frame->r10, e = frame->r8;
     char path[EXEC_PATH_SIZE], args[EXEC_ARGS_SIZE];
+    // Only the leader with no outstanding join records can replace the
+    // image, duplicate descriptors/VM or change the credential snapshot.
+    switch (frame->rax) {
+        case 4: case 18: case 19: case 26: case 28: case 34: {
+            uintptr_t flags = irq_save();
+            int enabled = !p->threads && !p->exiting;
+            irq_restore(flags);
+            if (!enabled) return -1;
+        }
+    }
     switch (frame->rax) {
         case 1:
             if (!task_console_can_write() || !copy_string(args, sizeof(args), a)) return -1;
@@ -113,9 +148,10 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         case 14: {
             if (b > __INT_MAX__) return -1;
             if (!validate_user_buffer((void*)a, b, 1)) return -1;
-            size_t bytes = strlen(fs_get_cwd()) + 1;
+            fs_copy_cwd(path);
+            size_t bytes = strlen(path) + 1;
             if (bytes > b || !prepare_user_write((void*)a, bytes)) return -1;
-            memcpy((void*)a, fs_get_cwd(), bytes);
+            memcpy((void*)a, path, bytes);
             return 0;
         }
         case 15:
@@ -174,9 +210,7 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         case 30:
             return copy_string(path, sizeof(path), a) ? fs_chmod(path, b) : -1;
         case 31: {
-            unsigned int old = current_task->umask;
-            current_task->umask = a & 0777;
-            return old;
+            return __atomic_exchange_n(&p->files.umask, a & 0777, __ATOMIC_RELAXED);
         }
         case 32:
             if (!copy_string(path, sizeof(path), a) || !user_buffer(b, sizeof(struct fs_stat), 1))
@@ -202,6 +236,28 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
                 !copy_string(path, sizeof(path), a) || (c && !user_buffer(b, c, 0)) ||
                 (e && !user_buffer(d, e, 0))) return -1;
             return fs_replace_file(path, (const char*)b, c, (const char*)d, e);
+        case SYS_THREAD_CREATE:
+            return thread_create_native(a, b, c);
+        case SYS_THREAD_EXIT:
+            thread_exit_native(a);
+        case SYS_THREAD_JOIN:
+            return a && a <= __INT_MAX__ ? thread_join_native(a) : (uintptr_t)-1;
+        case SYS_THREAD_ID:
+            return thread_id();
+        case SYS_SET_TLS: {
+            if ((a & 7) || !user_buffer(a, sizeof(uintptr_t), 1)) return -1;
+            uintptr_t flags = irq_save();
+            current_task->fs_base = a;
+            set_fs_base(a);
+            irq_restore(flags);
+            return 0;
+        }
+        case SYS_FUTEX_WAIT:
+            return futex_wait_native(a, b, c);
+        case SYS_FUTEX_WAKE:
+            return futex_wake_native(a, b);
+        case SYS_CPU_COUNT:
+            return cpu_count();
         case 100:
             return sys_uring_create(a);
         case 101: {

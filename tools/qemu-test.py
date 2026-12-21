@@ -80,7 +80,7 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
-                                         "identitytests", "ttytests", "longmode", "xmtests", "stress64", "smptopology"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "threadtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
@@ -109,6 +109,7 @@ def main():
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
+        "threadtests": ("threadtests", "ALLTESTS_EXIT status=0"),
         "stress64": ("stress64", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
         "nettests": ("nettests", "ALLTESTS_EXIT status=0"),
@@ -232,6 +233,8 @@ def main():
                         "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
+            "threadtests": [f"THREAD_CPUS_{args.cpus}_OK", "THREAD_COW_OK", "THREAD_TLS_HEAP_OK", "THREAD_FUTEX_OK",
+                            "THREAD_FILES_OK", "THREAD_JOIN_OK", "THREAD_EXIT_OK"],
             "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
                          "LIVE_COW_SIGNAL_OK", "SMP_SHARED_OFFSET_OK", f"WORKER_CPUS_{args.cpus}_OK",
                          "MIXED_COW_IO_OK", "MIXED_REAP_OK"],
@@ -249,6 +252,8 @@ def main():
                               "[PASS] auth/login, account creation and password changes under real UID/GID"],
         }.get(args.test, [])
         checks.extend([selected, cpus])
+        if args.test == "threadtests" and args.memory == 16:
+            checks.append("THREAD_OOM_RECOVERY_OK")
         if args.test == "alltests" and args.memory >= 160:
             checks.append("[PASS] memory/above-128m")
         with disk as (drive, remount, check_disk), peers, faults as fault_options:

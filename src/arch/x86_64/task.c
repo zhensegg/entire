@@ -6,6 +6,7 @@
 #define TASK_PAGES (2 + STACK_PAGES)
 
 static struct task boot;
+static struct fs_context kernel_files = {.cwd = "/", .umask = 022};
 
 static int amd_fpu_pointers;
 
@@ -115,6 +116,7 @@ struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
         free_pages(task);
         return NULL;
     }
+    task->files = &kernel_files;
     task->entry = entry;
     task->arg = arg;
     task->page_dir = root ? root : kernel_page_dir;
@@ -158,8 +160,7 @@ static void idle_loop(void* arg) {
 int tasking_init(void) {
     if (!init_fx(&boot)) return 0;
     boot.running = 1;
-    boot.cwd[0] = '/';
-    boot.umask = 022;
+    boot.files = &kernel_files;
     current_task = &boot;
     boot.stack_top = (uintptr_t)&stack_top;
     boot.page_dir = kernel_page_dir;
@@ -183,7 +184,7 @@ int init_secondary_task(void) {
 }
 
 void release_task(struct task* task) {
-    if (task->page_dir != kernel_page_dir) destroy_address_space(task->page_dir);
+    if (!task->thread && task->page_dir != kernel_page_dir) destroy_address_space(task->page_dir);
     set_stack_guard((char*)task + PAGE_SIZE, 0);
     free_pages(task);
 }
@@ -230,6 +231,7 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     current_task->frame = frame;
     asm volatile("fxsave64 %0" : "=m"(current_task->fx));
     restore_fx(next);
+    set_fs_base(next->fs_base);
     if (next->page_dir != current_task->page_dir) activate_address_space(next->page_dir);
     set_kernel_stack(next->stack_top);
     current_task = next;

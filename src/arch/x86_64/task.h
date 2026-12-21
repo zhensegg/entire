@@ -50,13 +50,14 @@ struct task {
     enum { RUNNABLE, SLEEPING, WAITING, TIMED_WAIT, EXITED } state;
     unsigned int deadline;
     unsigned cpu, running, child_offset;
-    struct process *process, *waiting;
+    struct process* process;
     _Atomic unsigned int signal;
-    struct fd_node* fd_root;
-    unsigned int* socket_fds;
-    unsigned int socket_capacity;
-    char cwd[FS_PATH_MAX];
-    unsigned int euid, egid, umask;
+    struct fs_context* files;
+    unsigned int euid, egid;
+    // A worker borrows its leader's page_dir until it switches away.
+    struct native_thread *thread, *joining;
+    uintptr_t fs_base;
+    int leader_wait;
     int fork_in_progress, foreground_child;
     unsigned int console_session;
     void* waiting_for_io;
@@ -69,6 +70,7 @@ struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root);
 void enqueue_task(struct task* task);
 void discard_task(struct task* task);
 void reset_fx(void);
+void set_fs_base(uintptr_t base);
 
 extern char stack_top;
 void interrupts_init(void);

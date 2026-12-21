@@ -920,7 +920,7 @@ int ext2_create_file(const char* path) {
     uint32_t new_inum = ext2_allocate_inode();
     if (!new_inum) return -1;
     
-    unsigned int mask = current_task ? current_task->umask : 022;
+    unsigned int mask = current_task ? current_task->files->umask : 022;
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
     new_inode.i_mode = EXT2_S_IFREG | ((0666 & ~mask) & 07777);
@@ -956,7 +956,7 @@ int ext2_create_dir(const char* path) {
     uint32_t new_inum = ext2_allocate_inode();
     if (!new_inum) return -1;
     
-    unsigned int mask = current_task ? current_task->umask : 022;
+    unsigned int mask = current_task ? current_task->files->umask : 022;
     ext2_inode_t new_inode;
     memset(&new_inode, 0, sizeof(ext2_inode_t));
     new_inode.i_mode = EXT2_S_IFDIR | ((0777 & ~mask) & 07777);

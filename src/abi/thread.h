@@ -1,0 +1,20 @@
+#ifndef ENTIRE_ABI_THREAD_H
+#define ENTIRE_ABI_THREAD_H
+
+enum {
+    SYS_THREAD_CREATE = 37,
+    SYS_THREAD_EXIT,
+    SYS_THREAD_JOIN,
+    SYS_THREAD_ID,
+    SYS_SET_TLS,
+    SYS_FUTEX_WAIT,
+    SYS_FUTEX_WAKE,
+    SYS_CPU_COUNT
+};
+
+#define FUTEX_FOREVER (~0u)
+#define FUTEX_CHANGED 1
+#define FUTEX_TIMEOUT 2
+#define NATIVE_STACK_BYTES (32u * 1024)
+
+#endif

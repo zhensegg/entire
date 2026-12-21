@@ -76,7 +76,7 @@ blocktests:
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/block.c src/drivers/block/block.c -o "$(BUILD_DIR)/tests/block"
 	"$(BUILD_DIR)/tests/block"
 
-QEMU_TESTS = nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
+QEMU_TESTS = threadtests nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.
@@ -89,7 +89,7 @@ toolchain-check:
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -e probe_start -o "$(BUILD_DIR)/toolchain/probe.elf" \
 		"$(BUILD_DIR)/toolchain/probe-asm.o" "$(BUILD_DIR)/toolchain/probe-c.o"
 
-USER_LIB_SRCS = src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
+USER_LIB_SRCS = src/lib/thread.c src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
 FS ?= ext4
@@ -134,7 +134,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/process_tests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/process_tests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -165,6 +165,13 @@ run debug: $(IMAGE)
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+.PHONY: thread-check
+thread-check: $(IMAGE)
+	@set -e; for cpus in 1 2 4 7 8 16 32; do \
+		echo "threadtests $(DISK) $$cpus CPU(s)"; \
+		$(PYTHON) tools/qemu-test.py threadtests "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $$cpus --memory 16; \
+	done
 
 # Run sequentially because each stress guest uses the same host ports.
 .PHONY: smp-check smp-topology

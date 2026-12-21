@@ -26,6 +26,9 @@ task, current task, retirement slot and circular task list. The IDT is
 shared. Each parent places successive children on successive CPUs, starting
 with the CPU after its own and wrapping at the online count. Initial tasks
 and I/O workers stay on CPU 0. Affinity is fixed for the task's lifetime.
+[Springtrap native threads](springtrap/README.md) share their process's
+address space and file context. Nested creates use the leader's placement
+cursor. The scheduler restores the incoming thread's FS base on each switch.
 
 The PIT on the BSP advances the system clock. It sends at most one pending
 scheduling IPI per AP with work, including sleepers with deadlines. An

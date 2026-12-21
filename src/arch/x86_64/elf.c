@@ -38,8 +38,8 @@ static void* new_page(pte_t* root, uintptr_t addr, pte_t flags) {
 static int load_segment(struct image* image, const struct program_header* ph,
                         int fd, size_t size) {
     if (ph->filesz > ph->memsz || ph->offset > size || ph->filesz > size - ph->offset ||
-        ph->vaddr < USER_IMAGE_BASE || ph->vaddr >= USER_HEAP_LIMIT ||
-        ph->memsz > USER_HEAP_LIMIT - ph->vaddr) return 0;
+        ph->vaddr < USER_IMAGE_BASE || ph->vaddr >= USER_BRK_LIMIT ||
+        ph->memsz > USER_BRK_LIMIT - ph->vaddr) return 0;
     if (ph->align > 1 && ((ph->align & (ph->align - 1)) ||
         ((ph->vaddr ^ ph->offset) & (ph->align - 1)))) return 0;
 

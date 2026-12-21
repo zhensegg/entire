@@ -111,7 +111,7 @@ static int netfs_bind(char* path, void** state) {
         socket = lookup_binding(proto, id);
         if (!socket || !socket->refs || socket->closed) return -1;
         unsigned int index = binding_index(socket);
-        if (index >= current_task->socket_capacity || !current_task->socket_fds[index]) return -1;
+        if (index >= current_task->files->socket_capacity || !current_task->files->socket_fds[index]) return -1;
     }
     socket->refs++;
     *state = socket;

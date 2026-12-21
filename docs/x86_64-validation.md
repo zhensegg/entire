@@ -37,6 +37,16 @@ test programs. Only use those modes on disposable images.
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
 | Network | ICMP, TCP and UDP round trips, socket aliases after fork and dup2, concurrent streams, queue pressure, packet loss and reordering in the QEMU test setup. |
 
+## Native threads
+
+The audit runs [Springtrap stage 1](springtrap/README.md) with 16 and
+128 MiB at the selected CPU count. The 16 MiB guest must recover from
+repeated thread creation failures under memory pressure. Run
+`make thread-check` to exercise the separate CPU matrix. Each guest
+verifies the logical CPU count against distinct APIC IDs observed from
+Ring 3. These checks cover correctness and forward progress. Timing
+comparisons require separate benchmarks.
+
 ## Mixed workload
 
 Run `make stress64` for one 128 MiB guest. The full audit also runs it with

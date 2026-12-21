@@ -33,6 +33,7 @@ static void finish_qemu_test(int status) {
 
 void start_userspace(const char* cmdline) {
     int longmode = has_boot_option(cmdline, "longmode");
+    int threads = has_boot_option(cmdline, "threadtests");
     int mixed = has_boot_option(cmdline, "stress64");
     int disk_remount = has_boot_option(cmdline, "diskremount");
     int outage = has_boot_option(cmdline, "diskoutage");
@@ -96,9 +97,10 @@ void start_userspace(const char* cmdline) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (longmode || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
+    if (longmode || threads || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
         file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests")) {
-        serial_write(longmode ? "entire: ELF64 process tests\n" :
+        serial_write(threads ? "entire: native thread tests\n" :
+                     longmode ? "entire: ELF64 process tests\n" :
                      disk_remount ? "entire: disk remount tests\n" :
                      outage ? "entire: disk outage tests\n" :
                      slow_disk ? "entire: delayed disk tests\n" :
@@ -119,6 +121,7 @@ void start_userspace(const char* cmdline) {
         int pid = tty_suite ? elf_load_console("/bin/ttytests.elf") :
                   outage ? elf_load_console("/bin/diskoutage.elf") :
                   slow_disk ? elf_load_console("/bin/slowdisk.elf") : elf_load(
+                           threads ? "/bin/threadtests.elf" :
                            longmode ? "/bin/process_tests.elf" :
                            disk_remount ? "/bin/diskremount.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :

@@ -29,17 +29,18 @@ static struct process* new_process(pte_t* root) {
         destroy_address_space(root);
         return NULL;
     }
-    if (fs_init_task_files(task, current_task) < 0) {
+    *p = (struct process){.task = task, .parent = current_task};
+    task->files = &p->files;
+    if (fs_init_context(task->files, current_task->files) < 0) {
         release_task(task);
         kfree(p);
         return NULL;
     }
-    *p = (struct process){.task = task, .parent = current_task};
     task->euid = current_task->euid;
     task->egid = current_task->egid;
-    task->umask = current_task->umask;
+    p->files.umask = current_task->files->umask;
     task->console_session = current_task->console_session;
-    strcpy(task->cwd, current_task->cwd);
+    fs_copy_cwd(p->files.cwd);
     if (current_task->process) {
         p->uid = current_task->process->uid;
         p->gid = current_task->process->gid;
@@ -102,6 +103,7 @@ int fork_process(const struct interrupt_frame* frame) {
     const struct process* parent = current_task->process;
     p->heap_start = parent->heap_start;
     p->heap_end = parent->heap_end;
+    p->task->fs_base = current_task->fs_base;
     memcpy(p->name, parent->name, sizeof(p->name));
     *p->task->frame = *frame;
     p->task->frame->rax = 0;
@@ -121,6 +123,8 @@ int exec_process(struct interrupt_frame* frame, const char* path, const char* ar
     current_task->page_dir = image.page_dir;
     activate_address_space(image.page_dir);
     install_image(current_task->process, &image, frame, path);
+    current_task->fs_base = 0;
+    set_fs_base(0);
     reset_fx();
     irq_restore(flags);
     destroy_address_space(old);
@@ -138,13 +142,14 @@ int wait_for_task(int pid) {
     uintptr_t flags = irq_save();
     struct process* child = find_process(pid);
     int status = -1;
-    if (child && child->parent == current_task) {
+    struct task* leader = current_task->process ? current_task->process->task : current_task;
+    if (child && child->parent == leader && !child->waiter) {
+        child->waiter = current_task;
         while (child->task && !current_task->signal) {
-            current_task->waiting = child;
             current_task->state = WAITING;
             yield();
-            current_task->waiting = NULL;
         }
+        child->waiter = NULL;
         if (!child->task) {
             status = child->status;
             reap(child);
@@ -157,6 +162,7 @@ int wait_for_task(int pid) {
 static void interrupt_task(struct task* task, unsigned int signal) {
     if (task->signal != 9) task->signal = signal;
     task->state = RUNNABLE;
+    stop_workers(task->process, signal);
 }
 
 static int foreground(struct task* task) {
@@ -171,7 +177,7 @@ int task_console_can_read(void) {
     if (!current_task->process) return 1;
     uintptr_t flags = irq_save();
     int allowed = console_pid && current_task->console_session == console_pid &&
-                  ((unsigned int)current_task->process->pid == console_pid || foreground(current_task));
+                  ((unsigned int)current_task->process->pid == console_pid || foreground(current_task->process->task));
     irq_restore(flags);
     return allowed;
 }
@@ -196,7 +202,8 @@ void task_interrupt_console(void) {
 static void finish(struct process* p, int status) {
     struct task* task = p->task;
     uring_release_task(task);
-    fs_close_task_files(task);
+    free_threads(p);
+    fs_close_context(task->files);
     if ((unsigned int)p->pid == console_pid) {
         for (struct process* job = processes; job; job = job->next)
             if (job->task && job->task != task && job->task->console_session == console_pid)
@@ -216,12 +223,25 @@ static void finish(struct process* p, int status) {
     task->process = NULL;
     task->state = EXITED;
     if (!p->parent) reap(p);
-    else if (p->parent->waiting == p) p->parent->state = RUNNABLE;
+    else if (p->waiter) p->waiter->state = RUNNABLE;
 }
 
 void process_exit(int status) {
     (void)irq_save();
-    finish(current_task->process, status);
+    struct process* p = current_task->process;
+    if (!p->exiting) {
+        p->exiting = 1;
+        p->status = status;
+        interrupt_task(p->task, 9);
+    }
+    if (current_task != p->task) thread_exit_native(status);
+    // Suspended syscalls own their stacks and file references. Never tear
+    // down a remote address space or free a worker out from under them.
+    while (p->live_workers) {
+        current_task->state = WAITING;
+        yield();
+    }
+    finish(p, p->status);
     yield();
     __builtin_unreachable();
 }
@@ -236,7 +256,7 @@ int signal_process(unsigned int pid, int signal) {
         return -1;
     }
     struct task* target = p->task;
-    if (signal && !target->running && target->frame->cs == USER_CS) {
+    if (signal && !p->threads && !target->running && target->frame->cs == USER_CS) {
         finish(p, 128 + signal);
         discard_task(target);
     } else if (signal) {
@@ -253,9 +273,7 @@ int list_processes(struct process_info* buffer, int capacity) {
     for (struct process* p = processes; p && count < capacity; p = p->next) {
         struct process_info* info = &buffer[count++];
         info->id = p->pid;
-        if (!p->task) info->state = TASK_ZOMBIE;
-        else if (p->task->running) info->state = TASK_RUNNING;
-        else info->state = p->task->state == RUNNABLE ? TASK_READY : TASK_SLEEPING;
+        info->state = process_state(p);
         memcpy(info->name, p->name, sizeof(info->name));
     }
     irq_restore(flags);

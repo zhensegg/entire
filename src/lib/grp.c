@@ -4,8 +4,8 @@
 #include "syscalls.h"
 #define PATH_GROUP "/etc/groups"
 
-// We use static buffers for group members parsing
-static char grp_mem_buf[1024];
+// Member strings remain valid until the next group lookup on this thread.
+static _Thread_local char grp_mem_buf[1024];
 
 static void int_to_str(int val, char* buf) {
     if (val == 0) {

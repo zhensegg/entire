@@ -45,8 +45,8 @@ struct fd_node {
     };
 };
 
-static int lowest_free_fd(const struct task* task) {
-    const struct fd_node* node = task->fd_root;
+static int lowest_free_fd(const struct fs_context* files) {
+    const struct fd_node* node = files->fd_root;
     unsigned int fd = 0;
     for (int shift = FD_ROOT_SHIFT; node; shift -= FD_BITS) {
         unsigned int available = ~node->full;
@@ -62,7 +62,7 @@ static int lowest_free_fd(const struct task* task) {
 
 static struct fs_file* file_for_fd(int fd) {
     if (fd < 0) return NULL;
-    struct fd_node* node = current_task->fd_root;
+    struct fd_node* node = current_task->files->fd_root;
     for (int shift = FD_ROOT_SHIFT; node && shift; shift -= FD_BITS)
         node = node->children[((unsigned int)fd >> shift) & FD_MASK];
     return node ? node->files[fd & FD_MASK] : NULL;
@@ -105,21 +105,21 @@ static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
     return result;
 }
 
-static int install_fd(struct task* task, int fd, struct fs_file* file) {
+static int install_fd(struct fs_context* files, int fd, struct fs_file* file) {
     struct fs_file* old = NULL;
-    if (fd < 0 || replace_slot(&task->fd_root, fd, FD_ROOT_SHIFT, file, &old) < 0) return -1;
-    if (file->socket_key) task->socket_fds[file->socket_key - 1]++;
+    if (fd < 0 || replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, file, &old) < 0) return -1;
+    if (file->socket_key) files->socket_fds[file->socket_key - 1]++;
     if (old) {
-        if (old->socket_key) task->socket_fds[old->socket_key - 1]--;
+        if (old->socket_key) files->socket_fds[old->socket_key - 1]--;
         put_file(old);
     }
     return 0;
 }
 
-static struct fs_file* take_fd(struct task* task, int fd) {
+static struct fs_file* take_fd(struct fs_context* files, int fd) {
     struct fs_file* old = NULL;
-    if (fd >= 0) replace_slot(&task->fd_root, fd, FD_ROOT_SHIFT, NULL, &old);
-    if (old && old->socket_key) task->socket_fds[old->socket_key - 1]--;
+    if (fd >= 0) replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, NULL, &old);
+    if (old && old->socket_key) files->socket_fds[old->socket_key - 1]--;
     return old;
 }
 
@@ -309,14 +309,14 @@ int fs_pipe(int fd_array[2]) {
                                .driver = &pipe_fs_driver, .internal_data = p, .mode = 2 };
 
     unsigned int flags = irq_save();
-    int read_fd = lowest_free_fd(current_task);
-    if (install_fd(current_task, read_fd, reader) < 0) {
+    int read_fd = lowest_free_fd(current_task->files);
+    if (install_fd(current_task->files, read_fd, reader) < 0) {
         irq_restore(flags);
         goto fail;
     }
-    int write_fd = lowest_free_fd(current_task);
-    if (install_fd(current_task, write_fd, writer) < 0) {
-        take_fd(current_task, read_fd);
+    int write_fd = lowest_free_fd(current_task->files);
+    if (install_fd(current_task->files, write_fd, writer) < 0) {
+        take_fd(current_task->files, read_fd);
         irq_restore(flags);
         goto fail;
     }
@@ -345,10 +345,9 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     if (input_path[0] == '/') {
         strcpy(absolute_path, input_path);
     } else {
-        const char* cwd = fs_get_cwd();
-        size_t cwd_len = strlen(cwd);
+        fs_copy_cwd(absolute_path);
+        size_t cwd_len = strlen(absolute_path);
         if (cwd_len + 1 + strlen(input_path) >= FS_PATH_MAX) return -1;
-        strcpy(absolute_path, cwd);
         if (cwd_len > 0 && absolute_path[cwd_len - 1] != '/') {
             absolute_path[cwd_len++] = '/';
         }
@@ -401,18 +400,18 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     return 0;
 }
 
-static int reserve_socket_fds(struct task* task, unsigned int needed) {
-    if (needed <= task->socket_capacity) return 0;
-    unsigned int count = task->socket_capacity ? task->socket_capacity : 16;
+static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
+    if (needed <= files->socket_capacity) return 0;
+    unsigned int count = files->socket_capacity ? files->socket_capacity : 16;
     while (count < needed) count *= 2;
     unsigned int* counts = kmalloc(count * sizeof(*counts));
     if (!counts) return -1;
-    unsigned int old = task->socket_capacity;
-    if (old) memcpy(counts, task->socket_fds, old * sizeof(*counts));
+    unsigned int old = files->socket_capacity;
+    if (old) memcpy(counts, files->socket_fds, old * sizeof(*counts));
     memset(counts + old, 0, (count - old) * sizeof(*counts));
-    kfree(task->socket_fds);
-    task->socket_fds = counts;
-    task->socket_capacity = count;
+    kfree(files->socket_fds);
+    files->socket_fds = counts;
+    files->socket_capacity = count;
     return 0;
 }
 
@@ -433,8 +432,8 @@ int fs_open(const char* path) {
     strcpy(file->path, rel_path);
 
     unsigned int irq_flags = irq_save();
-    int fd = lowest_free_fd(current_task);
-    if (install_fd(current_task, fd, file) < 0) {
+    int fd = lowest_free_fd(current_task->files);
+    if (install_fd(current_task->files, fd, file) < 0) {
         irq_restore(irq_flags);
         kfree(file);
         return -1;
@@ -442,19 +441,19 @@ int fs_open(const char* path) {
     if (driver->bind_file) {
         int key = driver->bind_file(file->path, &file->internal_data);
         if (key < 0) {
-            take_fd(current_task, fd);
+            take_fd(current_task->files, fd);
             irq_restore(irq_flags);
             kfree(file);
             return -1;
         }
-        if (reserve_socket_fds(current_task, key) < 0) {
-            take_fd(current_task, fd);
+        if (reserve_socket_fds(current_task->files, key) < 0) {
+            take_fd(current_task->files, fd);
             put_file(file);
             irq_restore(irq_flags);
             return -1;
         }
         file->socket_key = key;
-        if (key) current_task->socket_fds[key - 1]++;
+        if (key) current_task->files->socket_fds[key - 1]++;
     }
     irq_restore(irq_flags);
     return fd;
@@ -487,15 +486,19 @@ static int write_file(struct fs_file* file, const char* data, size_t size, int t
 }
 
 int fs_read(int fd, char* buf, size_t size) {
-    struct fs_file* file = file_for_fd(fd);
+    struct fs_file* file = fs_retain_file(fd);
     if (!file) return -1;
-    return FS_CALL(file->driver, read_file(file, buf, size, 0));
+    int bytes = FS_CALL(file->driver, read_file(file, buf, size, 0));
+    fs_release_file(file);
+    return bytes;
 }
 
 int fs_write(int fd, const char* data, size_t size) {
-    struct fs_file* file = file_for_fd(fd);
+    struct fs_file* file = fs_retain_file(fd);
     if (!file) return -1;
-    return FS_CALL(file->driver, write_file(file, data, size, 0));
+    int bytes = FS_CALL(file->driver, write_file(file, data, size, 0));
+    fs_release_file(file);
+    return bytes;
 }
 
 int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
@@ -515,11 +518,13 @@ int fs_disk_write_file(struct fs_file* file, const char* buf, size_t size) {
 }
 
 int fs_seek(int fd, unsigned int offset) {
-    struct fs_file* file = file_for_fd(fd);
+    struct fs_file* file = fs_retain_file(fd);
+    if (!file) return -1;
     extern struct fs_driver pipe_fs_driver;
-    if (!file || file->driver == &pipe_fs_driver) return -1;
-    FS_CALL(file->driver, file->offset = offset);
-    return 0;
+    int seekable = file->driver != &pipe_fs_driver;
+    if (seekable) FS_CALL(file->driver, file->offset = offset);
+    fs_release_file(file);
+    return seekable ? 0 : -1;
 }
 
 struct fs_file* fs_retain_file(int fd) {
@@ -573,36 +578,36 @@ static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
     return copy;
 }
 
-int fs_init_task_files(struct task* task, const struct task* parent) {
-    task->fd_root = NULL;
-    task->socket_fds = NULL;
-    task->socket_capacity = 0;
+int fs_init_context(struct fs_context* files, const struct fs_context* parent) {
+    files->fd_root = NULL;
+    files->socket_fds = NULL;
+    files->socket_capacity = 0;
     if (!parent || !parent->fd_root) return 0;
-    task->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT);
-    if (!task->fd_root) return -1;
-    if (reserve_socket_fds(task, parent->socket_capacity) < 0) {
-        fs_close_task_files(task);
+    files->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT);
+    if (!files->fd_root) return -1;
+    if (reserve_socket_fds(files, parent->socket_capacity) < 0) {
+        fs_close_context(files);
         return -1;
     }
     if (parent->socket_capacity)
-        memcpy(task->socket_fds, parent->socket_fds, parent->socket_capacity * sizeof(*task->socket_fds));
+        memcpy(files->socket_fds, parent->socket_fds, parent->socket_capacity * sizeof(*files->socket_fds));
     return 0;
 }
 
-void fs_close_task_files(struct task* task) {
+void fs_close_context(struct fs_context* files) {
     unsigned int flags = irq_save();
-    struct fd_node* root = task->fd_root;
-    task->fd_root = NULL;
-    kfree(task->socket_fds);
-    task->socket_fds = NULL;
-    task->socket_capacity = 0;
+    struct fd_node* root = files->fd_root;
+    files->fd_root = NULL;
+    kfree(files->socket_fds);
+    files->socket_fds = NULL;
+    files->socket_capacity = 0;
     irq_restore(flags);
     free_fd_tree(root, FD_ROOT_SHIFT);
 }
 
 int fs_close(int fd) {
     unsigned int flags = irq_save();
-    struct fs_file* file = take_fd(current_task, fd);
+    struct fs_file* file = take_fd(current_task->files, fd);
     if (!file) {
         irq_restore(flags);
         return -1;
@@ -621,7 +626,7 @@ int fs_dup2(int oldfd, int newfd) {
     }
     if (oldfd != newfd) {
         file->refcount++;
-        if (install_fd(current_task, newfd, file) < 0) {
+        if (install_fd(current_task->files, newfd, file) < 0) {
             put_file(file);
             newfd = -1;
         }
@@ -678,13 +683,17 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     
+    // Never derive lengths from an output buffer another CPU can edit.
+    unsigned int prefix = 0;
     if (strcmp(abs_path, "/") == 0) {
         const char* dev = detailed ? "2026-01-01 00:00  0  /dev\n" : "/dev ";
-        if (strlen(dev) < output_size) strcpy(output, dev);
+        if (strlen(dev) < output_size) {
+            prefix = strlen(dev);
+            memcpy(output, dev, prefix + 1);
+        }
     }
     
     if (driver == &ext2_fs_driver || driver == &ext4_fs_driver || driver == &netfs_fs_driver) {
-        unsigned int prefix = strlen(output);
         int result = FS_CALL(driver, driver->list_dir(rel_path, output + prefix,
                                                     output_size - prefix, detailed));
         // The synthetic /dev entry must not hide a failed root directory read.
@@ -700,16 +709,15 @@ int fs_list(const char* path, char* output, unsigned int output_size, int detail
         drv_out[0] = '\0';
         int res = FS_CALL(driver, driver->list_dir(rel_path, drv_out, 2048, detailed));
         if (res >= 0) {
-            if (strlen(output) + strlen(drv_out) < output_size) {
-                strcat(output, drv_out);
-            }
+            size_t length = strlen(drv_out);
+            if (length < output_size - prefix) memcpy(output + prefix, drv_out, length + 1);
             kfree(drv_out);
             return 0;
         }
         kfree(drv_out);
     }
     
-    if (output[0] != '\0') return 0;
+    if (prefix) return 0;
     return -1;
 }
 
@@ -721,14 +729,18 @@ int fs_change_dir(const char* path) {
     if (!driver) return -1;
     
     if (current_task && FS_CALL(driver, driver->is_dir(rel_path)) == 1) {
-        strcpy(current_task->cwd, abs_path);
+        uintptr_t flags = irq_save();
+        strcpy(current_task->files->cwd, abs_path);
+        irq_restore(flags);
         return 0;
     }
     return -1;
 }
 
-const char* fs_get_cwd(void) {
-    return current_task ? current_task->cwd : "/";
+void fs_copy_cwd(char* dst) {
+    uintptr_t flags = irq_save();
+    strcpy(dst, current_task ? current_task->files->cwd : "/");
+    irq_restore(flags);
 }
 
 int fs_exists(const char* path) {

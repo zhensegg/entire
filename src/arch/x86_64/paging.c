@@ -45,25 +45,23 @@ static void release(pte_t entry, int level) {
 }
 
 static pte_t* walk(pte_t* table, uintptr_t address, int create, pte_t flags) {
-    pte_t* first_new = NULL;
-    int new_level = 0;
     for (int level = 4; level > 1; level--) {
         pte_t* entry = &table[slot(address, level)];
         if (!(*entry & PAGE_PRESENT)) {
             if (!create) return NULL;
-            pte_t* next = pmm_alloc_page();
-            if (!next) {
-                if (first_new) {
-                    release(*first_new, new_level);
-                    *first_new = 0;
+            // Prepare the entire missing path privately. On OOM no CPU
+            // can have cached a translation through a discarded table.
+            pte_t branch = 0;
+            for (int depth = 1; depth < level; depth++) {
+                pte_t* next = pmm_alloc_page();
+                if (!next) {
+                    if (branch) release(branch, depth - 1);
+                    return NULL;
                 }
-                return NULL;
+                if (branch) next[slot(address, depth)] = branch;
+                branch = pmm_physical(next) | TABLE_FLAGS | (flags & PAGE_USER);
             }
-            if (!first_new) {
-                first_new = entry;
-                new_level = level - 1;
-            }
-            *entry = pmm_physical(next) | TABLE_FLAGS | (flags & PAGE_USER);
+            __atomic_store_n(entry, branch, __ATOMIC_RELEASE);
         }
         table = frame(*entry);
     }
@@ -72,9 +70,13 @@ static pte_t* walk(pte_t* table, uintptr_t address, int create, pte_t flags) {
 
 pte_t vmm_lookup(pte_t* root, uintptr_t address) {
     if (!root || (address >= USER_STACK_TOP && address < DIRECT_BASE)) return 0;
+    // A concurrent stack or heap allocation may still roll back newly
+    // created intermediate tables. Stabilize the entire walk.
+    uintptr_t saved = irq_save();
     pte_t* entry = walk(root, address, 0, 0);
-    // A worker may publish a private COW frame during range validation.
-    return entry ? __atomic_load_n(entry, __ATOMIC_ACQUIRE) : 0;
+    pte_t value = entry ? *entry : 0;
+    irq_restore(saved);
+    return value;
 }
 
 static int map_page(pte_t* root, uintptr_t address, uintptr_t physical, pte_t flags) {
@@ -163,14 +165,19 @@ void vmm_free_user_page(pte_t* root, uintptr_t address) {
     if (!(*leaf & PAGE_PRESENT)) goto done;
     void* page = frame(*leaf);
     *leaf = 0;
-    invalidate(address);
-    pmm_free_page(page);
-    for (int level = 1; level < 4; level++) {
-        for (int i = 0; i < ENTRIES; i++)
-            if (tables[level][i] & PAGE_PRESENT) goto done;
+    int level = 1;
+    for (; level < 4; level++) {
+        int i = 0;
+        while (i < ENTRIES && !(tables[level][i] & PAGE_PRESENT)) i++;
+        if (i < ENTRIES) break;
         tables[level + 1][slot(address, level + 1)] = 0;
-        pmm_free_page(tables[level]);
     }
+    // Unlink empty parent tables before the shootdown, and keep their
+    // frames alive until every CPU using this root has acknowledged it.
+    invalidate(address);
+    smp_invalidate(address, root);
+    pmm_free_page(page);
+    for (int i = 1; i < level; i++) pmm_free_page(tables[i]);
 done:
     irq_restore(saved);
 }

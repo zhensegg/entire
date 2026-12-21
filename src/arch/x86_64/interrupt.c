@@ -89,7 +89,13 @@ static void write_msr(uint32_t index, uintptr_t value) {
     asm volatile("wrmsr" :: "c"(index), "a"((uint32_t)value), "d"(value >> 32) : "memory");
 }
 
+void set_fs_base(uintptr_t base) {
+    // User TLS only. GS and the SWAPGS pair remain CPU-local.
+    write_msr(0xc0000100u, base);
+}
+
 static void install_syscall(void) {
+    set_fs_base(0);
     write_msr(MSR_STAR, STAR_VALUE);
     write_msr(MSR_LSTAR, (uintptr_t)syscall_entry);
     write_msr(MSR_FMASK, ENTRY_MASK);

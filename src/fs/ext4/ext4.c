@@ -341,7 +341,7 @@ static int create(const char* path, int dir) {
     unsigned number = allocate(1, dir);
     if (!number) return -1;
     child.i_mode = (dir ? EXT2_S_IFDIR : EXT2_S_IFREG) |
-                   ((dir ? 0777 : 0666) & ~current_task->umask);
+                   ((dir ? 0777 : 0666) & ~current_task->files->umask);
     child.i_uid = current_task->euid;
     child.i_gid = current_task->egid;
     if (parent.i_mode & EXT2_S_ISGID) {

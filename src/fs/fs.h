@@ -9,7 +9,15 @@
 #define FS_PATH_MAX 256
 
 struct fs_file;
-struct task;
+
+// Owned by a process, shared by all its native threads.
+struct fs_context {
+    struct fd_node* fd_root;
+    unsigned int* socket_fds;
+    unsigned int socket_capacity;
+    char cwd[FS_PATH_MAX];
+    _Atomic unsigned int umask;
+};
 
 #ifndef FS_STAT_DEFINED
 #define FS_STAT_DEFINED
@@ -57,8 +65,8 @@ int fs_mount(const char* prefix, struct fs_driver* driver);
 struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path);
 
 int fs_init(void);
-int fs_init_task_files(struct task* task, const struct task* parent);
-void fs_close_task_files(struct task* task);
+int fs_init_context(struct fs_context* files, const struct fs_context* parent);
+void fs_close_context(struct fs_context* files);
 
 int fs_open(const char* path);
 int fs_read(int fd, char* buf, size_t size);
@@ -76,7 +84,7 @@ int fs_delete(const char* path);
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed);
 int fs_resolve_path(const char* input_path, char* abs_path);
 int fs_change_dir(const char* path);
-const char* fs_get_cwd(void);
+void fs_copy_cwd(char* dst);
 int fs_exists(const char* path);
 int fs_chown(const char* path, int uid, int gid);
 int fs_chmod(const char* path, int mode);

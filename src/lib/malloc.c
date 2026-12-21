@@ -1,5 +1,6 @@
 #include "lib/syscall_raw.h"
 #include "malloc.h"
+#include "thread.h"
 
 
 struct block_meta {
@@ -9,6 +10,7 @@ struct block_meta {
 } __attribute__((aligned(2 * sizeof(void*))));
 
 #define META_SIZE sizeof(struct block_meta)
+static thread_mutex heap_mutex = THREAD_MUTEX_INIT;
 static void *global_base = NULL;
 
 static void* sbrk(size_t increment) {
@@ -51,7 +53,7 @@ static struct block_meta *request_space(struct block_meta* last, size_t size) {
     return block;
 }
 
-void *malloc(size_t size) {
+static void* allocate(size_t size) {
     struct block_meta *block;
 
     size_t alignment = __alignof__(struct block_meta);
@@ -82,6 +84,13 @@ void *malloc(size_t size) {
     return (block + 1);
 }
 
+void* malloc(size_t size) {
+    thread_mutex_lock(&heap_mutex);
+    void* result = allocate(size);
+    thread_mutex_unlock(&heap_mutex);
+    return result;
+}
+
 static struct block_meta *get_block_ptr(void *ptr) {
     return (struct block_meta*)ptr - 1;
 }
@@ -92,5 +101,7 @@ void free(void *ptr) {
     }
     
     struct block_meta* block_ptr = get_block_ptr(ptr);
+    thread_mutex_lock(&heap_mutex);
     block_ptr->free = 1;
+    thread_mutex_unlock(&heap_mutex);
 }
