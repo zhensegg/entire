@@ -153,16 +153,22 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return list_processes((void*)a, b);
         case 25:
             return p->uid;
-        case 26:
+        case 26: {
             if (current_task->euid && p->uid != a) return -1;
+            uintptr_t flags = irq_save();
             current_task->euid = p->uid = a;
+            irq_restore(flags);
             return 0;
+        }
         case 27:
             return p->gid;
-        case 28:
+        case 28: {
             if (current_task->euid && p->gid != a) return -1;
+            uintptr_t flags = irq_save();
             current_task->egid = p->gid = a;
+            irq_restore(flags);
             return 0;
+        }
         case 29:
             return copy_string(path, sizeof(path), a) ? fs_chown(path, b, c) : -1;
         case 30:
@@ -220,15 +226,18 @@ static void check_user_return(const struct interrupt_frame* frame) {
 }
 
 int syscall_dispatch(struct interrupt_frame* frame) {
+    irq_lock();
     check_user_return(frame);
+    irq_unlock();
     // Keep long copies and page walks preemptible. A pending termination
     // takes effect only after the syscall has released its temporary state.
     asm volatile("sti" ::: "memory");
     frame->rax = dispatch(frame);
-    asm volatile("cli" ::: "memory");
+    (void)irq_save();
     // exec may have replaced the whole frame. Validate with interrupts
     // disabled, while still on the kernel stack, before either return path.
     check_user_return(frame);
+    irq_unlock();
     // IRETQ handles exec and debug flags with different SYSRET semantics.
     const uintptr_t trace_or_resume = (1ul << 8) | (1ul << 16);
     return frame->vector == SYSCALL_VECTOR && frame->rcx == frame->rip &&

@@ -47,6 +47,9 @@ ATA PIO is the default. To mount the same image over NVMe, use
 `make DISK=nvme run` or `DISK=nvme ./build_macos.sh run`. The same selector
 works with the QEMU test targets and `audit64`.
 
+Use `make CPUS=2 DISK=nvme run` or `CPUS=2 DISK=nvme ./build_macos.sh run`
+for [two-CPU scheduling](docs/smp.md) on QEMU PC. The default is one CPU.
+
 The build places `kernel.bin`, `kernel.elf` (debug symbols) and `entire.img`
 in `build-x86_64/`. Log in as `root` with the initial password from
 `build-x86_64/root-password.txt`. Keep that file private. Rebuilding the
@@ -101,6 +104,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
+| `./build_macos.sh smp-check` | Compares the same fork and disk workload on one and two CPUs over ATA and NVMe. Ring 3 workers report which processors ran them in each round. |
 | `./build_macos.sh stress64` | 32 rounds of four concurrent workers on Ext2 and FAT32, with TCP and UDP during the first round. Checks copy-on-write, queued I/O, timeouts, process cleanup and both filesystems after shutdown. |
 
 The network tests use TCP and UDP port `15555` on host loopback. The disk tests build a temporary FAT32 partition with `mformat`. `stress64`, `slowdisk`, `diskoutage` and `diskfaults` use read-only `e2fsck` and `fsck.fat` checks. Install e2fsprogs and dosfstools for these commands. The fault test repeats the checks after reboot.

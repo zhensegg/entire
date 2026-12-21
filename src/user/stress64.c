@@ -19,7 +19,51 @@ static void submit(int ring, int op, int fd, char* buf, int size, unsigned int t
     CHECK(uring_submit(ring, &sqe) == 0);
 }
 
+// Observe the executing QEMU CPU from Ring 3, independently of the
+// kernel's startup log. Do not count an AP that only ran its idle loop.
+static unsigned cpu_id(void) {
+    unsigned id, leaf = 1;
+    asm volatile("cpuid" : "=b"(id), "+a"(leaf) : : "rcx", "rdx", "memory");
+    return id >> 24;
+}
+
+static volatile char cow_page[4096] __attribute__((aligned(4096)));
+
+static void live_owner(void) {
+    int ready[2], input[2];
+    CHECK(pipe(ready) == 0 && pipe(input) == 0);
+    cow_page[0] = 'A';
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        int ring = uring_create(1);
+        CHECK(ring >= 0 && cow_page[0] == 'A');
+        submit(ring, URING_OP_READ, input[0], (char*)cow_page, 1, 7);
+        CHECK(write(ready[1], "R", 1) == 1);
+        // Keep the old read-only translation hot while the poll worker
+        // breaks COW on our behalf. No yield or syscall to reload CR3.
+        while (cow_page[0] == 'A') asm volatile("pause");
+        struct uring_cqe result;
+        CHECK(cow_page[0] == 'B' && uring_wait(ring, &result, 1, 1000) == 1);
+        CHECK(result.res == 1 && result.uarg == 7);
+        CHECK(write(ready[1], "K", 1) == 1);
+        for (;;) asm volatile("pause");
+    }
+    CHECK(close(ready[1]) == 0 && close(input[0]) == 0);
+    char mark;
+    CHECK(read(ready[0], &mark, 1) == 1 && mark == 'R');
+    sleep(20);
+    CHECK(write(input[1], "B", 1) == 1);
+    CHECK(read(ready[0], &mark, 1) == 1 && mark == 'K');
+    sleep(20);
+    CHECK(kill(pid, 9) == 0 && wait(pid) == 137 && cow_page[0] == 'A');
+    CHECK(close(ready[0]) == 0 && close(input[1]) == 0);
+    print("LIVE_COW_SIGNAL_OK\n");
+}
+
 static void worker(const char* path, int seed) {
+    unsigned cpu = cpu_id();
+    CHECK(cpu < 2);
     // Dirty private COW pages in user mode. Let the disk worker break COW
     // on the receive buffer, including the last partial page.
     for (int i = 0; i < SIZE; i++) sent[i] = 1 + (i ^ (i >> 10) ^ seed) % 251;
@@ -66,13 +110,16 @@ static void worker(const char* path, int seed) {
     // Alternate explicit cancellation with implicit cleanup on process exit.
     submit(ring, URING_OP_READ, fds[0], &byte, 1, 3);
     if ((seed ^ (seed / WORKERS)) & 1) CHECK(uring_free(ring) == 0);
-    exit(0);
+    CHECK(cpu_id() == cpu);
+    exit(40 + cpu);
 }
 
 int main(void) {
     struct system_info warm = {0}, now;
     struct process_info tasks[2];
     memset(received, GUARD, sizeof(received));
+    live_owner();
+    unsigned exercised = 3;
     int network = spawn("/bin/nettests.elf", "nettests.elf");
     CHECK(network > 0);
     for (int round = 0; round < ROUNDS; round++) {
@@ -82,7 +129,13 @@ int main(void) {
             CHECK(children[i] >= 0);
             if (!children[i]) worker(paths[i], round * WORKERS + i);
         }
-        for (int i = WORKERS - 1; i >= 0; i--) CHECK(wait(children[i]) == 0);
+        unsigned mask = 0;
+        for (int i = WORKERS - 1; i >= 0; i--) {
+            int status = wait(children[i]);
+            CHECK(status == 40 || status == 41);
+            mask |= 1u << (status - 40);
+        }
+        exercised &= mask;
         if (!round) CHECK(wait(network) == 0);
         CHECK(get_processes(tasks, 2) == 1 && tasks[0].state == TASK_RUNNING);
         for (int i = 0; i < SIZE; i++) CHECK(sent[i] == 0 && received[i] == GUARD);
@@ -92,6 +145,8 @@ int main(void) {
         if (round == 3) warm = now;
         if (round > 3) CHECK(now.memory_used_kib <= warm.memory_used_kib + 64);
     }
+    CHECK(exercised & 1);
+    print(exercised == 3 ? "WORKER_CPUS_2_OK\n" : "WORKER_CPUS_1_OK\n");
     print("MIXED_COW_IO_OK\n");
     print("MIXED_REAP_OK\n");
     return 0;

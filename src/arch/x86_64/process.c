@@ -67,6 +67,10 @@ static int publish(struct process* p, int console) {
     if (p->task->console_session != console_pid) p->task->signal = 9;
     p->next = processes;
     processes = p;
+    // Pin each process to a CPU. Kernel workers and boot stay on CPU 0.
+    // Spread siblings across both CPUs, starting opposite the parent.
+    if (cpu_count() == 2 && current_task->process)
+        p->task->cpu = current_task->cpu ^ (++current_task->children_started & 1);
     enqueue_task(p->task);
     irq_restore(flags);
     return pid;
@@ -82,9 +86,13 @@ int launch_process(const char* path, const char* args, int console) {
 }
 
 int fork_process(const struct interrupt_frame* frame) {
+    uintptr_t flags = irq_save();
     current_task->fork_in_progress = 1;
+    irq_restore(flags);
     pte_t* root = clone_address_space(current_task->page_dir, frame->rsp, &current_task->signal);
+    flags = irq_save();
     current_task->fork_in_progress = 0;
+    irq_restore(flags);
     if (!root) return -1;
     struct process* p = new_process(root);
     if (!p) return -1;
@@ -209,7 +217,7 @@ static void finish(struct process* p, int status) {
 }
 
 void process_exit(int status) {
-    asm volatile("cli" ::: "memory");
+    (void)irq_save();
     finish(current_task->process, status);
     yield();
     __builtin_unreachable();
@@ -225,7 +233,7 @@ int signal_process(unsigned int pid, int signal) {
         return -1;
     }
     struct task* target = p->task;
-    if (signal && target != current_task && target->frame->cs == USER_CS) {
+    if (signal && !target->running && target->frame->cs == USER_CS) {
         finish(p, 128 + signal);
         discard_task(target);
     } else if (signal) {
@@ -243,7 +251,7 @@ int list_processes(struct process_info* buffer, int capacity) {
         struct process_info* info = &buffer[count++];
         info->id = p->pid;
         if (!p->task) info->state = TASK_ZOMBIE;
-        else if (p->task == current_task) info->state = TASK_RUNNING;
+        else if (p->task->running) info->state = TASK_RUNNING;
         else info->state = p->task->state == RUNNABLE ? TASK_READY : TASK_SLEEPING;
         memcpy(info->name, p->name, sizeof(info->name));
     }

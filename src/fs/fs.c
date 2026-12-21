@@ -124,7 +124,6 @@ static struct mount_point mount_points[MAX_MOUNT_POINTS];
 static struct fs_driver fat32_fs_driver;
 extern struct fs_driver ext2_fs_driver;
 extern struct fs_driver netfs_fs_driver;
-static int disk_fs_busy;
 static struct task* disk_fs_owner;
 static unsigned int disk_fs_depth;
 
@@ -133,19 +132,18 @@ static int is_disk_fs(const struct fs_driver* driver) {
 }
 
 void fs_lock_disk(void) {
-    if (disk_fs_busy && disk_fs_owner == current_task) {
+    struct task* self = current_task;
+    if (__atomic_load_n(&disk_fs_owner, __ATOMIC_ACQUIRE) == self) {
         disk_fs_depth++;
         return;
     }
-    while (__sync_lock_test_and_set(&disk_fs_busy, 1)) yield();
-    disk_fs_owner = current_task;
+    while (!__sync_bool_compare_and_swap(&disk_fs_owner, NULL, self)) yield();
     disk_fs_depth = 1;
 }
 
 void fs_unlock_disk(void) {
     if (--disk_fs_depth) return;
-    disk_fs_owner = NULL;
-    __sync_lock_release(&disk_fs_busy);
+    __atomic_store_n(&disk_fs_owner, NULL, __ATOMIC_RELEASE);
 }
 
 // Disk operations may block. Network tables are shared with NIC polling

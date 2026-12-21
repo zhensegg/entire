@@ -6,6 +6,8 @@ On macOS run `./build_macos.sh audit64`. On other hosts put the cross toolchain,
 QEMU, e2fsprogs, e2tools, mtools and dosfstools on PATH and run
 `make audit64` from the repository. Network tests use TCP and UDP
 port 15555 on loopback. The largest guest is configured with 5 GiB of RAM.
+Use `make CPUS=2 DISK=nvme audit64` for the two-CPU matrix and
+[`make smp-check`](smp.md) for the comparison with one CPU.
 
 The runner builds both a locked template and a provisioned image in a private
 temporary directory. Interactive input goes to a new QEMU instance via its
@@ -232,8 +234,8 @@ native system calls.
 ## Limits
 
 This is a regression and defensive configuration review. It does not certify
-isolation against arbitrary hostile programs or disk images. The runs used a
-single virtual CPU, a trusted boot path, emulated devices and local
-test peers. Real hardware, SMP, physical power loss and external networks
+isolation against arbitrary hostile programs or disk images. The checks use one or two
+virtual CPUs, a trusted boot path, emulated devices and local test peers.
+Real hardware, larger SMP systems, physical power loss and external networks
 remain outside this matrix. FAT32 is tested for data integrity and recovery.
 The Unix ownership checks apply to Ext2.

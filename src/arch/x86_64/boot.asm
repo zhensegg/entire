@@ -115,3 +115,48 @@ boot_stack_guard:
     .skip 16384
 .globl stack_top
 stack_top:
+
+# SIPI vector 8 enters at 0800:0000. Only this small, stackless fragment
+# is copied below 1 MiB. Its GDT and initial page tables are in the kernel.
+.section .text.boot,"ax"
+.code16
+.globl ap_start, ap_end
+ap_start:
+    cli
+    cld
+    lgdtl %cs:(ap_gdtr - ap_start)
+    movl %cr4, %eax
+    orl $(1 << 5), %eax
+    movl %eax, %cr4
+    movl $pml4, %eax
+    movl %eax, %cr3
+    movl $EFER, %ecx
+    rdmsr
+    orl $((1 << 8) | (1 << 11)), %eax
+    wrmsr
+    movl %cr0, %eax
+    andl $0x9fffffff, %eax
+    orl $0x80010001, %eax
+    movl %eax, %cr0
+    ljmpl $0x08, $ap_long_mode
+ap_gdtr:
+    .word gdt_ptr - gdt - 1
+    .long gdt
+ap_end:
+
+.code64
+ap_long_mode:
+    movw $0x10, %ax
+    movw %ax, %ds
+    movw %ax, %es
+    movw %ax, %ss
+    movw %ax, %fs
+    movw %ax, %gs
+    movq ap_root(%rip), %rax
+    movq %rax, %cr3
+    movq ap_stack(%rip), %rsp
+    xorl %ebp, %ebp
+    call ap_main
+2:  cli
+    hlt
+    jmp 2b

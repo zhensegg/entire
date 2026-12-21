@@ -85,6 +85,7 @@ void OSmain(unsigned int magic, unsigned int addr) {
         strcpy(cmdline, args);
     }
     int test = has_boot_option(cmdline, "longmode");
+    prepare_ap();
     interrupts_init();
     if (!paging_init()) {
         serial_write("entire: memory initialization failed\n");
@@ -103,6 +104,11 @@ void OSmain(unsigned int magic, unsigned int addr) {
     }
     serial_write("entire: x86_64 scheduler online\n");
     if (test && !task_tests()) {
+        outb(0xf4, 0x11);
+        return;
+    }
+    if (!smp_init()) {
+        serial_write("entire: SMP startup failed\n");
         outb(0xf4, 0x11);
         return;
     }

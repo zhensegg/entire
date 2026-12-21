@@ -257,12 +257,17 @@ static void test_exec_io(void) {
     print("EXEC_IO_LIFETIME_OK\n");
 }
 
+static int sleeping(int pid) {
+    struct process_info tasks[8];
+    int n = get_processes(tasks, 8);
+    for (int i = 0; i < n; i++)
+        if (tasks[i].id == (unsigned int)pid) return tasks[i].state == TASK_SLEEPING;
+    return 0;
+}
+
 static int blocked(int pid) {
     for (int attempt = 0; attempt < 100; attempt++) {
-        struct process_info tasks[8];
-        int n = get_processes(tasks, 8);
-        for (int i = 0; i < n; i++)
-            if (tasks[i].id == (unsigned int)pid && tasks[i].state == TASK_SLEEPING) return 1;
+        if (sleeping(pid)) return 1;
         sleep(10);
     }
     return 0;
@@ -289,6 +294,12 @@ static void test_interrupt_io(void) {
             exit(1);
         }
         CHECK(close(fds[0]) == 0 && blocked(pid));
+        // No data and no timeout yet. The waiter must stay parked across
+        // scheduling ticks even when the parent runs on a different CPU.
+        for (int sample = 0; sample < 5; sample++) {
+            sleep(10);
+            CHECK(sleeping(pid));
+        }
         CHECK(kill(pid, 9) == 0 && wait(pid) == 137);
         CHECK(write(fds[1], "x", 1) == -1 && close(fds[1]) == 0);
     }

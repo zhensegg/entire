@@ -43,15 +43,20 @@ static inline void outw(unsigned short port, unsigned short data) {
     asm volatile("outw %0, %1" : : "a"(data), "Nd"(port));
 }
 
-// Save RFLAGS and disable interrupts. Restores the original IF state on
-// release, so the helpers are safe to nest (unlike bare cli/sti pairs).
+// Outer IRQ-off regions also exclude the other CPU. An interrupt or yield
+// can transfer this lock to a suspended IRQ-off frame on the same core.
+void irq_lock(void);
+void irq_unlock(void);
+#define FLAGS_IF (1ul << 9)
 static inline uintptr_t irq_save(void) {
     uintptr_t flags;
     asm volatile("pushf\n\tpop %0\n\tcli" : "=r"(flags) :: "memory");
+    if (flags & FLAGS_IF) irq_lock();
     return flags;
 }
 
 static inline void irq_restore(uintptr_t flags) {
+    if (flags & FLAGS_IF) irq_unlock();
     asm volatile("push %0\n\tpopf" :: "r"(flags) : "memory", "cc");
 }
 

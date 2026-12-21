@@ -1,4 +1,4 @@
-#include "memory/paging.h"
+#include "task.h"
 
 #define ENTRIES 512
 #define TABLE_FLAGS (PAGE_PRESENT | PAGE_WRITE)
@@ -139,6 +139,7 @@ int set_stack_guard(void* page, int guarded) {
         if (entry) {
             *entry = guarded ? 0 : physical | PAGE_PRESENT | PAGE_WRITE | PAGE_NX;
             invalidate(address);
+            smp_flush_peer();
             result = 0;
         }
     }
@@ -205,7 +206,16 @@ int vmm_resolve_cow(pte_t* root, uintptr_t address) {
     uintptr_t saved = irq_save();
     int result = -1;
     pte_t* leaf = walk(root, address, 0, 0);
-    if (!leaf || !(*leaf & PAGE_COW)) goto done;
+    // A worker can break COW for a running owner before its #PF handler
+    // acquires the lock. Retry that stale fault on the now writable page.
+    if (!leaf || !(*leaf & PAGE_COW)) {
+        if (leaf && (*leaf & (PAGE_PRESENT | PAGE_USER | PAGE_WRITE)) ==
+                    (PAGE_PRESENT | PAGE_USER | PAGE_WRITE)) {
+            invalidate(address);
+            result = 0;
+        }
+        goto done;
+    }
     void* old = frame(*leaf);
     if (pmm_page_is_shared(old)) {
         void* page = pmm_alloc_page();
@@ -216,6 +226,8 @@ int vmm_resolve_cow(pte_t* root, uintptr_t address) {
     }
     *leaf = (*leaf & ~PAGE_COW) | PAGE_WRITE;
     invalidate(address);
+    if (cpu_count() == 2 && cpus[local_cpu()->id ^ 1].current->page_dir == root)
+        smp_flush_peer();
     result = 0;
 done:
     irq_restore(saved);

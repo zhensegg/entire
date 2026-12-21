@@ -65,31 +65,38 @@ vector_\number:
 interrupt_entry:
     cld
     save_registers
+    testb $3, 144(%rsp)             /* saved CS */
+    jz 1f
+    swapgs
+1:
     movq %rsp, %rdi
     call interrupt_dispatch
     movq %rax, %rsp
     call release_retired_task
+    /* Release only on the new stack, and only for an IF-enabled frame.
+     * An interrupted critical section resumes owning the lock. */
+    testq $0x200, 152(%rsp)
+    jz .Liret
+    call irq_unlock
 .Liret:
+    testb $3, 144(%rsp)
+    jz 1f
+    swapgs
+1:
     restore_registers
     addq $16, %rsp
     iretq
 
-/* SYSCALL leaves RSP untouched. FMASK disables interrupts and single-step
- * before entry. This scratch slot belongs to the single CPU, like its TSS.
- * Consume it before enabling preemption. NMI, #MC and #DF use IST stacks. */
-.bss
-.balign 8
-.Luser_rsp:
-    .quad 0
-
-.text
+/* FMASK clears IF before SWAPGS. Each CPU owns its syscall scratch
+ * and kernel stack pointer. NMI, #MC and #DF use dedicated IST stacks. */
 .balign 16
 .globl syscall_entry
 syscall_entry:
-    movq %rsp, .Luser_rsp(%rip)
-    movq x86_tss+TSS_RSP0(%rip), %rsp
+    swapgs
+    movq %rsp, %gs:CPU_USER_RSP
+    movq %gs:CPU_STACK, %rsp
     pushq $USER_SS
-    pushq .Luser_rsp(%rip)
+    pushq %gs:CPU_USER_RSP
     pushq %r11
     pushq $USER_CS
     pushq %rcx
@@ -106,5 +113,6 @@ syscall_entry:
     restore_registers
     /* RCX and R11 match the checked RIP and RFLAGS. No stack access
      * is permitted once the user stack pointer has been restored. */
+    swapgs
     movq 40(%rsp), %rsp
     sysretq

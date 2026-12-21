@@ -18,5 +18,5 @@ void pit_init(unsigned int frequency) {
 }
 
 unsigned int get_ticks(void) {
-    return timer_ticks;
+    return __atomic_load_n(&timer_ticks, __ATOMIC_RELAXED);
 }

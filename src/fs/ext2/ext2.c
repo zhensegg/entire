@@ -5,7 +5,6 @@
 #include "../../drivers/vga/vga.h"
 #include "../../kernel/task.h"
 
-extern struct task* current_task;
 
 static ext2_superblock_t sb;
 static ext2_bg_descriptor_t* bgd_table = NULL;

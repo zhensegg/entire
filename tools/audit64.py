@@ -28,7 +28,7 @@ SUITES = (
 )
 
 
-def console_test(build, command=None, *, reuse=False, version=None, disk="ata"):
+def console_test(build, command=None, *, reuse=False, version=None, disk="ata", cpus=1):
     # Only use the credential generated in this invocation's private directory.
     password = (build / "root-password.txt").read_text(encoding="ascii").strip()
     if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
@@ -37,7 +37,7 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata"):
     serial.unlink(missing_ok=True)
     command = command or [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-m", "128", "-display", "none", "-no-reboot",
-        "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
+        "-smp", str(cpus), "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
         "-kernel", build / "kernel.bin", "-snapshot", "-append", "disk=" + disk,
         *disk_options(str(build / "entire.img").replace(",", ",,"), disk),
     ]
@@ -90,6 +90,7 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata"):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
     args = parser.parse_args()
     qemu = os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64")
@@ -102,7 +103,7 @@ def main():
             subprocess.run(["make", "-s", f"BUILD_DIR={build}",
                             f"LOCK_ROOT={locked}", "all"], cwd=ROOT, check=True)
         try:
-            console_test(build, disk=args.disk)
+            console_test(build, disk=args.disk, cpus=args.cpus)
             print("PASS console login, pipe, logout", flush=True)
             passed += 1
         except (OSError, RuntimeError) as error:
@@ -121,7 +122,7 @@ def main():
                 result = subprocess.run(
                     [sys.executable, "tools/qemu-test.py", suite, build / "kernel.bin",
                      build / image, "--memory", str(mib),
-                     "--timeout", str(timeout), "--disk", args.disk], cwd=ROOT,
+                     "--timeout", str(timeout), "--disk", args.disk, "--cpus", str(args.cpus)], cwd=ROOT,
                 )
                 if result.returncode:
                     failures.append(case)

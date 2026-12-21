@@ -1,4 +1,5 @@
 #include "vga.h"
+#include "../../kernel/task.h"
 #include "../../kernel/kernel.h"
 #include "../../kernel/gfx/fb.h"
 #include "../../kernel/gfx/font_jbm.h"
@@ -322,6 +323,10 @@ void vga_putchar(char c) {
 }
 
 void vga_print(const char* str) {
+    // Writers share cursor state, escape processing and the shadow buffer.
+    // Keep interrupts enabled across potentially expensive framebuffer scrolls.
+    static int printing;
+    while (__sync_lock_test_and_set(&printing, 1)) yield();
     while (*str) {
         if (*str == '\033' && *(str+1) == '[') {
             str += 2;
@@ -404,6 +409,7 @@ void vga_print(const char* str) {
         }
         vga_putchar(*str++);
     }
+    __sync_lock_release(&printing);
 }
 
 void vga_printf(const char* format, ...) {

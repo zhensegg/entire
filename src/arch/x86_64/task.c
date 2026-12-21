@@ -6,8 +6,7 @@
 #define TASK_PAGES (2 + STACK_PAGES)
 
 static struct task boot;
-struct task* current_task;
-static struct task *idle, *retired;
+
 static int amd_fpu_pointers;
 
 static void restore_fx(const struct task* task) {
@@ -24,10 +23,10 @@ void reset_fx(void) {
     restore_fx(current_task);
 }
 
-static int init_fx(void) {
+static int init_fx(struct task* task) {
     unsigned int eax, ebx, ecx, edx;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(0));
-    amd_fpu_pointers = ebx == 0x68747541 && edx == 0x69746e65 && ecx == 0x444d4163;
+    if (task == &boot) amd_fpu_pointers = ebx == 0x68747541 && edx == 0x69746e65 && ecx == 0x444d4163;
     asm volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "0"(1));
     const unsigned int required = (1u << 24) | (1u << 25) | (1u << 26);
     if ((edx & required) != required) return 0;
@@ -41,9 +40,9 @@ static int init_fx(void) {
     cr4 |= (1ul << 9) | (1ul << 10);    // OSFXSR and OSXMMEXCPT
     cr4 &= ~(1ul << 18);                // FXSAVE covers x87 and SSE only
     asm volatile("mov %0, %%cr4" :: "r"(cr4) : "memory");
-    boot.fx.control = 0x037f;
-    boot.fx.mxcsr = 0x1f80;
-    restore_fx(&boot);
+    task->fx.control = 0x037f;
+    task->fx.mxcsr = 0x1f80;
+    restore_fx(task);
     return 1;
 }
 
@@ -64,27 +63,37 @@ void sleep(unsigned int ms) {
     irq_restore(flags);
 }
 
-void sleep_on_io(void* object) {
+static void wait_io(void* object, int timed, unsigned deadline) {
     uintptr_t flags = irq_save();
     if (!current_task->signal) {
         current_task->waiting_for_io = object;
-        current_task->state = WAITING;
+        current_task->deadline = deadline;
+        current_task->state = timed ? TIMED_WAIT : WAITING;
         yield();
         current_task->waiting_for_io = NULL;
     }
     irq_restore(flags);
 }
 
+void sleep_on_io(void* object) {
+    wait_io(object, 0, 0);
+}
+
+void sleep_on_io_until(void* object, unsigned deadline) {
+    wait_io(object, 1, deadline);
+}
+
 void wakeup_tasks_waiting_for_io(void* object) {
     uintptr_t flags = irq_save();
     for (struct task* task = boot.next; task != &boot; task = task->next)
-        if (task->state == WAITING && task->waiting_for_io == object) task->state = RUNNABLE;
+        if ((task->state == WAITING || task->state == TIMED_WAIT) &&
+            task->waiting_for_io == object) task->state = RUNNABLE;
     irq_restore(flags);
 }
 
 static void run_task(void) {
     current_task->entry(current_task->arg);
-    asm volatile("cli" ::: "memory");
+    (void)irq_save();
     current_task->state = EXITED;
     yield();
     __builtin_unreachable();
@@ -141,19 +150,28 @@ static void idle_loop(void* arg) {
 }
 
 int tasking_init(void) {
-    if (!init_fx()) return 0;
+    if (!init_fx(&boot)) return 0;
+    boot.running = 1;
     boot.next = boot.prev = &boot;
     boot.cwd[0] = '/';
     boot.umask = 022;
     current_task = &boot;
     boot.stack_top = (uintptr_t)&stack_top;
     boot.page_dir = kernel_page_dir;
-    idle = allocate_task(idle_loop, NULL, NULL);
-    if (!idle) return 0;
+    cpus[0].idle = allocate_task(idle_loop, NULL, NULL);
+    if (!cpus[0].idle) return 0;
     pit_init(PIT_TICKS_PER_SECOND);
     irq_enable(0);
     asm volatile("sti" ::: "memory");
     return 1;
+}
+
+int init_secondary_task(void) {
+    struct task* task = local_cpu()->idle;
+    current_task = task;
+    task->cpu = local_cpu()->id;
+    task->running = 1;
+    return init_fx(task);
 }
 
 void release_task(struct task* task) {
@@ -166,29 +184,32 @@ void release_task(struct task* task) {
 void discard_task(struct task* task) {
     task->prev->next = task->next;
     task->next->prev = task->prev;
-    if (task == current_task) retired = task;
+    if (task == current_task) local_cpu()->retired = task;
     else release_task(task);
 }
 
 // Called on the new stack, after switching CR3 and before a woken parent
 // can allocate again. A child may have consumed the last available frame.
 void release_retired_task(void) {
-    if (retired) {
-        release_task(retired);
-        retired = NULL;
+    struct cpu* cpu = local_cpu();
+    if (cpu->retired) {
+        release_task(cpu->retired);
+        cpu->retired = NULL;
     }
 }
 
 struct interrupt_frame* schedule(struct interrupt_frame* frame) {
+    struct task* idle = local_cpu()->idle;
     struct task* first = current_task == idle ? &boot : current_task->next;
     if (current_task->state == EXITED) discard_task(current_task);
     struct task* next = idle;
     struct task* candidate = first;
     unsigned int now = get_ticks();
     do {
-        if (candidate->state == SLEEPING && (int)(now - candidate->deadline) >= 0)
+        if ((candidate->state == SLEEPING || candidate->state == TIMED_WAIT) &&
+            (int)(now - candidate->deadline) >= 0)
             candidate->state = RUNNABLE;
-        if (candidate->state == RUNNABLE) {
+        if (candidate->state == RUNNABLE && candidate->cpu == local_cpu()->id) {
             next = candidate;
             break;
         }
@@ -196,6 +217,8 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     } while (candidate != first);
 
     if (next == current_task) return frame;
+    current_task->running = 0;
+    next->running = 1;
     current_task->frame = frame;
     asm volatile("fxsave64 %0" : "=m"(current_task->fx));
     restore_fx(next);

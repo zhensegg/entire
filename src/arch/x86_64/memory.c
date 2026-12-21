@@ -179,5 +179,10 @@ int pmm_page_is_shared(void* ptr) {
 }
 
 size_t memory_get_total(void) { return total; }
-size_t memory_get_used(void) { return used; }
-size_t memory_get_free(void) { return total - used; }
+size_t memory_get_used(void) {
+    uintptr_t flags = irq_save();
+    size_t snapshot = used;
+    irq_restore(flags);
+    return snapshot;
+}
+size_t memory_get_free(void) { return total - memory_get_used(); }

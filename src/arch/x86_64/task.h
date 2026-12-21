@@ -1,7 +1,7 @@
 #ifndef X86_64_TASK_H
 #define X86_64_TASK_H
 
-#include "entry.h"
+#include "smp.h"
 #include "memory/paging.h"
 #include "fs/fs.h"
 
@@ -11,6 +11,8 @@ struct interrupt_frame {
     uintptr_t rbp, rdi, rsi, rdx, rcx, rbx, rax;
     uintptr_t vector, error, rip, cs, rflags, rsp, ss;
 };
+_Static_assert(offsetof(struct interrupt_frame, cs) == 144, "SWAPGS frame offset");
+_Static_assert(offsetof(struct interrupt_frame, rflags) == 152, "IRQ lock frame offset");
 _Static_assert(sizeof(struct interrupt_frame) == 22 * 8, "Interrupt frame size");
 
 #define EXEC_PATH_SIZE 256
@@ -45,8 +47,9 @@ struct task {
     pte_t* page_dir;
     void (*entry)(void*);
     void* arg;
-    enum { RUNNABLE, SLEEPING, WAITING, EXITED } state;
+    enum { RUNNABLE, SLEEPING, WAITING, TIMED_WAIT, EXITED } state;
     unsigned int deadline;
+    unsigned cpu, running, children_started;
     struct process *process, *waiting;
     volatile unsigned int signal;
     struct fd_node* fd_root;
@@ -61,7 +64,7 @@ struct task {
 };
 _Static_assert(sizeof(struct task) <= PAGE_SIZE, "Task overlaps stack guard");
 
-extern struct task* current_task;
+#define current_task (local_cpu()->current)
 struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root);
 void enqueue_task(struct task* task);
 void discard_task(struct task* task);
@@ -79,6 +82,7 @@ int tasking_init(void);
 int create_task(void (*entry)(void*), void* arg, pte_t* root);
 void yield(void);
 void sleep_on_io(void* object);
+void sleep_on_io_until(void* object, unsigned deadline);
 void wakeup_tasks_waiting_for_io(void* object);
 void task_interrupt_console(void);
 int task_console_can_read(void);

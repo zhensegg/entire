@@ -36,6 +36,10 @@ CFLAGS = -ffreestanding -nostdlib -Wall -Wextra -Werror -Isrc -std=gnu99 -g
 ASFLAGS = --fatal-warnings
 BUILD_DIR ?= build-x86_64
 KERNEL = $(BUILD_DIR)/kernel.bin
+CPUS ?= 1
+ifeq ($(filter 1 2,$(CPUS)),)
+$(error Unsupported CPUS '$(CPUS)'. Choose 1 or 2)
+endif
 DISK ?= ata
 ifeq ($(DISK),ata)
 QEMU_DISK = -hda $(IMAGE)
@@ -56,7 +60,7 @@ qemu-xm:
 	tools/qemu/build-xm.sh
 
 audit64:
-	$(PYTHON) tools/audit64.py --disk $(DISK)
+	$(PYTHON) tools/audit64.py --disk $(DISK) --cpus $(CPUS)
 
 .PHONY: blocktests storage-check
 storage-check: blocktests nvmeprobe nvmeraw
@@ -132,16 +136,26 @@ $(KERNEL): $(KERNEL_ELF)
 
 debug: QEMU_FLAGS += -s -S
 run debug: $(IMAGE)
-	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
-	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK)
+	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+# Run sequentially because each stress guest uses the same host ports.
+.PHONY: smp-check
+smp-check: $(IMAGE)
+	@set -e; for disk in ata nvme; do \
+		for cpus in 1 2; do \
+			echo "stress64 $$disk $$cpus CPU(s)"; \
+			$(PYTHON) tools/qemu-test.py stress64 "$(KERNEL)" "$(IMAGE)" --disk $$disk --cpus $$cpus; \
+		done; \
+	done
 
 .PHONY: longmode stress64
 check: longmode smoketest
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --memory 16
-	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --memory 5120
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS) --memory 16
+	$(PYTHON) tools/qemu-test.py longmode "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS) --memory 5120
 
 all: $(IMAGE)
 
@@ -212,7 +226,7 @@ clean:
 # Link the destructive raw block tests only into a separate test kernel.
 .PHONY: nvmeraw
 nvmeraw: $(BUILD_DIR)/tests/nvme.bin
-	$(PYTHON) tools/qemu-test.py nvmeraw "$<"
+	$(PYTHON) tools/qemu-test.py nvmeraw "$<" --cpus $(CPUS)
 
 $(BUILD_DIR)/tests/nvme.bin: tests/nvme.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	@mkdir -p "$(BUILD_DIR)/tests"

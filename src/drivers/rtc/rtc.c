@@ -17,8 +17,7 @@ unsigned char rtc_bcdToBin(unsigned char bcd) {
 void rtc_getTime(int* hours, int* minutes, int* seconds) {
     unsigned char h, m, s;
     
-    asm volatile("cli");
-    asm volatile("cli");
+    uintptr_t flags = irq_save();
     
     // Wait for RTC update to complete
     outb(CMOS_ADDRESS, CMOS_STATUS_A);
@@ -33,8 +32,7 @@ void rtc_getTime(int* hours, int* minutes, int* seconds) {
     outb(CMOS_ADDRESS, CMOS_SECONDS);
     s = inb(CMOS_DATA);
     
-    asm volatile("sti");
-    asm volatile("sti");
+    irq_restore(flags);
     
     *hours = rtc_bcdToBin(h);
     *minutes = rtc_bcdToBin(m);
@@ -51,8 +49,7 @@ void rtc_getTime(int* hours, int* minutes, int* seconds) {
 void rtc_getDate(int* day, int* month, int* year) {
     unsigned char d, m, y;
     
-    asm volatile("cli");
-    asm volatile("cli");
+    uintptr_t flags = irq_save();
     
     // Wait for RTC update to complete
     outb(CMOS_ADDRESS, CMOS_STATUS_A);
@@ -67,8 +64,7 @@ void rtc_getDate(int* day, int* month, int* year) {
     outb(CMOS_ADDRESS, CMOS_YEAR);
     y = inb(CMOS_DATA);
     
-    asm volatile("sti");
-    asm volatile("sti");
+    irq_restore(flags);
     
     *day = rtc_bcdToBin(d);
     *month = rtc_bcdToBin(m);

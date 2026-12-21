@@ -86,11 +86,13 @@ def main():
     parser.add_argument("--timeout", type=float,
                         help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
+    parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
     args = parser.parse_args()
     if not args.image and args.test != "nvmeraw":
         parser.error("this test requires an image")
     selected = "entire: block=" + args.disk
+    cpus = f"entire: cpus={args.cpus}"
     timeout_marker = (args.disk + ": device wait timed out").encode()
     throttle = b"block_set_io_throttle entire_disk 0 "
     long_mode = args.test == "longmode"
@@ -122,7 +124,7 @@ def main():
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"),
-        "-display", "none", "-no-reboot", "-m", str(args.memory),
+        "-smp", str(args.cpus), "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-kernel", args.kernel,
     ]
@@ -168,7 +170,7 @@ def main():
                 checks.append("COW_OOM_OK")
             if args.memory > 4096:
                 checks.append("PHYSICAL_ABOVE_4G_OK")
-            boot(command, mode, marker, ["-snapshot"] + base_disk, args.timeout, checks + [selected])
+            boot(command, mode, marker, ["-snapshot"] + base_disk, args.timeout, checks + [selected, cpus])
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "diskoutage":
@@ -179,11 +181,11 @@ def main():
                     (b"READ_OUTAGE_DRAINED", resume, 0),
                     (b"WRITE_OUTAGE_READY", throttle + b"0 1 0 0 0\nsendkey w", 0),
                     (b"WRITE_OUTAGE_DRAINED", resume, 0),
-                ], {selected.encode(): 1, timeout_marker: 4, b"OUTAGE_RECOVERED": 2})
+                ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 4, b"OUTAGE_RECOVERED": 2})
                 verify()
                 monitor_test(command, mode, failed, args.timeout, [
                     (b"OUTAGE_READY", b"sendkey e", 0),
-                ], {selected.encode(): 1, timeout_marker: 0, b"EIO_8192_MEMORY_OK": 1, b"OUTAGE_EIO_OK": 1})
+                ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 0, b"EIO_8192_MEMORY_OK": 1, b"OUTAGE_EIO_OK": 1})
                 verify()
             return 0
         if args.test == "ttytests":
@@ -192,7 +194,7 @@ def main():
                 (b"TTYTEST_IDLE_READY", b"sendkey ctrl-c", 0.25),
                 (b"TTYTEST_IDLE_READY", b"sendkey x", 0),
                 (b"TTYTEST_PIPELINE_READY", b"sendkey ctrl-c", 0),
-            ], {b"TTYTEST_OK": 1})
+            ], {cpus.encode(): 1, b"TTYTEST_OK": 1})
             return 0
         headless = command + ["-serial", "stdio", "-monitor", "none"]
         peers = network_peers(args.timeout, stress) if network_test else nullcontext()
@@ -211,6 +213,7 @@ def main():
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
             "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
+                         "LIVE_COW_SIGNAL_OK", f"WORKER_CPUS_{args.cpus}_OK",
                          "MIXED_COW_IO_OK", "MIXED_REAP_OK"],
             "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
             "filetests": ["EXT2_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
@@ -225,7 +228,7 @@ def main():
                               "[PASS] auth/shadow and system executables protected",
                               "[PASS] auth/login, account creation and password changes under real UID/GID"],
         }.get(args.test, [])
-        checks.append(selected)
+        checks.extend([selected, cpus])
         if args.test == "alltests" and args.memory >= 160:
             checks.append("[PASS] memory/above-128m")
         with disk as (drive, remount, check_disk), peers, faults as fault_options:
@@ -238,11 +241,11 @@ def main():
                     (b"DISK_TIMEOUT_URING_OK", resume, 0),
                     (b"DISK_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
                     (b"DISK_READ_TIMEOUT_OK", resume, 0),
-                ], {selected.encode(): 1, timeout_marker: 2, b"DISK_RECOVERY_OK": 1})
+                ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 2, b"DISK_RECOVERY_OK": 1})
                 check_disk(recovered=True)
             elif remount:
                 boot(headless, "diskremount" + suffix, marker, remount, args.timeout,
-                     [selected, "EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
+                     [selected, cpus, "EXT2_REMOUNT_OK", "EXT2_METADATA_WRITE_RETRY_OK", "FAT32_REMOUNT_OK"])
                 check_disk()
     except subprocess.TimeoutExpired as error:
         sys.stdout.buffer.write(error.stdout or b"")

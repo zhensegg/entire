@@ -25,37 +25,44 @@ struct task_state_segment {
 _Static_assert(sizeof(struct task_state_segment) == 104, "Long-mode TSS size");
 _Static_assert(offsetof(struct task_state_segment, rsp) == TSS_RSP0, "SYSCALL stack offset");
 _Static_assert(USER_CS == USER_SS + 8, "SYSRET requires data immediately before code");
-struct task_state_segment x86_tss __attribute__((aligned(16)));
-static unsigned char emergency_stacks[3][2 * PAGE_SIZE] __attribute__((aligned(16)));
+static struct cpu_tables {
+    struct task_state_segment tss;
+    uint64_t gdt[7];
+    unsigned char emergency[3][2 * PAGE_SIZE];
+} tables[2] __attribute__((aligned(16)));
+
 static struct gate idt[256] __attribute__((aligned(16)));
 extern const uintptr_t interrupt_vectors[256];
 extern volatile unsigned int timer_ticks;
 
 void set_kernel_stack(uintptr_t top) {
-    x86_tss.rsp[0] = top;
+    struct cpu* cpu = local_cpu();
+    cpu->stack_top = top;
+    tables[cpu->id].tss.rsp[0] = top;
 }
 
 uintptr_t kernel_stack_top(void) {
-    return x86_tss.rsp[0];
+    return tables[local_cpu()->id].tss.rsp[0];
 }
 
-static void install_tss(void) {
-    // Match the boot selectors. LTR sets the busy bit in this writable GDT.
-    static uint64_t gdt[7] = {
-        0, 0x00af9b000000ffff, 0x00cf93000000ffff, 0, 0,
-        [USER_CS >> 3] = 0x00affb000000ffff,
-        [USER_SS >> 3] = 0x00cff3000000ffff,
-    };
-    set_kernel_stack((uintptr_t)&stack_top);
-    x86_tss.iomap = sizeof(x86_tss);
+static void install_tss(unsigned id, uintptr_t top) {
+    // LTR sets a busy bit. Each logical CPU needs its own descriptor.
+    struct cpu_tables* tab = &tables[id];
+    uint64_t* gdt = tab->gdt;
+    gdt[1] = 0x00af9b000000ffff;
+    gdt[2] = 0x00cf93000000ffff;
+    gdt[USER_CS >> 3] = 0x00affb000000ffff;
+    gdt[USER_SS >> 3] = 0x00cff3000000ffff;
+    set_kernel_stack(top);
+    tab->tss.iomap = sizeof(tab->tss);
     for (int i = 0; i < 3; i++)
-        x86_tss.ist[i] = (uintptr_t)emergency_stacks[i] + sizeof(emergency_stacks[i]);
+        tab->tss.ist[i] = (uintptr_t)tab->emergency[i] + sizeof(tab->emergency[i]);
 
-    uintptr_t base = (uintptr_t)&x86_tss;
-    gdt[3] = (sizeof(x86_tss) - 1) | ((base & 0xffffff) << 16) |
+    uintptr_t base = (uintptr_t)&tab->tss;
+    gdt[3] = (sizeof(tab->tss) - 1) | ((base & 0xffffff) << 16) |
              (0x89ul << 40) | ((base & 0xff000000) << 32);
     gdt[4] = base >> 32;
-    struct descriptor gdtr = {sizeof(gdt) - 1, (uintptr_t)gdt};
+    struct descriptor gdtr = {sizeof(tab->gdt) - 1, (uintptr_t)gdt};
     asm volatile("lgdt %0; ltr %1" :: "m"(gdtr), "r"((uint16_t)0x18) : "memory");
 }
 
@@ -89,8 +96,18 @@ static void install_syscall(void) {
     write_msr(MSR_EFER, read_msr(MSR_EFER) | EFER_SCE);
 }
 
+void init_cpu_interrupts(unsigned id, uintptr_t top) {
+    cpus[id].id = id;
+    cpus[id].self = &cpus[id];
+    write_msr(0xc0000101u, (uintptr_t)&cpus[id]); // GS_BASE
+    write_msr(0xc0000102u, 0);                   // KERNEL_GS_BASE after SWAPGS
+    install_tss(id, top);
+    struct descriptor idtr = {sizeof(idt) - 1, (uintptr_t)idt};
+    asm volatile("lidt %0" :: "m"(idtr) : "memory");
+    install_syscall();
+}
+
 void interrupts_init(void) {
-    install_tss();
     // All IDT gates are DPL 0. Ring 3 enters the syscall dispatcher via LSTAR only.
     for (int i = 0; i < 256; i++) {
         uintptr_t handler = interrupt_vectors[i];
@@ -102,9 +119,7 @@ void interrupts_init(void) {
     idt[8].ist = 1;    // Double fault, including kernel stack overflow
     idt[2].ist = 2;    // NMI
     idt[18].ist = 3;   // Machine check
-    struct descriptor idtr = {sizeof(idt) - 1, (uintptr_t)idt};
-    asm volatile("lidt %0" :: "m"(idtr) : "memory");
-    install_syscall();
+    init_cpu_interrupts(0, (uintptr_t)&stack_top);
     pic_remap();
 }
 
@@ -118,6 +133,7 @@ static int user_exception_status(unsigned int vector) {
 // Verify the installed tables, independently of the emulator's delivery of
 // floating-point exceptions. xmtests exercises actual operations in Ring 3.
 int interrupt_tests(void) {
+    struct cpu_tables* tab = &tables[local_cpu()->id];
     struct descriptor loaded;
     uintptr_t cr4;
     uint16_t tr;
@@ -128,7 +144,7 @@ int interrupt_tests(void) {
         read_msr(MSR_LSTAR) != (uintptr_t)syscall_entry || read_msr(MSR_FMASK) != ENTRY_MASK)
         return 0;
     if (loaded.base != (uintptr_t)idt || loaded.limit != sizeof(idt) - 1 ||
-        tr != 0x18 || x86_tss.iomap != sizeof(x86_tss) || (cr4 & 0x600) != 0x600) return 0;
+        tr != 0x18 || tab->tss.iomap != sizeof(tab->tss) || (cr4 & 0x600) != 0x600) return 0;
     for (unsigned int i = 0; i < 256; i++) {
         const struct gate* g = &idt[i];
         uintptr_t handler = g->offset_low | ((uintptr_t)g->offset_middle << 16) |
@@ -136,7 +152,7 @@ int interrupt_tests(void) {
         unsigned int ist = i == 8 ? 1 : i == 2 ? 2 : i == 18 ? 3 : 0;
         if (handler != interrupt_vectors[i] || g->selector != 8 || g->reserved ||
             g->flags != 0x8e || g->ist != ist) return 0;
-        if (ist && x86_tss.ist[ist - 1] != (uintptr_t)&emergency_stacks[ist - 1][2 * PAGE_SIZE])
+        if (ist && tab->tss.ist[ist - 1] != (uintptr_t)&tab->emergency[ist - 1][2 * PAGE_SIZE])
             return 0;
     }
     return user_exception_status(19) == 136 && user_exception_status(16) == 136 &&
@@ -150,9 +166,17 @@ static void print_hex(uintptr_t value) {
 
 struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     unsigned int vector = frame->vector;
+    if (frame->rflags & FLAGS_IF) irq_lock();
+    if (vector == TLB_VECTOR || vector == AP_TICK_VECTOR) {
+        smp_eoi();
+        if (vector == AP_TICK_VECTOR) __atomic_fetch_add(&local_cpu()->ticks, 1, __ATOMIC_RELAXED);
+    }
     int hardware = vector >= 32 && vector < 48;
     if (hardware) {
-        if (vector == 32) timer_ticks++;
+        if (vector == 32) {
+            __atomic_fetch_add(&timer_ticks, 1, __ATOMIC_RELAXED);
+            smp_tick();
+        }
         irq_handler_c(vector - 32, frame);
     }
     if (frame->cs == USER_CS && !idt[vector].ist && current_task->signal)
@@ -160,8 +184,8 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     // Reject invalid user return addresses before IRETQ faults in Ring 0.
     if (frame->cs == USER_CS && !idt[vector].ist &&
         (frame->rsp >= USER_STACK_TOP || frame->rip >= USER_STACK_TOP)) process_exit(139);
-    if (vector == 32 || vector == 129) return schedule(frame);
-    if (hardware) return frame;
+    if (vector == 32 || vector == AP_TICK_VECTOR || vector == 129) return schedule(frame);
+    if (hardware || vector == SPURIOUS_VECTOR || vector == TLB_VECTOR) return frame;
     if (vector == 14) {
         uintptr_t address;
         asm volatile("mov %%cr2, %0" : "=r"(address));

@@ -6,7 +6,7 @@
 #include "../fs/fs.h"
 #include "../drivers/pit/pit.h"
 
-// The idle task handles nonblocking devices. A dedicated worker runs disk
+// The poll task handles nonblocking devices. A dedicated worker runs disk
 // operations using a bounce buffer and the owner's credentials. Both retain
 // the open file independently of the original descriptor.
 struct uring_req {
@@ -24,13 +24,16 @@ struct uring {
 };
 
 static struct uring rings[URING_MAX_RINGS];
-static struct uring* volatile disk_ring;
+static struct uring* disk_ring;
 static char disk_buffer[32 * 1024];
 
 
 static struct uring* owned_ring(int id) {
-    if (id < 0 || id >= URING_MAX_RINGS || rings[id].owner != current_task) return NULL;
-    return &rings[id];
+    if (id < 0 || id >= URING_MAX_RINGS) return NULL;
+    uintptr_t flags = irq_save();
+    struct uring* ring = rings[id].owner == current_task ? &rings[id] : NULL;
+    irq_restore(flags);
+    return ring;
 }
 
 static void reset_ring(struct uring* ring) {
@@ -117,7 +120,7 @@ void uring_poll(void) {
         struct uring* ring = &rings[i];
         for (unsigned int j = 0; j < URING_MAX_SQES; j++) {
             // Keep the owner, queue entry and mappings stable during this
-            // nonblocking attempt on the uniprocessor.
+            // nonblocking attempt, including remote COW faults.
             unsigned int flags = irq_save();
             if (!ring->owner || ring->owner->fork_in_progress || j >= ring->count) {
                 irq_restore(flags);
@@ -128,6 +131,7 @@ void uring_poll(void) {
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
                 asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(ring->owner->page_dir)) : "memory");
                 run_request(&ring->queue[j]);
+                if (!ring->queue[j].file) wakeup_tasks_waiting_for_io(ring);
                 asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
             }
             irq_restore(flags);
@@ -206,7 +210,11 @@ void uring_disk_worker(void) {
         // Hold the shared file offset across chunks. The disk lock still
         // allows scheduling, network polling and waits on other rings.
         if (sqe.len) fs_lock_disk();
-        while (disk_ring && result >= 0 && (unsigned int)result < sqe.len) {
+        while (result >= 0 && (unsigned int)result < sqe.len) {
+            flags = irq_save();
+            int cancelled = !disk_ring;
+            irq_restore(flags);
+            if (cancelled) break;
             unsigned int chunk = sqe.len - result;
             if (chunk > sizeof(disk_buffer)) chunk = sizeof(disk_buffer);
             char* user = (char*)sqe.buf + result;
@@ -238,6 +246,7 @@ void uring_disk_worker(void) {
                 req->result = result;
                 req->file = NULL;
                 req->running = 0;
+                wakeup_tasks_waiting_for_io(disk_ring);
                 break;
             }
             disk_ring = NULL;
@@ -257,19 +266,22 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
     if (!ring->count) return 0;
 
     unsigned int start = get_ticks();
-    unsigned int timeout_ticks = timeout_ms / 10 + (timeout_ms % 10 != 0);
+    unsigned int timeout_ticks = ((uint64_t)timeout_ms * PIT_TICKS_PER_SECOND + 999) / 1000;
 
+    // Checking for completions and parking must be atomic with respect to
+    // both workers. The deadline also wakes a ring that makes no progress.
+    uintptr_t flags = irq_save();
     for (;;) {
-        if (task_interrupted()) return -1;
-        int completed = 0;
-        for (unsigned int i = 0; i < ring->count; i++) {
-            completed += ring->queue[i].file == NULL;
+        if (task_interrupted()) {
+            irq_restore(flags);
+            return -1;
         }
-        if (completed || get_ticks() - start >= timeout_ticks) break;
-        sleep(10);
+        unsigned i = 0;
+        while (i < ring->count && ring->queue[i].file) i++;
+        if (i < ring->count || get_ticks() - start >= timeout_ticks) break;
+        sleep_on_io_until(ring, start + timeout_ticks);
     }
 
-    unsigned int flags = irq_save();
     if (!prepare_user_write(cqes, (unsigned int)max * sizeof(*cqes))) {
         irq_restore(flags);
         return -1;
