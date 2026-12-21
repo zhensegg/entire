@@ -103,12 +103,12 @@ void OSmain(unsigned int magic, unsigned int addr) {
         return;
     }
     serial_write("entire: x86_64 scheduler online\n");
-    if (test && !task_tests()) {
+    if (!smp_init()) {
+        serial_write("entire: SMP startup failed\n");
         outb(0xf4, 0x11);
         return;
     }
-    if (!smp_init()) {
-        serial_write("entire: SMP startup failed\n");
+    if (test && !task_tests()) {
         outb(0xf4, 0x11);
         return;
     }

@@ -73,7 +73,8 @@ static pte_t* walk(pte_t* table, uintptr_t address, int create, pte_t flags) {
 pte_t vmm_lookup(pte_t* root, uintptr_t address) {
     if (!root || (address >= USER_STACK_TOP && address < DIRECT_BASE)) return 0;
     pte_t* entry = walk(root, address, 0, 0);
-    return entry ? *entry : 0;
+    // A worker may publish a private COW frame during range validation.
+    return entry ? __atomic_load_n(entry, __ATOMIC_ACQUIRE) : 0;
 }
 
 static int map_page(pte_t* root, uintptr_t address, uintptr_t physical, pte_t flags) {
@@ -139,7 +140,8 @@ int set_stack_guard(void* page, int guarded) {
         if (entry) {
             *entry = guarded ? 0 : physical | PAGE_PRESENT | PAGE_WRITE | PAGE_NX;
             invalidate(address);
-            smp_flush_peer();
+            // Only removing a present mapping can leave a cached translation.
+            if (guarded) smp_invalidate(address, NULL);
             result = 0;
         }
     }
@@ -216,18 +218,19 @@ int vmm_resolve_cow(pte_t* root, uintptr_t address) {
         }
         goto done;
     }
+    pte_t replacement = (*leaf & ~PAGE_COW) | PAGE_WRITE;
     void* old = frame(*leaf);
-    if (pmm_page_is_shared(old)) {
+    int shared = pmm_page_is_shared(old);
+    if (shared) {
         void* page = pmm_alloc_page();
         if (!page) goto done;
         copy_page(page, old);
-        *leaf = pmm_physical(page) | (*leaf & ~PAGE_FRAME);
-        pmm_free_page(old);
+        replacement = pmm_physical(page) | (replacement & ~PAGE_FRAME);
     }
-    *leaf = (*leaf & ~PAGE_COW) | PAGE_WRITE;
+    __atomic_store_n(leaf, replacement, __ATOMIC_RELEASE);
     invalidate(address);
-    if (cpu_count() == 2 && cpus[local_cpu()->id ^ 1].current->page_dir == root)
-        smp_flush_peer();
+    smp_invalidate(address, root);
+    if (shared) pmm_free_page(old);
     result = 0;
 done:
     irq_restore(saved);
@@ -235,7 +238,7 @@ done:
 }
 
 static int clone_table(pte_t* parent, pte_t* child, pte_t* table, int level,
-                       uintptr_t base, uintptr_t sp, const volatile unsigned int* pending) {
+                       uintptr_t base, uintptr_t sp, const _Atomic unsigned int* pending) {
     if (pending && *pending) return 0;
     int count = level == 4 ? 256 : ENTRIES;
     for (int i = 0; i < count; i++) {
@@ -272,7 +275,7 @@ static int clone_table(pte_t* parent, pte_t* child, pte_t* table, int level,
     return 1;
 }
 
-pte_t* clone_address_space(pte_t* parent, uintptr_t sp, const volatile unsigned int* pending) {
+pte_t* clone_address_space(pte_t* parent, uintptr_t sp, const _Atomic unsigned int* pending) {
     if (!parent || parent == kernel_page_dir) return NULL;
     pte_t* child = create_address_space();
     if (child && !clone_table(parent, child, parent, 4, 0, sp, pending)) {

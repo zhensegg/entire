@@ -37,8 +37,12 @@ ASFLAGS = --fatal-warnings
 BUILD_DIR ?= build-x86_64
 KERNEL = $(BUILD_DIR)/kernel.bin
 CPUS ?= 1
-ifeq ($(filter 1 2,$(CPUS)),)
-$(error Unsupported CPUS '$(CPUS)'. Choose 1 or 2)
+CPU_COUNTS := 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32
+ifneq ($(words $(CPUS)),1)
+$(error CPUS must be a single number from 1 to 32)
+endif
+ifeq ($(filter $(CPU_COUNTS),$(CPUS)),)
+$(error Unsupported CPUS '$(CPUS)'. Choose 1 through 32)
 endif
 DISK ?= ata
 ifeq ($(DISK),ata)
@@ -143,10 +147,14 @@ $(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 # Run sequentially because each stress guest uses the same host ports.
-.PHONY: smp-check
-smp-check: $(IMAGE)
+.PHONY: smp-check smp-topology
+smp-topology: $(IMAGE)
+	$(PYTHON) tools/qemu-test.py smptopology "$(KERNEL)" "$(IMAGE)" --memory 16 --disk $(DISK)
+
+smp-check: smp-topology
+	PYTHONPATH=tools $(PYTHON) tests/net_relay.py
 	@set -e; for disk in ata nvme; do \
-		for cpus in 1 2; do \
+		for cpus in 1 2 7 32; do \
 			echo "stress64 $$disk $$cpus CPU(s)"; \
 			$(PYTHON) tools/qemu-test.py stress64 "$(KERNEL)" "$(IMAGE)" --disk $$disk --cpus $$cpus; \
 		done; \

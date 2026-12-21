@@ -90,7 +90,7 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--cpus", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
     args = parser.parse_args()
     qemu = os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64")

@@ -85,9 +85,13 @@ void sleep_on_io_until(void* object, unsigned deadline) {
 
 void wakeup_tasks_waiting_for_io(void* object) {
     uintptr_t flags = irq_save();
-    for (struct task* task = boot.next; task != &boot; task = task->next)
-        if ((task->state == WAITING || task->state == TIMED_WAIT) &&
-            task->waiting_for_io == object) task->state = RUNNABLE;
+    unsigned count = cpu_count();
+    for (unsigned i = 0; i < count; i++) {
+        struct task* idle = cpus[i].idle;
+        for (struct task* task = idle->next; task != idle; task = task->next)
+            if ((task->state == WAITING || task->state == TIMED_WAIT) &&
+                task->waiting_for_io == object) task->state = RUNNABLE;
+    }
     irq_restore(flags);
 }
 
@@ -128,10 +132,12 @@ struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
 }
 
 void enqueue_task(struct task* task) {
-    task->prev = boot.prev;
-    task->next = &boot;
-    boot.prev->next = task;
-    boot.prev = task;
+    // Each CPU's idle task is the sentinel, never a normal candidate.
+    struct task* idle = cpus[task->cpu].idle;
+    task->prev = idle->prev;
+    task->next = idle;
+    idle->prev->next = task;
+    idle->prev = task;
 }
 
 int create_task(void (*entry)(void*), void* arg, pte_t* root) {
@@ -152,7 +158,6 @@ static void idle_loop(void* arg) {
 int tasking_init(void) {
     if (!init_fx(&boot)) return 0;
     boot.running = 1;
-    boot.next = boot.prev = &boot;
     boot.cwd[0] = '/';
     boot.umask = 022;
     current_task = &boot;
@@ -160,6 +165,8 @@ int tasking_init(void) {
     boot.page_dir = kernel_page_dir;
     cpus[0].idle = allocate_task(idle_loop, NULL, NULL);
     if (!cpus[0].idle) return 0;
+    cpus[0].idle->next = cpus[0].idle->prev = cpus[0].idle;
+    enqueue_task(&boot);
     pit_init(PIT_TICKS_PER_SECOND);
     irq_enable(0);
     asm volatile("sti" ::: "memory");
@@ -169,6 +176,7 @@ int tasking_init(void) {
 int init_secondary_task(void) {
     struct task* task = local_cpu()->idle;
     current_task = task;
+    task->next = task->prev = task;
     task->cpu = local_cpu()->id;
     task->running = 1;
     return init_fx(task);
@@ -200,7 +208,7 @@ void release_retired_task(void) {
 
 struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     struct task* idle = local_cpu()->idle;
-    struct task* first = current_task == idle ? &boot : current_task->next;
+    struct task* first = current_task->next;
     if (current_task->state == EXITED) discard_task(current_task);
     struct task* next = idle;
     struct task* candidate = first;
@@ -209,7 +217,7 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
         if ((candidate->state == SLEEPING || candidate->state == TIMED_WAIT) &&
             (int)(now - candidate->deadline) >= 0)
             candidate->state = RUNNABLE;
-        if (candidate->state == RUNNABLE && candidate->cpu == local_cpu()->id) {
+        if (candidate != idle && candidate->state == RUNNABLE) {
             next = candidate;
             break;
         }

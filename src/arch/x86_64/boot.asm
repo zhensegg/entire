@@ -154,7 +154,14 @@ ap_long_mode:
     movw %ax, %gs
     movq ap_root(%rip), %rax
     movq %rax, %cr3
-    movq ap_stack(%rip), %rsp
+    # Claim a unique logical slot before touching a stack. Physical APIC
+    # IDs may have holes and must never be used to index the stack array.
+    movl $1, %edi
+    lock xaddl %edi, ap_next(%rip)
+    cmpl ap_limit(%rip), %edi
+    jae 2f
+    leaq ap_stacks(%rip), %rax
+    movq (%rax,%rdi,8), %rsp
     xorl %ebp, %ebp
     call ap_main
 2:  cli

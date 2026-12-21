@@ -71,6 +71,9 @@ interrupt_entry:
 1:
     movq %rsp, %rdi
     call interrupt_dispatch
+    /* A mailbox-only IPI acquired no scheduler lock. */
+    testq %rax, %rax
+    jz .Liret
     movq %rax, %rsp
     call release_retired_task
     /* Release only on the new stack, and only for an IF-enabled frame.

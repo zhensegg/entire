@@ -1,67 +1,97 @@
-# Two-CPU scheduling in QEMU
+# SMP on QEMU PC
 
-Boot with `make CPUS=2 DISK=nvme run`. On macOS use
-`CPUS=2 DISK=nvme ./build_macos.sh run`. The default remains one CPU
-and ATA PIO. COM1 reports `entire: cpus=2` only after the second CPU
-has initialized its local state and received a scheduling interrupt.
+Use `make CPUS=32 DISK=nvme run` or, on macOS,
+`CPUS=32 DISK=nvme ./build_macos.sh run`. The default remains one logical
+CPU and ATA PIO. Select any CPU count from 1 through 32. The serial line
+`entire: cpus=N` appears once all N processors have initialized and every
+secondary CPU has received a scheduling interrupt.
 
-## Execution model
+## Startup and scheduling
 
-The [startup code](../src/arch/x86_64/smp.c) targets QEMU PC with
-`fw_cfg` and xAPIC IDs 0 and 1. The bootstrap CPU copies a stackless
-trampoline to physical address `0x8000` before replacing the initial page
-tables. INIT and SIPI bring the second processor into long mode. It loads
-the kernel page tables and a guarded stack before calling C.
+The [bootstrap processor](../src/arch/x86_64/smp.c) reads the present CPU
+count from QEMU fw_cfg. It rejects counts outside the supported range
+before sending INIT. It prepares the shared page tables and one guarded
+idle stack per secondary CPU before broadcasting INIT and SIPI. In the
+[stackless trampoline](../src/arch/x86_64/boot.asm) each AP claims a unique
+slot with LOCK XADD and checks its bounds before loading RSP.
 
-Each CPU owns a GDT, a TSS, emergency stacks, an idle task, a current task
-pointer and a slot for retiring a task after switching stacks. The IDT
-is shared. SYSCALL and interrupts from user mode use SWAPGS to access
-CPU-local state. The PIT on CPU 0 advances the clock once per tick and
-sends a scheduling IPI to CPU 1. Both CPUs preempt user code and save
-x87 and SSE state.
+The BSP is logical CPU 0. Secondary CPUs may start in any order. Each
+publishes its physical xAPIC ID and initialized state with a release store.
+The BSP checks for duplicate and broadcast IDs before publishing the group.
+Physical IDs can have gaps and can exceed 31. Array indices and TLB target
+bits always use the dense logical slots.
 
-The shared run queue uses fixed CPU affinity. Kernel workers and initial
-user processes start on CPU 0. Each process places its first child on
-the other CPU and alternates subsequent children. An executing task must
-unwind on its own CPU when signalled. There is no task migration, dynamic
-load balancing, CPU hotplug or general ACPI topology discovery.
+Each CPU owns its GDT, TSS, emergency stacks, syscall scratch state, idle
+task, current task, retirement slot and circular task list. The IDT is
+shared. Each parent places successive children on successive CPUs, starting
+with the CPU after its own and wrapping at the online count. Initial tasks
+and I/O workers stay on CPU 0. Affinity is fixed for the task's lifetime.
 
-## Coordination
+The PIT on the BSP advances the system clock. It sends at most one pending
+scheduling IPI per AP with work, including sleepers with deadlines. An
+empty queue can remain halted. Each CPU preempts user code, saves x87 and
+SSE state and switches CR3 locally. A running task handles a signal on its
+own CPU. Stack reclamation happens after switching to the new stack.
 
-- The outermost IRQ-disabled section takes a shared ticket lock. A context
-  switch releases it on the new stack only when returning to an interruptible
-  frame. An IRQ-disabled continuation resumes holding it.
-- Guard-page changes and copy-on-write updates to a remotely active address
-  space require a TLB flush on the peer. A CPU waiting for the ticket lock
-  services flush requests even with interrupts disabled. Failure to acknowledge
-  a shootdown stops execution before unsafe page reuse.
-- Filesystem transfers retain one recursive disk lock and one background
-  disk worker. The lock owner is acquired atomically. Disk waits leave
-  interrupts enabled. A task waiting for an I/O completion sleeps until
-  a completion, a signal or its deadline.
+## Locking and memory ordering
 
-## Verification
+- The scheduler lock protects task lists, context switches, wait transitions
+  and outer IRQ-disabled sections. A short spin attempts to claim an empty
+  queue. After bounded contention the caller reserves a FIFO ticket. New
+  arrivals cannot pass an outstanding ticket. A switch into an IRQ-disabled
+  continuation transfers lock ownership to that continuation.
+- Removing a direct-map stack alias requires invalidation on all peers.
+  A COW replacement targets CPUs running the affected address space. The
+  sender holds the scheduler lock, publishes each target address, sends
+  IPIs and waits for every acknowledgement before dropping the old frame
+  reference. The IPI handler and IRQ-disabled lock waiters can both service
+  the local mailbox with INVLPG. Neither needs the sender's lock to do so.
+  A missed acknowledgement stops the kernel to prevent unsafe frame reuse.
+- Filesystem access uses a recursive disk lock with a FIFO of sleeping
+  tasks. Queue insertion, handoff and wakeup are serialized by the scheduler
+  lock. A signal can wake a waiter early. It must recheck ownership and
+  unwind its syscall before exiting. Device waits allow interrupts. One
+  worker handles queued disk requests. Workers borrow user page tables only
+  while holding the scheduler lock and defer transfers during fork.
 
-Run the following targets sequentially. The network peers share loopback
-port 15555. Use the [QEMU build notes](../tools/qemu/README.md) for SIMD
-exception testing with `audit64`.
+The current scope is QEMU PC with xAPIC and BSP ID 0. There is no CPU
+hotplug, task migration, general ACPI enumeration or physical-machine
+validation. Shared critical sections and serialized storage limit scaling.
+The tests check correctness and forward progress. Throughput scaling remains unmeasured.
+
+## Regression tests
+
+Run these sequentially. Network tests use host loopback port 15555.
+See the [QEMU build notes](../tools/qemu/README.md) for SIMD exceptions.
 
 ```sh
 make BUILD_DIR=build/smp LOCK_ROOT=1 smp-check
-make BUILD_DIR=build/smp LOCK_ROOT=1 CPUS=2 storage-check
-make CPUS=2 DISK=nvme audit64
+make BUILD_DIR=build/smp LOCK_ROOT=1 CPUS=32 DISK=ata slowdisk
+make BUILD_DIR=build/smp LOCK_ROOT=1 CPUS=32 DISK=nvme slowdisk
+make CPUS=32 DISK=nvme audit64
 ```
 
-`smp-check` runs the same [mixed workload](../src/user/stress64.c) on one
-and two CPUs with both ATA and NVMe. Each run forks four workers per round
-for 32 rounds. Workers verify their data on Ext2 and FAT32, exercise queued
-I/O and report their local APIC ID from Ring 3. The parent checks isolation,
-exit status and memory use. The host checks both filesystems after shutdown.
-
-The runner requires `WORKER_CPUS_2_OK` for two CPUs. Both CPU IDs must
-appear in **every** round. A separate child keeps a read-only translation
-hot while the poll worker breaks COW, then spins without making syscalls
-until the parent sends a signal. `LIVE_COW_SIGNAL_OK` confirms that the
-child saw the update, the parent retained its own data and the child was
-reaped. These checks cover correctness and forward progress. They do not
-measure throughput scaling.
+- `smp-topology` runs the kernel and Ring 3 long-mode tests at 16 MiB for
+  every CPU count, sparse APIC IDs, empty CPU slots and SMT. It also checks
+  that a 33-CPU guest fails startup. Two non-yielding workers per CPU
+  verify preemption, private address spaces and floating-point state. A
+  separate test warms a shared translation and masks interrupts on all APs
+  while the BSP removes the mapping. Every CPU must fault on the next write.
+- `smp-check` includes the topology suite and a host-side relay test.
+  The latter sends 256 KiB through small socket buffers before reading
+  any response, checking for blocked writes and reordered data.
+- The same target runs
+  [stress64](../src/user/stress64.c) on 1, 2, 7 and 32 CPUs with both
+  ATA and NVMe. A pipe barrier synchronizes 32 children. Their children
+  write distinct records through one inherited file description. The parent
+  checks exact coverage, record integrity, EOF and private COW values.
+  Another test runs a signal target in a tight loop while a worker breaks
+  COW on its behalf.
+- Each mixed run also starts 128 disk workers in 32 rounds. Ring 3 CPUID
+  reports must cover every active processor exactly once per complete
+  rotation. The runner compares the number of distinct IDs with QEMU's
+  requested count. Workers check Ext2 and FAT32 contents, queued I/O,
+  pipe timeouts and cleanup. The host checks both filesystems after exit.
+- `slowdisk` parks three tasks behind the disk worker and sends SIGKILL to
+  the middle waiter. The other two must return successfully and the disk
+  queue must recover after both a read timeout and a write timeout.

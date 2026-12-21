@@ -14,7 +14,7 @@ Entire boots in QEMU, mounts an Ext2 root filesystem, and runs ELF64 programs in
 
 | Subsystem | What it does |
 | --- | --- |
-| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
+| **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling on up to 32 logical CPUs, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext2 supports doubly indirect data blocks. Its Unix-style access model includes user and group IDs, permission bits, and umask. |
 | **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
@@ -47,8 +47,8 @@ ATA PIO is the default. To mount the same image over NVMe, use
 `make DISK=nvme run` or `DISK=nvme ./build_macos.sh run`. The same selector
 works with the QEMU test targets and `audit64`.
 
-Use `make CPUS=2 DISK=nvme run` or `CPUS=2 DISK=nvme ./build_macos.sh run`
-for [two-CPU scheduling](docs/smp.md) on QEMU PC. The default is one CPU.
+Use `make CPUS=32 DISK=nvme run` or `CPUS=32 DISK=nvme ./build_macos.sh run`
+for [SMP scheduling](docs/smp.md) on QEMU PC. The default is one CPU.
 
 The build places `kernel.bin`, `kernel.elf` (debug symbols) and `entire.img`
 in `build-x86_64/`. Log in as `root` with the initial password from
@@ -104,7 +104,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh diskfaults` | Injected write errors on Ext2 and FAT32, followed by a fresh QEMU boot from the same disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
-| `./build_macos.sh smp-check` | Compares the same fork and disk workload on one and two CPUs over ATA and NVMe. Ring 3 workers report which processors ran them in each round. |
+| `./build_macos.sh smp-check` | Tests 1–32 CPUs, sparse APIC IDs, SMT and the CPU limit. Compares concurrent fork and disk I/O on 1, 2, 7 and 32 CPUs over ATA and NVMe. |
 | `./build_macos.sh stress64` | 32 rounds of four concurrent workers on Ext2 and FAT32, with TCP and UDP during the first round. Checks copy-on-write, queued I/O, timeouts, process cleanup and both filesystems after shutdown. |
 
 The network tests use TCP and UDP port `15555` on host loopback. The disk tests build a temporary FAT32 partition with `mformat`. `stress64`, `slowdisk`, `diskoutage` and `diskfaults` use read-only `e2fsck` and `fsck.fat` checks. Install e2fsprogs and dosfstools for these commands. The fault test repeats the checks after reboot.

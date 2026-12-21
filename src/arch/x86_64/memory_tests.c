@@ -1,4 +1,5 @@
-#include "memory/paging.h"
+#include "task.h"
+#include "drivers/pit/pit.h"
 #include "drivers/serial/serial.h"
 
 #define CHECK(condition) do { \
@@ -27,6 +28,59 @@ static int write_fault(uintptr_t address, uintptr_t error) {
     int caught = probe_write(address);
     expected_error = 0;
     return caught;
+}
+
+// No other work is scheduled on the APs during this test. Warm the same
+// translation on all CPUs, then block AP interrupt delivery until they
+// have serviced the invalidation while contending for the scheduler lock.
+static _Atomic unsigned ready, go, caught;
+
+static void guard_worker(void* page) {
+    uintptr_t flags = irq_save();
+    *(volatile unsigned char*)page = 1;
+    irq_unlock();
+    ready++;
+    while (!go) asm volatile("pause");
+    irq_lock();
+    if (write_fault((uintptr_t)page, 2)) caught++;
+    irq_restore(flags);
+}
+
+int shootdown_test(void) {
+    size_t before = memory_get_used();
+    unsigned peers = cpu_count() - 1;
+    void* page = pmm_alloc_page();
+    CHECK(page);
+    uintptr_t flags = irq_save();
+    for (unsigned i = 1; i <= peers; i++) {
+        struct task* task = allocate_task(guard_worker, page, NULL);
+        if (!task) {
+            irq_restore(flags);
+            return 0;
+        }
+        task->cpu = i;
+        enqueue_task(task);
+    }
+    irq_restore(flags);
+    unsigned start = get_ticks();
+    while (ready != peers) {
+        CHECK(get_ticks() - start < 5 * PIT_TICKS_PER_SECOND);
+        sleep(10);
+    }
+    flags = irq_save();
+    go = 1;
+    int guarded = set_stack_guard(page, 1) == 0 && write_fault((uintptr_t)page, 2);
+    irq_restore(flags);
+    CHECK(guarded);
+    while (memory_get_used() != before + PAGE_SIZE) {
+        CHECK(get_ticks() - start < 10 * PIT_TICKS_PER_SECOND);
+        sleep(10);
+    }
+    CHECK(caught == peers);
+    CHECK(set_stack_guard(page, 0) == 0 && !probe_write((uintptr_t)page));
+    pmm_free_page(page);
+    serial_write("SMP_GUARD_SHOOTDOWN_OK\n");
+    return 1;
 }
 
 static int protections(void) {

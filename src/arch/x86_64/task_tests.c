@@ -40,8 +40,9 @@ static int timer_test(void) {
 struct worker {
     uintptr_t cr3;
     int value;
-    volatile unsigned int round;
-    volatile int result;
+    unsigned cpu;
+    _Atomic unsigned int round;
+    _Atomic int result;
     struct worker* peer;
 };
 
@@ -77,6 +78,7 @@ static int exercise_context(struct worker* self) {
         }
         uintptr_t cr3, rsp;
         asm volatile("mov %%cr3, %0; mov %%rsp, %1" : "=r"(cr3), "=r"(rsp));
+        CHECK(local_cpu()->id == self->cpu);
         CHECK(cr3 == self->cr3 && *local == self->value);
         CHECK(kernel_stack_top() == ((rsp + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul)));
 
@@ -106,7 +108,12 @@ static int start_worker(struct worker* worker) {
         return 0;
     }
     worker->cr3 = pmm_physical(root);
-    if (create_task(worker_entry, worker, root)) return 1;
+    struct task* task = allocate_task(worker_entry, worker, root);
+    if (task) {
+        task->cpu = worker->cpu;
+        enqueue_task(task);
+        return 1;
+    }
     destroy_address_space(root);
     return 0;
 }
@@ -115,12 +122,15 @@ int task_tests(void) {
     CHECK(interrupt_tests());
     serial_write("IDT_TSS_OK\n");
     CHECK(timer_test());
+    CHECK(shootdown_test());
     size_t before = memory_get_used();
-    static struct worker workers[2];
+    unsigned count = 2 * cpu_count();
+    static struct worker workers[2 * MAX_CPUS];
     uintptr_t flags = irq_save();
-    for (int i = 0; i < 2; i++) {
-        workers[i].peer = &workers[1 - i];
-        workers[i].value = i + 1;
+    for (unsigned i = 0; i < count; i++) {
+        workers[i].cpu = i / 2;
+        workers[i].peer = &workers[i ^ 1];
+        workers[i].value = (i & 1) + 1;
         if (!start_worker(&workers[i])) {
             workers[i].result = -1;
             irq_restore(flags);
@@ -130,15 +140,17 @@ int task_tests(void) {
     }
     unsigned int start = get_ticks();
     irq_restore(flags);
-    while (!workers[0].result || !workers[1].result) {
-        CHECK(get_ticks() - start < 5 * PIT_TICKS_PER_SECOND);
-        sleep(20);
+    for (unsigned i = 0; i < count; i++) {
+        while (!workers[i].result) {
+            CHECK(get_ticks() - start < 10 * PIT_TICKS_PER_SECOND);
+            sleep(20);
+        }
+        CHECK(workers[i].result == 1);
     }
-    CHECK(workers[0].result == 1 && workers[1].result == 1);
     CHECK(get_ticks() - start >= ROUNDS - 1);
     // A worker can be preempted between publishing its result and returning.
     while (memory_get_used() != before) {
-        CHECK(get_ticks() - start < 5 * PIT_TICKS_PER_SECOND);
+        CHECK(get_ticks() - start < 10 * PIT_TICKS_PER_SECOND);
         yield();
     }
     CHECK(kernel_stack_top() == (uintptr_t)&stack_top);

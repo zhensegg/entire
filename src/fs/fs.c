@@ -10,7 +10,9 @@ struct fs_file {
     int refcount;
     unsigned int socket_key; // One-based netfs binding, zero for other files.
     char path[FS_PATH_MAX];
-    unsigned int offset;
+    // Disk and network operations also hold their driver lock. Inherited
+    // character devices can update this accounting from multiple CPUs.
+    _Atomic unsigned int offset;
     struct fs_driver* driver;
     void* internal_data;
     int mode; // 0 = read/write, 1 = read-only, 2 = write-only
@@ -131,19 +133,46 @@ static int is_disk_fs(const struct fs_driver* driver) {
     return driver == &ext2_fs_driver || driver == &fat32_fs_driver;
 }
 
+// A signal can wake a waiter, but cannot retire a suspended syscall.
+// Complete the FIFO handoff before unwinding so that cancellation never
+// leaves a dangling queue entry. The scheduler lock guards all transitions.
+static struct task *disk_head, *disk_tail;
+
 void fs_lock_disk(void) {
+    uintptr_t flags = irq_save();
     struct task* self = current_task;
-    if (__atomic_load_n(&disk_fs_owner, __ATOMIC_ACQUIRE) == self) {
+    if (disk_fs_owner == self) {
         disk_fs_depth++;
-        return;
+    } else if (!disk_fs_owner) {
+        disk_fs_owner = self;
+        disk_fs_depth = 1;
+    } else {
+        self->disk_next = NULL;
+        if (disk_tail) disk_tail->disk_next = self;
+        else disk_head = self;
+        disk_tail = self;
+        while (disk_fs_owner != self) {
+            self->state = WAITING;
+            yield();
+        }
     }
-    while (!__sync_bool_compare_and_swap(&disk_fs_owner, NULL, self)) yield();
-    disk_fs_depth = 1;
+    irq_restore(flags);
 }
 
 void fs_unlock_disk(void) {
-    if (--disk_fs_depth) return;
-    __atomic_store_n(&disk_fs_owner, NULL, __ATOMIC_RELEASE);
+    uintptr_t flags = irq_save();
+    if (!--disk_fs_depth) {
+        disk_fs_owner = NULL;
+        if (disk_head) {
+            disk_fs_owner = disk_head;
+            disk_head = disk_head->disk_next;
+            disk_fs_owner->disk_next = NULL;
+            if (!disk_head) disk_tail = NULL;
+            disk_fs_depth = 1;
+            disk_fs_owner->state = RUNNABLE;
+        }
+    }
+    irq_restore(flags);
 }
 
 // Disk operations may block. Network tables are shared with NIC polling

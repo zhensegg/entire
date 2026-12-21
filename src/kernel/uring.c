@@ -150,7 +150,8 @@ static int copy_disk_buffer(char* buffer, char* user, unsigned int size, int to_
             irq_restore(flags);
             return -1;
         }
-        if (to_user && disk_ring->owner->fork_in_progress) {
+        // The parent can be rewriting leaf entries for COW on another CPU.
+        if (disk_ring->owner->fork_in_progress) {
             irq_restore(flags);
             sleep(10);
             continue;

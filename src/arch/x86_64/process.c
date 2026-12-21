@@ -5,7 +5,7 @@
 // Retain only the wait record after exit. The scheduler releases the stack,
 // page tables and private frames independently of when the parent calls wait.
 static struct process* processes;
-static unsigned int console_pid;
+static _Atomic unsigned int console_pid;
 static unsigned int next_pid = 2; // The boot and idle tasks are outside the signal API.
 
 static void install_image(struct process* p, const struct image* image,
@@ -67,10 +67,13 @@ static int publish(struct process* p, int console) {
     if (p->task->console_session != console_pid) p->task->signal = 9;
     p->next = processes;
     processes = p;
-    // Pin each process to a CPU. Kernel workers and boot stay on CPU 0.
-    // Spread siblings across both CPUs, starting opposite the parent.
-    if (cpu_count() == 2 && current_task->process)
-        p->task->cpu = current_task->cpu ^ (++current_task->children_started & 1);
+    // Bounded round robin, including non-power-of-two CPU counts. Keep
+    // kernel workers on the BSP and start siblings on the next CPU.
+    if (current_task->process) {
+        unsigned count = cpu_count();
+        current_task->child_offset = (current_task->child_offset + 1) % count;
+        p->task->cpu = (current_task->cpu + current_task->child_offset) % count;
+    }
     enqueue_task(p->task);
     irq_restore(flags);
     return pid;

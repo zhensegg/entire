@@ -1,4 +1,6 @@
 #include "../../lib/lib.h"
+#include "lib/process.h"
+#include "lib/syscall_raw.h"
 
 #define CHECK(expr) do { \
     if (!(expr)) { \
@@ -49,6 +51,28 @@ static void slow_write(const char* path) {
     CHECK(close(fd) == 0);
 }
 
+// A seek on the shared descriptor takes the disk lock without issuing a
+// device command. Queue in a known order, interrupt the middle waiter,
+// then require both neighbours and the next disk operation to complete.
+static void queue_waiters(int fd, int* children) {
+    for (int i = 0; i < 3; i++) {
+        children[i] = fork();
+        CHECK(children[i] >= 0);
+        if (!children[i]) exit(raw_syscall2(9, fd, 0) == 0 ? 27 : 1);
+        int parked = 0;
+        for (int retry = 0; retry < 50 && !parked; retry++) {
+            struct process_info tasks[8];
+            int n = get_processes(tasks, 8);
+            for (int j = 0; j < n; j++)
+                if (tasks[j].id == (unsigned)children[i] && tasks[j].state == TASK_SLEEPING)
+                    parked = 1;
+            if (!parked) sleep(10);
+        }
+        CHECK(parked);
+    }
+    CHECK(kill(children[1], 9) == 0);
+}
+
 // Queue reads before the timeout. The disk worker holds the VFS lock while
 // stalled, so all descriptors must already be open. Consume one CQE at a time
 // to force compaction while the worker still has a request in flight.
@@ -73,6 +97,8 @@ static void stall(int ring, int op) {
     submit(ring, URING_OP_READ, fat, queued[1], sizeof(copy), 4);
     CHECK(uring_wait(ring, &result, 1, 30) == 0);
     check_pipe(ring);
+    int children[3];
+    queue_waiters(writer, children);
     submit(ring, URING_OP_WRITE, writer, &mark, 1, 5);
     CHECK(uring_wait(ring, &result, 1, 3000) == 0);
     expect(ring, 1, -1, 4000);
@@ -83,6 +109,8 @@ static void stall(int ring, int op) {
         CHECK(queued[i][0] == first && !memcmp(queued[i] + 1, data + 1, sizeof(data) - 1));
     }
     expect(ring, 5, 1, 2000);
+    CHECK(wait(children[2]) == 27 && wait(children[1]) == 137 && wait(children[0]) == 27);
+    print("DISK_WAITER_SIGNAL_OK\n");
     char observed;
     submit(ring, URING_OP_READ, open(paths[1]), &observed, 1, 6);
     expect(ring, 6, 1, 2000);

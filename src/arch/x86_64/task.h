@@ -41,7 +41,7 @@ _Static_assert(sizeof(struct fx_state) == 512, "FXSAVE size");
 _Static_assert(offsetof(struct fx_state, mxcsr) == 24, "MXCSR offset");
 
 struct task {
-    struct task *prev, *next;
+    struct task *prev, *next, *disk_next;
     struct interrupt_frame* frame;
     uintptr_t stack_top;
     pte_t* page_dir;
@@ -49,9 +49,9 @@ struct task {
     void* arg;
     enum { RUNNABLE, SLEEPING, WAITING, TIMED_WAIT, EXITED } state;
     unsigned int deadline;
-    unsigned cpu, running, children_started;
+    unsigned cpu, running, child_offset;
     struct process *process, *waiting;
-    volatile unsigned int signal;
+    _Atomic unsigned int signal;
     struct fd_node* fd_root;
     unsigned int* socket_fds;
     unsigned int socket_capacity;
@@ -92,5 +92,6 @@ void release_retired_task(void);
 void sleep(unsigned int ms);
 int interrupt_tests(void);
 int task_tests(void);
+int shootdown_test(void);
 
 #endif

@@ -29,7 +29,7 @@ static struct cpu_tables {
     struct task_state_segment tss;
     uint64_t gdt[7];
     unsigned char emergency[3][2 * PAGE_SIZE];
-} tables[2] __attribute__((aligned(16)));
+} tables[MAX_CPUS] __attribute__((aligned(16)));
 
 static struct gate idt[256] __attribute__((aligned(16)));
 extern const uintptr_t interrupt_vectors[256];
@@ -166,10 +166,19 @@ static void print_hex(uintptr_t value) {
 
 struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     unsigned int vector = frame->vector;
+    int user = frame->cs == USER_CS && !idt[vector].ist;
+    int bad_return = user && (frame->rsp >= USER_STACK_TOP || frame->rip >= USER_STACK_TOP);
+    if (vector == TLB_VECTOR) {
+        // The sender holds the scheduler lock. Acknowledge before taking
+        // it, even when a pending signal or a bad IRETQ frame needs work.
+        smp_tlb_interrupt();
+        if (!bad_return && (!user || !current_task->signal)) return NULL;
+    }
     if (frame->rflags & FLAGS_IF) irq_lock();
-    if (vector == TLB_VECTOR || vector == AP_TICK_VECTOR) {
+    if (vector == AP_TICK_VECTOR) {
         smp_eoi();
-        if (vector == AP_TICK_VECTOR) __atomic_fetch_add(&local_cpu()->ticks, 1, __ATOMIC_RELAXED);
+        local_cpu()->tick_pending = 0;
+        __atomic_fetch_add(&local_cpu()->ticks, 1, __ATOMIC_RELAXED);
     }
     int hardware = vector >= 32 && vector < 48;
     if (hardware) {
@@ -179,13 +188,12 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         }
         irq_handler_c(vector - 32, frame);
     }
-    if (frame->cs == USER_CS && !idt[vector].ist && current_task->signal)
+    if (user && current_task->signal)
         process_exit(128 + current_task->signal);
     // Reject invalid user return addresses before IRETQ faults in Ring 0.
-    if (frame->cs == USER_CS && !idt[vector].ist &&
-        (frame->rsp >= USER_STACK_TOP || frame->rip >= USER_STACK_TOP)) process_exit(139);
+    if (bad_return) process_exit(139);
     if (vector == 32 || vector == AP_TICK_VECTOR || vector == 129) return schedule(frame);
-    if (hardware || vector == SPURIOUS_VECTOR || vector == TLB_VECTOR) return frame;
+    if (hardware || vector == SPURIOUS_VECTOR) return frame;
     if (vector == 14) {
         uintptr_t address;
         asm volatile("mov %%cr2, %0" : "=r"(address));
@@ -199,7 +207,7 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         serial_write("CR2=");
         print_hex(address);
     }
-    if (frame->cs == USER_CS && !idt[vector].ist) {
+    if (user) {
         process_exit(user_exception_status(vector));
     }
     serial_write(" unhandled interrupt vector=");

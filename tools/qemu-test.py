@@ -80,13 +80,13 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
-                                         "identitytests", "ttytests", "longmode", "xmtests", "stress64"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
                         help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
-    parser.add_argument("--cpus", type=int, choices=(1, 2), default=1)
+    parser.add_argument("--cpus", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
     args = parser.parse_args()
     if not args.image and args.test != "nvmeraw":
@@ -95,7 +95,7 @@ def main():
     cpus = f"entire: cpus={args.cpus}"
     timeout_marker = (args.disk + ": device wait timed out").encode()
     throttle = b"block_set_io_throttle entire_disk 0 "
-    long_mode = args.test == "longmode"
+    long_mode = args.test in ("longmode", "smptopology")
     mixed = args.test == "stress64"
     if args.timeout is None:
         args.timeout = 240 if mixed or args.test == "identitytests" else 30
@@ -103,6 +103,7 @@ def main():
         "nvmeraw": ("", ""),
         "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
         "xmtests": ("xmtests", "XMTEST_OK"),
+        "smptopology": ("longmode", "entire: x86_64 long mode active"),
         "longmode": ("longmode", "entire: x86_64 long mode active"),
         "diskoutage": ("diskoutage", "ALLTESTS_EXIT status=0"),
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
@@ -124,10 +125,12 @@ def main():
     network = "user,id=u0" if network_test else "user,id=u0,restrict=on"
     command = [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"),
-        "-smp", str(args.cpus), "-display", "none", "-no-reboot", "-m", str(args.memory),
+        "-display", "none", "-no-reboot", "-m", str(args.memory),
         "-device", "isa-debug-exit,iobase=0xf4,iosize=0x1",
         "-kernel", args.kernel,
     ]
+    if args.test != "smptopology":
+        command.extend(["-smp", str(args.cpus)])
     try:
         if args.test == "nvmeraw":
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
@@ -160,7 +163,7 @@ def main():
         if long_mode:
             command.extend(["-serial", "stdio", "-monitor", "none", "-nic", "none"])
             checks = ["PAGING_PROTECTION_OK", "KERNEL_PAGE_FLAGS_OK", "IDT_TSS_OK", "COW_OK", "MEMORY_OK",
-                      "PIT_TIMER_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
+                      "PIT_TIMER_OK", "SMP_GUARD_SHOOTDOWN_OK", "PREEMPTION_OK", "X87_SSE_CONTEXT_OK",
                       "RING3_OK", "INT80_BLOCKED_OK", "SYSCALL_ABI_OK",
                       "URING_TIMEOUT_OK", "URING_COMPACTION_OK",
                       "EXEC_IO_LIFETIME_OK", "INTERRUPTED_IO_OK", "PROCESS_PERMISSIONS_OK",
@@ -170,7 +173,24 @@ def main():
                 checks.append("COW_OOM_OK")
             if args.memory > 4096:
                 checks.append("PHYSICAL_ABOVE_4G_OK")
-            boot(command, mode, marker, ["-snapshot"] + base_disk, args.timeout, checks + [selected, cpus])
+            if args.test == "smptopology":
+                # Non-power-of-two core counts leave holes in physical APIC IDs.
+                # Exercise IDs above 31 and distinguish present from possible CPUs.
+                topologies = [str(n) for n in range(1, 33)] + [
+                    "30,sockets=10,cores=3,threads=1",
+                    "6,maxcpus=12,sockets=4,cores=3,threads=1",
+                    "32,sockets=2,cores=8,threads=2",
+                ]
+                for topology in topologies:
+                    print(f"Testing -smp {topology}", flush=True)
+                    expected = "entire: cpus=" + topology.split(",")[0]
+                    boot(command + ["-smp", topology], mode, marker, ["-snapshot"] + base_disk,
+                         args.timeout, checks + [selected, expected])
+                boot(command + ["-smp", "33"], "test_all", "entire: unsupported CPU count",
+                     [], args.timeout, ["entire: SMP startup failed"], expected_status=35)
+                print("SMP_TOPOLOGY_OK")
+            else:
+                boot(command, mode, marker, ["-snapshot"] + base_disk, args.timeout, checks + [selected, cpus])
             return 0
         command.extend(["-device", "e1000,netdev=u0", "-netdev", network])
         if args.test == "diskoutage":
@@ -213,7 +233,7 @@ def main():
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
             "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
-                         "LIVE_COW_SIGNAL_OK", f"WORKER_CPUS_{args.cpus}_OK",
+                         "LIVE_COW_SIGNAL_OK", "SMP_SHARED_OFFSET_OK", f"WORKER_CPUS_{args.cpus}_OK",
                          "MIXED_COW_IO_OK", "MIXED_REAP_OK"],
             "netstress": ["UDP_STRESS_OK", "UDP_QUEUE_OK", "TCP_STRESS_OK", "TCP_CONCURRENT_OK"],
             "filetests": ["EXT2_BACKGROUND_IO_OK", "FAT32_BACKGROUND_IO_OK",
@@ -241,7 +261,8 @@ def main():
                     (b"DISK_TIMEOUT_URING_OK", resume, 0),
                     (b"DISK_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
                     (b"DISK_READ_TIMEOUT_OK", resume, 0),
-                ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 2, b"DISK_RECOVERY_OK": 1})
+                ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 2,
+                    b"DISK_WAITER_SIGNAL_OK": 2, b"DISK_RECOVERY_OK": 1})
                 check_disk(recovered=True)
             elif remount:
                 boot(headless, "diskremount" + suffix, marker, remount, args.timeout,

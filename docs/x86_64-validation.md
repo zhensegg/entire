@@ -6,8 +6,8 @@ On macOS run `./build_macos.sh audit64`. On other hosts put the cross toolchain,
 QEMU, e2fsprogs, e2tools, mtools and dosfstools on PATH and run
 `make audit64` from the repository. Network tests use TCP and UDP
 port 15555 on loopback. The largest guest is configured with 5 GiB of RAM.
-Use `make CPUS=2 DISK=nvme audit64` for the two-CPU matrix and
-[`make smp-check`](smp.md) for the comparison with one CPU.
+Use `make CPUS=32 DISK=nvme audit64` for the 32-CPU matrix and
+[`make smp-check`](smp.md) for all supported processor counts.
 
 The runner builds both a locked template and a provisioned image in a private
 temporary directory. Interactive input goes to a new QEMU instance via its
@@ -48,7 +48,7 @@ The file contains 96 KiB plus 19 bytes. The child compares every byte and
 checks that the byte beyond EOF was untouched.
 
 Workers alternate between freeing a ring with a pending read and leaving
-it for exit cleanup. The parent waits in reverse order, checks its own
+it for exit cleanup. The parent checks CPU placement and its own
 buffers for changes and verifies that no child remains. After four warm-up
 rounds, allocated physical memory must stay within 64 KiB above the baseline
 to allow for heap reuse. This bound catches sustained growth and can miss
@@ -234,8 +234,8 @@ native system calls.
 ## Limits
 
 This is a regression and defensive configuration review. It does not certify
-isolation against arbitrary hostile programs or disk images. The checks use one or two
+isolation against arbitrary hostile programs or disk images. The checks support 1–32
 virtual CPUs, a trusted boot path, emulated devices and local test peers.
-Real hardware, larger SMP systems, physical power loss and external networks
+Real hardware, systems above 32 CPUs, physical power loss and external networks
 remain outside this matrix. FAT32 is tested for data integrity and recovery.
 The Unix ownership checks apply to Ext2.

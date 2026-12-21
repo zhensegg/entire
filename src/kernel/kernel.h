@@ -43,7 +43,7 @@ static inline void outw(unsigned short port, unsigned short data) {
     asm volatile("outw %0, %1" : : "a"(data), "Nd"(port));
 }
 
-// Outer IRQ-off regions also exclude the other CPU. An interrupt or yield
+// Outer IRQ-off regions also exclude all other CPUs. An interrupt or yield
 // can transfer this lock to a suspended IRQ-off frame on the same core.
 void irq_lock(void);
 void irq_unlock(void);
