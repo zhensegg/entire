@@ -1,5 +1,6 @@
 """Deterministic Ethernet frame faults on QEMU's guest network path."""
 
+from queue import Full, Queue
 import socket
 import struct
 import tempfile
@@ -11,7 +12,7 @@ from pathlib import Path
 from net_test_peer import receive_exact
 
 
-def perturb_frames(source, target, toward_guest):
+def perturb_frames(source, send, toward_guest):
     tcp_frames = udp_frames = 0
     dropped_tcp = dropped_udp = reordered_tcp = reordered_udp = False
     held_tcp = held_udp = None
@@ -42,7 +43,7 @@ def perturb_frames(source, target, toward_guest):
                         dropped_tcp = True
                     elif lost_sequence is not None and len(retry_times) == 1:
                         parallel_send = True
-                    target.sendall(header + frame)
+                    send(header + frame)
                     continue
                 tcp_frames += 1
                 if tcp_frames == 2:
@@ -52,7 +53,7 @@ def perturb_frames(source, target, toward_guest):
                     held_tcp = header + frame
                     continue
                 if held_tcp:
-                    target.sendall(header + frame + held_tcp)
+                    send(header + frame + held_tcp)
                     held_tcp = None
                     reordered_tcp = True
                     continue
@@ -65,11 +66,11 @@ def perturb_frames(source, target, toward_guest):
                     held_udp = header + frame
                     continue
                 if held_udp:
-                    target.sendall(header + frame + held_udp)
+                    send(header + frame + held_udp)
                     held_udp = None
                     reordered_udp = True
                     continue
-        target.sendall(header + frame)
+        send(header + frame)
 
     if not toward_guest:
         if not dropped_tcp or not parallel_send:
@@ -83,9 +84,41 @@ def perturb_frames(source, target, toward_guest):
     print("Dropped 1 incoming TCP data segment and 1 UDP datagram; reordered 1 pair each", flush=True)
 
 
+@contextmanager
+def buffered_output(source, target):
+    # QEMU can fill the outgoing chardev before its event loop reads the
+    # returned frames. Keep draining it even when the reverse write blocks.
+    # A single writer preserves the exact order chosen by the fault injector.
+    pending = Queue(maxsize=2048)
+    target.settimeout(5)
+
+    def send(data):
+        try:
+            pending.put_nowait(data)
+        except Full:
+            raise RuntimeError("QEMU frame relay backlog exceeded") from None
+
+    def writer():
+        while (data := pending.get()) is not None:
+            try:
+                target.sendall(data)
+            except OSError:
+                source.shutdown(socket.SHUT_RD)
+                raise
+
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(writer)
+        try:
+            yield send
+        finally:
+            pending.put(None, timeout=5)
+            result.result()
+
+
 def relay(outgoing, incoming, toward_guest):
     with closing(outgoing.accept()[0]) as source, closing(incoming.accept()[0]) as target:
-        perturb_frames(source, target, toward_guest)
+        with buffered_output(source, target) as send:
+            perturb_frames(source, send, toward_guest)
 
 
 @contextmanager
