@@ -1,12 +1,12 @@
-# Springs on one native thread
+# Springs and the M:N scheduler
 
 A Spring is a C function that can suspend anywhere in its call chain.
-The [scheduler](../../src/lib/springtrap/runtime.c) runs ready Springs in
-FIFO order on the calling thread. Each has a stable stack, an ID and a
-local pointer. The kernel manages the mappings and schedules the native
-thread. It has no task record or run queue entry for an individual Spring.
+The [scheduler](../../src/lib/springtrap/runtime.c) runs many Springs on
+a pool of native workers. A Spring keeps its ID, stack, CPU context and
+local pointer when it moves between workers. The kernel manages the
+mappings and schedules the native threads. Only workers need kernel tasks.
 
-## Example
+## Parallel example
 
 The build links `libspringtrap.a` into programs that reference the
 [public API](../../src/entire/springtrap.h). Use the same linker script,
@@ -14,35 +14,41 @@ stack probes and x86-64 ABI as the programs under `src/user`.
 
 ```c
 #include <entire/springtrap.h>
-#include "lib/lib.h"
 
-static void delayed(void* text) {
-    st_sleep(20);
-    print(text);
-}
+static unsigned results[1024];
 
-static void immediate(void* text) {
-    print(text);
+static void square(void* arg) {
+    unsigned* item = arg;
+    unsigned value = *item;
+    st_yield();
+    *item = value * value;
 }
 
 int main(void) {
     if (st_init(ST_AUTO)) return 1;
-    st_id first = st_spawn(delayed, "second\n");
-    st_id second = st_spawn(immediate, "first\n");
-    if (!first || !second) return 1;
+    for (unsigned i = 0; i < 1024; i++) {
+        results[i] = i;
+        if (!st_spawn(square, &results[i])) return 1;
+    }
     if (st_run() || st_shutdown()) return 1;
+    for (unsigned i = 0; i < 1024; i++)
+        if (results[i] != i * i) return 1;
     return 0;
 }
 ```
 
-The first Spring parks on a timer. The second prints and returns. With
-no other work ready the scheduler sleeps until the earliest deadline.
+Each Spring writes a separate element and keeps its local value across
+a possible migration. The initial thread checks the array after the pool
+has finished. Protect shared mutable data with atomics or short critical
+sections. Use `st_init(1)` to run a single worker.
 
 ## API and ownership
 
 | Call | Contract |
 | --- | --- |
-| `st_init(ST_AUTO)` or `st_init(1)` | Start an empty runtime on the caller. Repeated initialization and larger worker counts fail. |
+| `st_init(n)` | Start a pool of 1–32 workers including the initial thread. `ST_AUTO` selects the online CPU count. On partial failure the runtime stops and joins the workers it created. |
+| `st_worker_id()` | Current zero-based worker index or -1 outside a callback. It can change at suspension points. |
+| `st_pin()`, `st_unpin()` | Bind the current Spring to its worker until the last matching unpin. Pins nest. An unmatched unpin fails. |
 | `st_spawn(fn, arg)` | Enqueue a callback without running it inline. Returns a nonzero ID or zero on failure. |
 | `st_spawn_sized(fn, arg, bytes)` | Set the stack limit, rounded up to 4 KiB. Accepts 1 through 1,048,576 bytes. |
 | `st_run()` | Drive the queue until all callbacks, including nested spawns, return. Recursive entry fails. |
@@ -51,8 +57,14 @@ no other work ready the scheduler sleeps until the earliest deadline.
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
 | `st_set_local(ptr)`, `st_local()` | Store or read one caller-owned pointer per Spring. Starts at NULL. C thread-local variables remain shared by Springs on the same thread. |
-| `st_stats(&snapshot)` | Copy live, peak, ready, sleeping, waiting, cached and retired counts, plus cumulative dispatch, yield, spawn, completion and cache hit counts. |
-| `st_shutdown()` | Release the runtime and cached stacks. Fails if running, if tasks remain or if outstanding I/O still holds a retired stack. |
+| `st_stats(&snapshot)` | Read task, queue and worker counts, steals, stolen tasks, migrations, parks and dispatches. Running workers can advance during sampling. |
+| `st_shutdown()` | Stop and join the pool and release cached stacks. Fails if running, if tasks remain or if outstanding I/O still holds a retired stack. |
+
+The process leader owns initialization, external joins, `st_run` and
+shutdown. Workers persist between runs. Outside a drive the pool is
+quiescent. Within a drive, a nested spawn can start on a different worker
+before its caller receives the ID. Publish inputs before spawning. Avoid
+`thread_exit` and direct joins of runtime-owned native threads.
 
 Status calls return 0 on success and -1 on failure. Keep the arguments
 and any referenced objects alive through their last use. Returning from a
@@ -64,9 +76,42 @@ mutex across a suspension if another Spring may acquire it.
 Joins support multiple waiters. An ID consists of a 32-bit generation and
 a one-based slot number. Repeated joins on a completed ID succeed until
 shutdown, even after slot reuse. An unknown ID, self-join or cycle of
-join dependencies fails. IDs from an earlier runtime on this thread are
+join dependencies fails. IDs from an earlier runtime in this process are
 invalid. A join synchronizes completion only. It never keeps the target's
 local variables alive.
+
+## Work stealing
+
+Each worker consumes a local FIFO and alternates with its private queue
+of pinned Springs when both contain work. New spawns go to the producer.
+An idle worker scans the mobile queue counts, rotating tie breaks. It
+tries the largest queue, detaches half of its tail rounded up, capped at
+32 Springs, and dispatches the first item. The rest become local work.
+If the owner took the last item, the thief tries the remaining workers.
+A steal can move several tasks. A migration counts only a previously
+dispatched Spring that resumes on another worker.
+
+The pool follows four synchronization rules.
+
+1. Save a suspended context completely before publishing its stack. Only
+   the worker returning from the assembly switch can enqueue a yield.
+2. Take the control mutex before a queue mutex when both are needed.
+   Release the victim queue before locking the destination. Local yields
+   and dispatches use the local queue directly. Control serializes steals,
+   slot allocation, retirement, timer updates and join graph changes.
+3. Check join cycles and link the waiter under control. The scheduler on
+   the same native thread releases the mutex after the context save.
+   Completion can then wake all registered waiters safely.
+4. Publish the idle bit before the final queue scan. A producer increments
+   the selected worker's event word before waking its futex. A waiter
+   that missed the wake observes a changed word and retries. An earlier
+   timer prompts parked workers to recompute their timeouts.
+
+Each drive has a generation. An external join requests a stop when its
+target completes. Workers already dispatching must reach a suspension
+point or return. The leader waits for every worker to acknowledge the
+generation before returning to application code. A callback that never
+yields or a blocking syscall can therefore delay the entire drive.
 
 ## Context and scheduling
 
@@ -75,8 +120,15 @@ six SysV callee-saved integer registers and an aligned FXSAVE64 image.
 The return address stays on the suspended stack. A new stack receives a
 synthetic frame with the default x87 control word and MXCSR. The first
 return lands in an assembly stub that calls C with normal ABI alignment.
-Switching between ready tasks uses no syscall. Timers, allocation, page
-faults and reclamation can enter the kernel.
+The context switch runs entirely in user space. Timers, contention,
+worker parking, allocation, page faults and reclamation can enter the kernel.
+
+FS stays with the native worker. Use `st_local` for Spring-specific state.
+The compiler can cache a TLS address across a function call. Pin for the
+entire scope accessing C thread-local data across suspension, including
+calls that may yield indirectly. For a thread-owned uring, pin before
+creation and keep the pin until all operations have drained and the ring
+has been freed. An unrelated Spring can still run on the same worker.
 
 The timer queue is a binary min-heap. It uses the 64-bit monotonic PIT
 clock with 10 ms ticks. With runnable work the scheduler samples pending
@@ -112,13 +164,17 @@ retry shutdown. This check is a safeguard. Callers must still respect C
 object lifetimes and complete I/O before returning from a callback that
 supplied a local buffer.
 
-A fork copies the reservation index and inherits the runtime snapshot
-using the usual COW rules. The child has no inherited uring queues.
-Exec and process exit discard the index. Finish and join all native
-workers before spawning Springs. Creating a native worker while any
-Spring stack exists fails, including while stacks are cached. Call
-`st_shutdown()` first. This stage keeps a single native caller so that
-stack release cannot invalidate another thread's in-flight user copy.
+The kernel pins validated stack buffers through syscall return, including
+blocking calls. Under the scheduler lock, release checks the process's
+pins, TLS bases and all its rings. A closing slot rejects new pins, faults
+and allocations until unmapping and TLB invalidation finish. User code is
+responsible for ordinary pointers shared between callbacks.
+
+With a multi-worker pool, shut it down before `fork`, `exec`, credential
+changes or heap shrink. The native thread restrictions apply even while
+workers are parked. With a single worker, fork inherits the runtime and
+reservation index using COW. The child has no inherited uring queues.
+Exec and process exit discard the index.
 
 ## Kernel ABI
 
@@ -132,6 +188,28 @@ registers. Application code should use the runtime wrappers.
 | 47 | Monotonic time | None | 64-bit milliseconds since boot |
 
 ## Reproduce the load tests
+
+### Multiple workers
+
+```sh
+make BUILD_DIR=build/spring-mn LOCK_ROOT=1 DISK=nvme mn-check
+make BUILD_DIR=build/spring-mn LOCK_ROOT=1 DISK=ata CPUS=7 mntests
+```
+
+On macOS use `DISK=nvme LOCK_ROOT=1 ./build_macos.sh mn-check`.
+The [M:N tests](../../src/user/mntests.c) run every guest size from 1 to
+32 CPUs. A native barrier checks that each worker reaches a distinct
+APIC ID. A separate two-worker test forces a stack to migrate with live
+x87 and SSE control state, even on a single CPU. Other cases cover cyclic
+joins, shared targets, repeated external joins, pinned callbacks, remote
+stack buffers, group kill and pool restart. The main load starts 1,024
+Springs on one queue and checks 1,024 yields per Spring, including each
+task's exact sequence number and the total dispatch count. The guest
+reports how many distinct workers participated in this load and the
+numbers of stolen and migrated tasks during the load alone. Counts vary with host
+scheduling. The APIC barrier tests the entire pool separately.
+
+### Single worker
 
 ```sh
 make BUILD_DIR=build/springs LOCK_ROOT=1 DISK=ata spring-check
@@ -155,4 +233,3 @@ with 128 Springs parked on timers.
 The guest prints the change in system-wide used KiB between the initial
 sample and the fully populated ready queue. This includes page tables and
 runtime allocations. The matrix checks correctness on one worker.
-Parallel execution across workers is planned for the M:N stage.

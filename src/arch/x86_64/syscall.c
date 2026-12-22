@@ -21,6 +21,10 @@ static int check_range(uintptr_t addr, size_t size, int writable, int prepare) {
     struct process* p = current_task->process;
     if (p && addr < USER_BRK_LIMIT &&
         addr + size > ((p->heap_end + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1ul))) return 0;
+    // The kernel uring workers have no process and borrow mappings only
+    // under the scheduler lock. A user syscall may sleep after validation.
+    if (p && size && addr >= USER_BRK_LIMIT && addr < USER_STACK_ARENA &&
+        !pin_user_stack(addr, size)) return 0;
     for (uintptr_t page = addr & ~(PAGE_SIZE - 1ul); page < addr + size; page += PAGE_SIZE) {
         pte_t entry = vmm_lookup(root, page);
         if ((entry & (PAGE_PRESENT | PAGE_USER)) != (PAGE_PRESENT | PAGE_USER)) return 0;
@@ -301,6 +305,7 @@ int syscall_dispatch(struct interrupt_frame* frame) {
     asm volatile("sti" ::: "memory");
     frame->rax = dispatch(frame);
     (void)irq_save();
+    current_task->pin_count = 0;
     // exec may have replaced the whole frame. Validate with interrupts
     // disabled, while still on the kernel stack, before either return path.
     check_user_return(frame);

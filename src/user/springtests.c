@@ -43,7 +43,7 @@ static void context(void* arg) {
 
 static void contexts(void) {
     CHECK(st_run() < 0 && !st_current() && !st_spawn(context, NULL));
-    CHECK(st_init(2) < 0 && !st_init(ST_AUTO) && st_init(1) < 0);
+    CHECK(st_init(ST_MAX_WORKERS + 1) < 0 && !st_init(1) && st_init(1) < 0);
     CHECK(!st_spawn(NULL, NULL) && !st_spawn_sized(context, NULL, 0));
     CHECK(!st_spawn_sized(context, NULL, ST_DEFAULT_STACK + 1));
     CHECK(st_yield() < 0 && st_sleep(1) < 0 && st_set_local(NULL) < 0);
@@ -139,7 +139,8 @@ static void grow(void* arg) {
 
 static int native(void* arg) {
     (void)arg;
-    CHECK(!raw_syscall2(SYS_STACK_CREATE, 0, 4096));
+    uintptr_t top = raw_syscall2(SYS_STACK_CREATE, STACK_MAX_SLOTS - 1, 4096);
+    CHECK(top && !raw_syscall2(SYS_STACK_RELEASE, top, 0));
     return 17;
 }
 
@@ -167,7 +168,8 @@ static void stacks(void) {
     CHECK(tid > 0 && !thread_join(tid, &status) && status == 17);
     unsigned before = used_kib();
     CHECK(!st_init(1) && st_spawn(untouched, NULL));
-    CHECK(thread_create(native, NULL) < 0);
+    tid = thread_create(native, NULL);
+    CHECK(tid > 0 && !thread_join(tid, &status) && status == 17);
     for (unsigned i = 0; i < 4; i++) CHECK(st_spawn(grow, (void*)(uintptr_t)i));
     CHECK(used_kib() < before + 128);
     CHECK(!st_run() && !st_shutdown() && used_kib() < before + 64);

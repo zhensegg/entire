@@ -3,12 +3,15 @@
 Springtrap provides two layers of concurrency for Entire x86-64.
 
 - [Springs](springs.md) are cooperative tasks with growable stacks, local
-  storage, timers and joins. Stage 2 schedules them on one native thread.
+  storage, timers and joins. The [M:N scheduler](springs.md#work-stealing)
+  distributes them over a pool of up to 32 native workers.
 - Native workers are preemptible kernel tasks with static ELF TLS, private
   futexes and a mutex in libc. Their API is documented below.
 
-Work stealing across native workers and automatic suspension on uring I/O
-are planned for later stages.
+Use `st_init(ST_AUTO)` to run one worker per online CPU or `st_init(1)`
+for a single worker. Rings still belong to their native thread. Pin the
+Spring before using a ring across suspension points. Automatic suspension
+on uring I/O is planned for a later stage.
 
 ## Start a worker
 
@@ -77,7 +80,9 @@ is no owner-death recovery.
 ## Scheduling and memory
 
 The [native scheduler](../../src/arch/x86_64/thread.c) places workers
-round-robin across online logical CPUs using one cursor per process.
+by stack slot. Slot zero starts on the CPU after the leader, with
+subsequent slots wrapping around the online CPUs. Recreating a pool
+after a fork or a previous pool preserves this distribution.
 Affinity is fixed. `thread_cpu_count()` returns the number of online CPUs.
 Each task has a kernel stack, register frame, FXSAVE state and FS base.
 The leader owns the address space and stays alive while workers use it.

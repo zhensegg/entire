@@ -109,6 +109,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh diskfaults` | Ext4 recovery plus injected write errors and remounts on a separate Ext2 and FAT32 control disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
+| `./build_macos.sh mn-check` | Runs the M:N scheduler on every CPU count from 1 through 32, checking APIC placement, work stealing, migration, joins and shutdown. |
 | `./build_macos.sh spring-check` | Tests the cooperative scheduler with up to 100,000 Springs on one native thread, guarded stack growth, joins and timers. |
 | `./build_macos.sh smp-check` | Tests 1–32 CPUs, sparse APIC IDs, SMT and the CPU limit. Compares concurrent fork and disk I/O on 1, 2, 7 and 32 CPUs over ATA and NVMe. |
 | `./build_macos.sh stress64` | 32 rounds of four concurrent workers on Ext4 and FAT32, with TCP and UDP during the first round. Checks copy-on-write, queued I/O, timeouts, process cleanup and both filesystems after shutdown. |

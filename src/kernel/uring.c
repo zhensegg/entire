@@ -42,7 +42,7 @@ int uring_uses_range(uintptr_t start, uintptr_t end) {
     uintptr_t flags = irq_save();
     for (unsigned i = 0; i < URING_MAX_RINGS; i++) {
         const struct uring* ring = &rings[i];
-        if (ring->owner != current_task) continue;
+        if (!ring->owner || ring->owner->process != current_task->process) continue;
         for (unsigned j = 0; j < ring->count; j++) {
             const struct uring_req* req = &ring->queue[j];
             uintptr_t buf = (uintptr_t)req->sqe.buf;

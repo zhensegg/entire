@@ -1,55 +1,86 @@
 #include "entire/springtrap.h"
 #include "lib/lib.h"
 #include "lib/syscall_raw.h"
+#include "lib/thread.h"
 
 #define CACHE_LIMIT 16u
 #define TIMER_INTERVAL 64u
+#define STEAL_LIMIT 32u
 #define NO_SLOT (~0u)
 
 enum state { READY, RUNNING, SLEEPING, WAITING, FINISHED };
 
-// A Spring lives at the high end of its first page. All references held
-// across a switch point here, never into the growable slot array.
+struct worker;
+
+// Stable for the lifetime of the Spring, even when the slot array moves.
 struct spring {
     uintptr_t sp;
     st_id id;
     st_fn fn;
     void *arg, *local;
-    struct spring *next, *waiting_on, *joiners;
+    struct spring *next, *prev, *waiting_on, *joiners;
+    struct worker* last;
     uint64_t deadline;
-    unsigned index, cacheable;
+    unsigned index, cacheable, pins;
     enum state state;
 } __attribute__((aligned(16)));
 
-// IDs include a generation, so a join arriving after slot reuse cannot
-// accidentally block on the replacement. timer is a separate binary heap
-// indexed by heap position, independent of the slot's own lifecycle.
 struct slot {
     struct spring *active, *timer;
     unsigned generation, next_free;
 };
 
+struct queue {
+    struct spring *head, *tail;
+    unsigned count;
+};
+
+struct worker {
+    thread_mutex lock;
+    struct queue mobile, bound;
+    unsigned turn;
+    _Atomic unsigned available;
+    _Atomic unsigned event;
+    unsigned index;
+    int tid;
+    struct spring* current;
+    uintptr_t scheduler_sp;
+    _Atomic uint64_t dispatches, yields, migrations;
+} __attribute__((aligned(64)));
+
+// control protects the slot table, timers, lifecycle, join graph and
+// parking protocol. Lock order: control -> one queue. Local dispatch and
+// yield need only their queue. No callback runs with either lock held.
 struct runtime {
-    struct spring *head, *tail, *current, *cache, *retired;
+    thread_mutex control;
+    struct worker pool[ST_MAX_WORKERS];
+    struct spring *cache, *retired, *target;
     struct slot* slots;
     unsigned capacity, used, first_free, floor, highest;
-    int initialized, running;
-    uintptr_t scheduler_sp;
+    unsigned n, cursor;
+    _Atomic unsigned running, phase, pending, stopping, idle, timers;
     struct st_stats stats;
 };
 
-static _Thread_local struct runtime rt;
-static _Thread_local unsigned epoch;
+static struct runtime rt;
+static unsigned epoch;
+static _Thread_local struct worker* self;
 
 extern void st_enter(void);
 extern void st_switch(uintptr_t* save, uintptr_t restore);
 
-static void suspend(void) {
-    st_switch(&rt.current->sp, rt.scheduler_sp);
+static struct spring* current(void) {
+    return self ? self->current : NULL;
+}
+
+// Re-read FS on every suspension. Inlining into start() lets GCC hoist
+// the TLS base across a callback that may resume on a different worker.
+static __attribute__((noipa)) void suspend(void) {
+    st_switch(&self->current->sp, self->scheduler_sp);
 }
 
 static void start(void) {
-    struct spring* s = rt.current;
+    struct spring* s = current();
     s->fn(s->arg);
     s->state = FINISHED;
     suspend();
@@ -75,13 +106,129 @@ static void init_frame(struct spring* s) {
     s->sp = (uintptr_t)frame;
 }
 
-static void enqueue(struct spring* s) {
-    s->state = READY;
+// Avoid a futex trip on a short cross-CPU handoff. Fall back to the
+// sleeping mutex when the holder has been descheduled.
+static void lock(thread_mutex* m) {
+    for (unsigned i = 0; i < 128; i++) {
+        unsigned expected = 0;
+        if (!__atomic_load_n(&m->state, __ATOMIC_RELAXED) &&
+            __atomic_compare_exchange_n(&m->state, &expected, 1, 0,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        asm volatile("pause");
+    }
+    thread_mutex_lock(m);
+}
+
+static void append(struct queue* q, struct spring* s) {
     s->next = NULL;
-    if (rt.tail) rt.tail->next = s;
-    else rt.head = s;
-    rt.tail = s;
-    rt.stats.ready++;
+    s->prev = q->tail;
+    if (q->tail) q->tail->next = s;
+    else q->head = s;
+    q->tail = s;
+    q->count++;
+}
+
+static struct spring* take(struct queue* q) {
+    struct spring* s = q->head;
+    if (s) {
+        q->head = s->next;
+        if (q->head) q->head->prev = NULL;
+        else q->tail = NULL;
+        q->count--;
+    }
+    return s;
+}
+
+static struct spring* local_pop(struct worker* w) {
+    lock(&w->lock);
+    struct spring* s;
+    if (w->bound.count && (!w->mobile.count || (w->turn++ & 1)))
+        s = take(&w->bound);
+    else {
+        s = take(&w->mobile);
+        if (s) w->available = w->mobile.count;
+    }
+    thread_mutex_unlock(&w->lock);
+    return s;
+}
+
+// The count is only a hint. Detach a bounded suffix under the victim
+// lock and release it before taking our own. Thieves rotate tie breaks.
+static struct spring* steal(struct worker* w) {
+    unsigned tried = 1u << w->index;
+    struct worker* victim;
+    struct queue* q;
+    unsigned n;
+    for (;;) {
+        victim = NULL;
+        unsigned largest = 0;
+        for (unsigned i = 0; i < rt.n; i++) {
+            struct worker* v = &rt.pool[(rt.cursor + i) % rt.n];
+            unsigned count = v->available;
+            if (!(tried & (1u << v->index)) && count > largest) {
+                victim = v;
+                largest = count;
+            }
+        }
+        if (!victim) return NULL;
+        rt.cursor = (victim->index + 1) % rt.n;
+        lock(&victim->lock);
+        q = &victim->mobile;
+        n = (q->count + 1) / 2;
+        if (n) break;
+        // The owner won the last item. Try the other queues before
+        // parking, even if the owner is about to block in a syscall.
+        thread_mutex_unlock(&victim->lock);
+        tried |= 1u << victim->index;
+    }
+    if (n > STEAL_LIMIT) n = STEAL_LIMIT;
+    struct spring* first = q->tail;
+    for (unsigned i = 1; i < n; i++) first = first->prev;
+    struct spring* tail = q->tail;
+    q->tail = first->prev;
+    if (q->tail) q->tail->next = NULL;
+    else q->head = NULL;
+    q->count -= n;
+    victim->available = q->count;
+    thread_mutex_unlock(&victim->lock);
+    if (n > 1) {
+        lock(&w->lock);
+        // Only this worker or a caller holding control can enqueue here.
+        w->mobile = (struct queue){first->next, tail, n - 1};
+        w->mobile.head->prev = NULL;
+        w->available = n - 1;
+        thread_mutex_unlock(&w->lock);
+    }
+    rt.stats.steals++;
+    rt.stats.stolen += n;
+    return first;
+}
+
+// Parking and wake selection are serialized by control. Increment before
+// waking so a worker in the unlock-to-wait gap observes FUTEX_CHANGED.
+static void notify(struct worker* w) {
+    unsigned bit = 1u << w->index;
+    if (!(rt.idle & bit)) return;
+    rt.idle &= ~bit;
+    w->event++;
+    futex_wake(&w->event, 1);
+}
+
+static void notify_one(void) {
+    unsigned mask = rt.idle;
+    if (mask) notify(&rt.pool[__builtin_ctz(mask)]);
+}
+
+static void enqueue(struct worker* w, struct spring* s) {
+    unsigned pinned = s->pins;
+    if (pinned) w = s->last;
+    s->state = READY;
+    lock(&w->lock);
+    append(s->pins ? &w->bound : &w->mobile, s);
+    w->available = w->mobile.count;
+    thread_mutex_unlock(&w->lock);
+    if (pinned) notify(w);
+    else notify_one();
 }
 
 static int expand(void) {
@@ -130,15 +277,38 @@ static void collect(void) {
     }
 }
 
+static int worker_main(void* arg);
+
+static void stop_pool(unsigned created) {
+    rt.stopping = 1;
+    rt.phase++;
+    if (created > 1) futex_wake(&rt.phase, ~0u);
+    for (unsigned i = 1; i < created; i++)
+        thread_join(rt.pool[i].tid, NULL);
+    self = NULL;
+}
+
 int st_init(unsigned workers) {
-    if (workers > 1 || rt.initialized || epoch == ~0u) return -1;
-    rt = (struct runtime){.initialized = 1, .first_free = NO_SLOT,
-                          .floor = epoch, .highest = epoch};
+    if (self || workers > ST_MAX_WORKERS || thread_id() || epoch == ~0u) return -1;
+    if (!workers) workers = thread_cpu_count();
+    if (!workers || workers > ST_MAX_WORKERS) return -1;
+    rt = (struct runtime){.first_free = NO_SLOT, .floor = epoch,
+                          .highest = epoch, .n = workers};
+    self = &rt.pool[0];
+    for (unsigned i = 1; i < workers; i++) {
+        struct worker* w = &rt.pool[i];
+        w->index = i;
+        w->tid = thread_create(worker_main, w);
+        if (w->tid < 0) {
+            stop_pool(i);
+            return -1;
+        }
+    }
     return 0;
 }
 
 int st_shutdown(void) {
-    if (!rt.initialized || rt.running || rt.stats.live) return -1;
+    if (self != &rt.pool[0] || self->current || rt.running || rt.stats.live) return -1;
     while (rt.cache) {
         struct spring* s = rt.cache;
         rt.cache = s->next;
@@ -147,20 +317,35 @@ int st_shutdown(void) {
     }
     collect();
     if (rt.retired) return -1;
+    stop_pool(rt.n);
     epoch = rt.highest;
     free(rt.slots);
-    rt = (struct runtime){0};
     return 0;
 }
 
 int st_stats(struct st_stats* out) {
-    if (!rt.initialized || !out) return -1;
-    *out = rt.stats;
+    if (!self || !out) return -1;
+    lock(&rt.control);
+    struct st_stats snapshot = rt.stats;
+    snapshot.workers = rt.n;
+    for (unsigned i = 0; i < rt.n; i++) {
+        struct worker* w = &rt.pool[i];
+        lock(&w->lock);
+        snapshot.ready += w->mobile.count + w->bound.count;
+        thread_mutex_unlock(&w->lock);
+        uint64_t runs = w->dispatches;
+        snapshot.active_workers += runs != 0;
+        snapshot.dispatches += runs;
+        snapshot.yields += w->yields;
+        snapshot.migrations += w->migrations;
+    }
+    thread_mutex_unlock(&rt.control);
+    *out = snapshot;
     return 0;
 }
 
-st_id st_spawn_sized(st_fn fn, void* arg, size_t bytes) {
-    if (!rt.initialized || !fn || !bytes || bytes > STACK_MAX_BYTES) return 0;
+static st_id spawn_locked(st_fn fn, void* arg, size_t bytes) {
+    if (!fn || !bytes || bytes > STACK_MAX_BYTES) return 0;
     bytes = (bytes + STACK_PAGE_BYTES - 1) & ~(STACK_PAGE_BYTES - 1);
     struct spring* s;
     unsigned index;
@@ -191,9 +376,17 @@ st_id st_spawn_sized(st_fn fn, void* arg, size_t bytes) {
                          .cacheable = bytes == ST_DEFAULT_STACK};
     slot->active = s;
     init_frame(s);
-    enqueue(s);
+    enqueue(self, s);
     rt.stats.spawned++;
     if (++rt.stats.live > rt.stats.peak) rt.stats.peak = rt.stats.live;
+    return id;
+}
+
+st_id st_spawn_sized(st_fn fn, void* arg, size_t bytes) {
+    if (!self) return 0;
+    lock(&rt.control);
+    st_id id = spawn_locked(fn, arg, bytes);
+    thread_mutex_unlock(&rt.control);
     return id;
 }
 
@@ -202,23 +395,38 @@ st_id st_spawn(st_fn fn, void* arg) {
 }
 
 st_id st_current(void) {
-    return rt.current ? rt.current->id : 0;
+    return current() ? current()->id : 0;
+}
+
+int st_worker_id(void) {
+    return current() ? (int)self->index : -1;
+}
+
+int st_pin(void) {
+    if (!current() || current()->pins == ~0u) return -1;
+    current()->pins++;
+    return 0;
+}
+
+int st_unpin(void) {
+    if (!current() || !current()->pins) return -1;
+    current()->pins--;
+    return 0;
 }
 
 void* st_local(void) {
-    return rt.current ? rt.current->local : NULL;
+    return current() ? current()->local : NULL;
 }
 
 int st_set_local(void* value) {
-    if (!rt.current) return -1;
-    rt.current->local = value;
+    if (!current()) return -1;
+    current()->local = value;
     return 0;
 }
 
 int st_yield(void) {
-    if (!rt.current) return -1;
-    rt.stats.yields++;
-    enqueue(rt.current);
+    if (!current()) return -1;
+    current()->state = READY;
     suspend();
     return 0;
 }
@@ -228,11 +436,15 @@ static uint64_t now_ms(void) {
 }
 
 int st_sleep(unsigned ms) {
-    if (!rt.current) return -1;
+    if (!current()) return -1;
     if (!ms) return st_yield();
-    struct spring* s = rt.current;
-    s->state = SLEEPING;
-    s->deadline = now_ms() + ms;
+    current()->state = SLEEPING;
+    current()->deadline = now_ms() + ms;
+    suspend();
+    return 0;
+}
+
+static void insert_timer(struct spring* s) {
     unsigned pos = rt.stats.sleeping++;
     while (pos) {
         unsigned parent = (pos - 1) / 2;
@@ -241,13 +453,15 @@ int st_sleep(unsigned ms) {
         pos = parent;
     }
     rt.slots[pos].timer = s;
-    suspend();
-    return 0;
+    rt.timers = rt.stats.sleeping;
+    // Every parked worker must recalculate an earlier deadline. A lone
+    // designated timer waiter might block inside its next callback.
+    if (!pos) while (rt.idle) notify_one();
 }
 
 static void expire(uint64_t now) {
     while (rt.stats.sleeping && rt.slots[0].timer->deadline <= now) {
-        enqueue(rt.slots[0].timer);
+        enqueue(self, rt.slots[0].timer);
         unsigned n = --rt.stats.sleeping;
         struct spring* last = rt.slots[n].timer;
         unsigned pos = 0;
@@ -262,6 +476,7 @@ static void expire(uint64_t now) {
         rt.slots[pos].timer = last;
         rt.slots[n].timer = NULL;
     }
+    rt.timers = rt.stats.sleeping;
 }
 
 static void finish(struct spring* s) {
@@ -270,55 +485,133 @@ static void finish(struct spring* s) {
         s->joiners = w->next;
         w->waiting_on = NULL;
         rt.stats.waiting--;
-        enqueue(w);
+        enqueue(self, w);
     }
     rt.slots[s->index].active = NULL;
     rt.stats.live--;
     rt.stats.completed++;
+    if (!rt.stats.live || s == rt.target) {
+        rt.target = NULL;
+        rt.running = 0;
+        while (rt.idle) notify_one();
+    }
     recycle(s, s->cacheable && rt.slots[s->index].generation != ~0u &&
                rt.stats.cached < CACHE_LIMIT);
 }
 
-static int drive(struct spring* target) {
-    if (!rt.initialized || rt.running) return -1;
-    rt.running = 1;
-    int result = 0;
-    unsigned budget = 0;
-    while (rt.stats.live) {
-        // Amortize clock reads when there is runnable work. Always check
-        // before parking the native thread, even with budget left.
-        if (rt.stats.sleeping && (!rt.head || !budget)) {
-            budget = TIMER_INTERVAL;
-            uint64_t now = now_ms();
-            expire(now);
-            if (!rt.head) {
-                sleep(rt.slots[0].timer->deadline - now);
-                continue;
-            }
+// Called only after switching back onto the private scheduler stack.
+// Publishing a yielding Spring earlier would let a thief restore a
+// half-saved context or even run the same stack concurrently.
+static void returned(struct worker* w, struct spring* s) {
+    if (s->state == READY) {
+        w->yields++;
+        lock(&w->lock);
+        append(s->pins ? &w->bound : &w->mobile, s);
+        int share = w->mobile.count && w->mobile.count + w->bound.count > 1;
+        w->available = w->mobile.count;
+        thread_mutex_unlock(&w->lock);
+        if (share && rt.idle) {
+            lock(&rt.control);
+            notify_one();
+            thread_mutex_unlock(&rt.control);
         }
-        struct spring* s = rt.head;
+        return;
+    }
+    // st_join passes control to this scheduler on the same native
+    // thread. Completion cannot publish a waiter until this unlock.
+    if (s->state != WAITING) {
+        lock(&rt.control);
+        if (s->state == SLEEPING) insert_timer(s);
+        else finish(s);
+    }
+    thread_mutex_unlock(&rt.control);
+}
+
+static struct spring* find_work(struct worker* w) {
+    lock(&rt.control);
+    struct spring* s = NULL;
+    if (rt.running) {
+        uint64_t now = rt.timers ? now_ms() : 0;
+        if (rt.timers) expire(now);
+        // Publish idle before the final scan. A yielding producer either
+        // sees this bit or has already published its available count.
+        unsigned bit = 1u << w->index;
+        rt.idle |= bit;
+        s = local_pop(w);
+        if (!s && rt.n > 1) s = steal(w);
         if (!s) {
-            result = -1;
-            break;
+            unsigned timeout = FUTEX_FOREVER;
+            if (rt.timers) {
+                uint64_t delay = rt.slots[0].timer->deadline - now;
+                timeout = delay >= FUTEX_FOREVER ? FUTEX_FOREVER - 1 : (unsigned)delay;
+            }
+            unsigned event = w->event;
+            rt.stats.parks++;
+            thread_mutex_unlock(&rt.control);
+            futex_wait(&w->event, event, timeout);
+            lock(&rt.control);
         }
-        rt.head = s->next;
-        if (!rt.head) rt.tail = NULL;
-        rt.stats.ready--;
+        rt.idle &= ~bit;
+    }
+    thread_mutex_unlock(&rt.control);
+    return s;
+}
+
+static void schedule(struct worker* w) {
+    unsigned budget = TIMER_INTERVAL;
+    while (rt.running) {
+        struct spring* s = NULL;
+        if (budget || !rt.timers) s = local_pop(w);
+        if (!s) {
+            s = find_work(w);
+            budget = TIMER_INTERVAL;
+            if (!s) continue;
+        }
         if (budget) budget--;
-        rt.stats.dispatches++;
+        if (s->last && s->last != w) w->migrations++;
+        s->last = w;
         s->state = RUNNING;
-        rt.current = s;
-        st_switch(&rt.scheduler_sp, s->sp);
-        rt.current = NULL;
-        if (s->state == FINISHED) {
-            int stop = s == target;
-            finish(s);
-            if (stop) break;
+        w->dispatches++;
+        w->current = s;
+        st_switch(&w->scheduler_sp, s->sp);
+        w->current = NULL;
+        returned(w, s);
+    }
+}
+
+// One phase per drive. Even a late starter acknowledges an already
+// completed phase. No pool or stack storage is freed until all workers
+// have returned to their scheduler stacks and acknowledged the stop.
+static int worker_main(void* arg) {
+    self = arg;
+    unsigned seen = 0;
+    for (;;) {
+        unsigned phase = rt.phase;
+        if (rt.stopping) return 0;
+        if (seen == phase) {
+            futex_wait(&rt.phase, seen, FUTEX_FOREVER);
+            continue;
         }
+        seen = phase;
+        schedule(self);
+        if (!--rt.pending) futex_wake(&rt.pending, 1);
+    }
+}
+
+static int drive(struct spring* target) {
+    if (self != &rt.pool[0] || self->current || rt.running) return -1;
+    if (rt.stats.live) {
+        rt.target = target;
+        rt.pending = rt.n - 1;
+        rt.running = 1;
+        rt.phase++;
+        if (rt.n > 1) futex_wake(&rt.phase, ~0u);
+        schedule(self);
+        unsigned left;
+        while ((left = rt.pending)) futex_wait(&rt.pending, left, FUTEX_FOREVER);
     }
     collect();
-    rt.running = 0;
-    return result;
+    return 0;
 }
 
 int st_run(void) {
@@ -326,21 +619,29 @@ int st_run(void) {
 }
 
 int st_join(st_id id) {
+    if (!self) return -1;
     unsigned index = (unsigned)id - 1;
     unsigned generation = id >> 32;
-    if (!rt.initialized || index >= rt.used || generation <= rt.floor ||
-        generation > rt.slots[index].generation) return -1;
+    lock(&rt.control);
+    if (index >= rt.used || generation <= rt.floor ||
+        generation > rt.slots[index].generation) goto invalid;
     struct spring* target = rt.slots[index].active;
-    if (!target || target->id != id) return 0;
-    struct spring* s = rt.current;
-    if (!s) return drive(target);
+    struct spring* s = current();
+    if (!target || target->id != id || !s) {
+        int completed = !target || target->id != id;
+        thread_mutex_unlock(&rt.control);
+        return completed ? 0 : drive(target);
+    }
     for (struct spring* it = target; it; it = it->waiting_on)
-        if (it == s) return -1;
+        if (it == s) goto invalid;
     s->state = WAITING;
     s->waiting_on = target;
     s->next = target->joiners;
     target->joiners = s;
     rt.stats.waiting++;
-    suspend();
+    suspend(); // returned() unlocks control after the switch
     return 0;
+invalid:
+    thread_mutex_unlock(&rt.control);
+    return -1;
 }

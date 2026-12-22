@@ -57,6 +57,10 @@ struct task {
     // A worker borrows its leader's page_dir until it switches away.
     struct native_thread *thread, *joining;
     uintptr_t fs_base;
+    // At most three independent buffers today (replace_file). Fail
+    // validation rather than retaining an untracked stack pointer.
+    uintptr_t stack_pins[4];
+    unsigned pin_count;
     int leader_wait;
     int fork_in_progress, foreground_child;
     unsigned int console_session;

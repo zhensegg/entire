@@ -11,6 +11,22 @@ struct native_thread {
     unsigned slot;
 };
 
+// Called with the scheduler lock held, including during stack teardown.
+static int holds_stack(struct task* task, uintptr_t bottom, uintptr_t top) {
+    if (!task) return 0;
+    if (task->fs_base >= bottom && task->fs_base < top) return 1;
+    for (unsigned i = 0; i < task->pin_count; i++)
+        if (task->stack_pins[i] == top) return 1;
+    return 0;
+}
+
+int stack_in_use(struct process* p, uintptr_t bottom, uintptr_t top) {
+    if (holds_stack(p->task, bottom, top)) return 1;
+    for (struct native_thread* t = p->threads; t; t = t->next)
+        if (holds_stack(t->task, bottom, top)) return 1;
+    return 0;
+}
+
 static int executable(uintptr_t address) {
     if (address < USER_IMAGE_BASE || address >= USER_STACK_TOP) return 0;
     pte_t flags = vmm_lookup(current_task->page_dir, address);
@@ -54,7 +70,7 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     if (!t) return -1;
     struct task* task = allocate_task(NULL, NULL, NULL);
     uintptr_t flags = irq_save();
-    if (!task || p->stacks || self->signal || p->exiting || p->next_tid == __INT_MAX__) goto fail;
+    if (!task || self->signal || p->exiting || p->next_tid == __INT_MAX__) goto fail;
 
     // Ordered by slot. Reuse holes without recycling externally visible IDs.
     struct native_thread** link = &p->threads;
@@ -75,10 +91,9 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     task->euid = self->euid;
     task->egid = self->egid;
     task->console_session = self->console_session;
-    // Use the leader's cursor even for nested spawns.
-    unsigned n = cpu_count();
-    p->task->child_offset = (p->task->child_offset + 1) % n;
-    task->cpu = (p->task->cpu + p->task->child_offset) % n;
+    // A dense pool of N-1 workers plus its leader spans N CPUs even
+    // after previous pools or forks changed the process creation cursor.
+    task->cpu = (p->task->cpu + slot + 1) % cpu_count();
     *task->frame = (struct interrupt_frame){
         .cs = USER_CS, .ss = USER_SS, .rip = entry, .rsp = stack_top_for(slot) - 8,
         .rflags = 0x202, .rdi = fn, .rsi = arg

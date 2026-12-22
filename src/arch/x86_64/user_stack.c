@@ -71,9 +71,7 @@ uintptr_t user_stack_create(uintptr_t slot, uintptr_t bytes) {
     struct process* p = current_task->process;
     uintptr_t flags = irq_save();
     uintptr_t result = 0;
-    // Stage 2 has one native caller. No suspended sibling syscall may
-    // retain a validated pointer across a release.
-    if (p->threads || p->exiting) goto out;
+    if (p->exiting) goto out;
     if (!p->stacks) p->stacks = pmm_alloc_page();
     if (!p->stacks) goto out;
     struct stack_range** leaf = &p->stacks[slot / RANGES];
@@ -103,7 +101,7 @@ int user_stack_fault(uintptr_t address, uintptr_t sp) {
     if (address < USER_BRK_LIMIT || address >= USER_STACK_ARENA) return -1;
     uintptr_t slot = (USER_STACK_ARENA - 1 - address) / STRIDE;
     struct stack_range* r = lookup(current_task->process, slot);
-    if (!r || !r->depth) return -1;
+    if (!r || !r->depth || !r->limit) return -1;
     uintptr_t top = slot_top(slot);
     uintptr_t bottom = top - r->limit * PAGE_SIZE;
     if (sp < bottom || sp > top || address < bottom || address + 128 < sp ||
@@ -116,23 +114,67 @@ int user_stack_fault(uintptr_t address, uintptr_t sp) {
     return 0;
 }
 
+// Pin before walking page tables. Consecutive reservations always have
+// a guard between them, so a valid nonempty buffer fits in one slot.
+// Pins survive sleeping syscalls and are dropped on the return path.
+int pin_user_stack(uintptr_t address, size_t size) {
+    uintptr_t slot = (USER_STACK_ARENA - 1 - address) / STRIDE;
+    uintptr_t top = slot_top(slot);
+    uintptr_t flags = irq_save();
+    struct task* t = current_task;
+    struct stack_range* r = lookup(t->process, slot);
+    int ok = 0;
+    if (!r || !r->limit || address < top - r->depth * PAGE_SIZE ||
+        size > top - address) goto done;
+    for (unsigned i = 0; i < t->pin_count; i++)
+        if (t->stack_pins[i] == top) {
+            ok = 1;
+            goto done;
+        }
+    if (t->pin_count < sizeof(t->stack_pins) / sizeof(*t->stack_pins)) {
+        t->stack_pins[t->pin_count++] = top;
+        ok = 1;
+    }
+done:
+    irq_restore(flags);
+    return ok;
+}
+
 int user_stack_release(uintptr_t top, uintptr_t keep, uintptr_t sp) {
     if (keep > 1 || top <= USER_BRK_LIMIT || top > USER_STACK_ARENA ||
         (USER_STACK_ARENA - top) % STRIDE) return -1;
     struct process* p = current_task->process;
+    uintptr_t flags = irq_save();
     struct stack_range* r = lookup(p, (USER_STACK_ARENA - top) / STRIDE);
-    if (!r || !r->depth) return -1;
+    if (!r || !r->depth || !r->limit) goto busy;
     uintptr_t bottom = top - r->limit * PAGE_SIZE;
-    uintptr_t tls = current_task->fs_base;
-    if ((sp >= bottom && sp <= top) || (tls >= bottom && tls < top) ||
-        uring_uses_range(bottom, top)) return -1;
+    if ((sp >= bottom && sp <= top) || stack_in_use(p, bottom, top) ||
+        uring_uses_range(bottom, top)) goto busy;
 
-    // The only issuer is this thread. Once the range is idle, no new
-    // operation can acquire it during the preemptible page teardown.
-    while (r->depth > keep) {
-        vmm_free_user_page(current_task->page_dir, top - r->depth * PAGE_SIZE);
-        r->depth--;
+    // A one-page cache trim still checks outstanding references. It
+    // must not transiently reject a racing pin when nothing is unmapped.
+    if (r->depth == keep) {
+        irq_restore(flags);
+        return 0;
     }
+
+    // Nonzero depth with zero limit is a closing reservation. Neither a
+    // new pin, a fault, a second release nor a create can race teardown.
+    // Keep it counted until the final shootdown, even if preempted.
+    unsigned limit = r->limit, depth = r->depth;
+    r->limit = 0;
+    irq_restore(flags);
+    while (depth > keep) {
+        vmm_free_user_page(current_task->page_dir, top - depth * PAGE_SIZE);
+        depth--;
+    }
+    flags = irq_save();
+    r->depth = keep;
+    r->limit = keep ? limit : 0;
     if (!keep && !--p->stack_count) forget_user_stacks(p);
+    irq_restore(flags);
     return 0;
+busy:
+    irq_restore(flags);
+    return -1;
 }

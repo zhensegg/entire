@@ -39,6 +39,11 @@ test programs. Only use those modes on disposable images.
 
 ## Springs
 
+Run `make mn-check` on [all 32 CPU configurations](springtrap/springs.md#reproduce-the-load-tests).
+Each guest checks actual APIC IDs and steals a suspended stack while its
+original worker is blocked. The audit includes `mntests` at 16 and 128 MiB.
+The smaller guest forces partial pool startup and checks rollback.
+
 The audit runs [the cooperative scheduler tests](springtrap/springs.md#reproduce-the-load-tests)
 at 16 and 128 MiB. Use `make spring-check` to include the 1 GiB guest with
 100,000 runnable Springs, one million explicit yields and a second wave
