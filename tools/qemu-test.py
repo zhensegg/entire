@@ -80,11 +80,11 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
-                                         "identitytests", "ttytests", "longmode", "xmtests", "threadtests", "stress64", "smptopology"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "springtests", "threadtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
-                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64)")
+                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64/springtests)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     parser.add_argument("--cpus", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
@@ -98,7 +98,7 @@ def main():
     long_mode = args.test in ("longmode", "smptopology")
     mixed = args.test == "stress64"
     if args.timeout is None:
-        args.timeout = 240 if mixed or args.test == "identitytests" else 30
+        args.timeout = 240 if mixed or args.test in ("identitytests", "springtests") else 30
     mode, marker = {
         "nvmeraw": ("", ""),
         "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
@@ -109,6 +109,7 @@ def main():
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
+        "springtests": ("springtests", "ALLTESTS_EXIT status=0"),
         "threadtests": ("threadtests", "ALLTESTS_EXIT status=0"),
         "stress64": ("stress64", "ALLTESTS_EXIT status=0"),
         "netstress": ("netstress", "ALLTESTS_EXIT status=0"),
@@ -233,6 +234,9 @@ def main():
                         "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
+            "springtests": ["SPRING_CONTEXT_OK", "SPRING_JOIN_OK", "SPRING_TIMERS_OK",
+                            "SPRING_STACK_OK", "SPRING_COW_OK", "SPRING_URING_OK",
+                            "SPRING_CLEANUP_OK", "SPRING_LOAD_OK"],
             "threadtests": [f"THREAD_CPUS_{args.cpus}_OK", "THREAD_COW_OK", "THREAD_TLS_HEAP_OK", "THREAD_FUTEX_OK",
                             "THREAD_FILES_OK", "THREAD_JOIN_OK", "THREAD_EXIT_OK"],
             "stress64": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK",
@@ -252,6 +256,11 @@ def main():
                               "[PASS] auth/login, account creation and password changes under real UID/GID"],
         }.get(args.test, [])
         checks.extend([selected, cpus])
+        if args.test == "springtests":
+            if args.memory == 16:
+                checks.append("SPRING_OOM_OK")
+            if args.memory >= 1024:
+                checks.append("SPRING_100000_OK")
         if args.test == "threadtests" and args.memory == 16:
             checks.append("THREAD_OOM_RECOVERY_OK")
         if args.test == "alltests" and args.memory >= 160:

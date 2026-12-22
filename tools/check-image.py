@@ -26,6 +26,11 @@ def require(entries, name, mode):
         raise ValueError(f"expected root:root and mode {mode:o} for {name}")
 
 
+# Keep ELF loads below both reserved stack arenas (arch/x86_64/paging.h).
+NATIVE_STACK_BASE = (1 << 47) - 5 * 4096 - (1 << 30)
+USER_BRK_LIMIT = NATIVE_STACK_BASE - (512 * 1024) * ((1 << 20) + 4096)
+
+
 def check_elf64(data, name):
     if len(data) < 64 or data[:7] != b"\x7fELF\x02\x01\x01":
         raise ValueError(f"{name}: expected little-endian ELF64")
@@ -42,7 +47,7 @@ def check_elf64(data, name):
             raise ValueError(f"{name}: dynamic linking or executable stack")
         if segment != 1 or not (size or mem):
             continue
-        if (flags not in (4, 5, 6) or addr < 1 << 32 or addr + mem > (1 << 47) - 5 * 4096 - (1 << 30)
+        if (flags not in (4, 5, 6) or addr < 1 << 32 or addr + mem > USER_BRK_LIMIT
                 or size > mem or offset + size > len(data)
                 or (align > 1 and (align & (align - 1) or (addr - offset) % align))):
             raise ValueError(f"{name}: invalid load range or permissions")

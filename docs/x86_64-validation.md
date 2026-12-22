@@ -37,6 +37,13 @@ test programs. Only use those modes on disposable images.
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
 | Network | ICMP, TCP and UDP round trips, socket aliases after fork and dup2, concurrent streams, queue pressure, packet loss and reordering in the QEMU test setup. |
 
+## Springs
+
+The audit runs [the cooperative scheduler tests](springtrap/springs.md#reproduce-the-load-tests)
+at 16 and 128 MiB. Use `make spring-check` to include the 1 GiB guest with
+100,000 runnable Springs, one million explicit yields and a second wave
+of timers. Guest CPU counts vary while the runtime uses one worker.
+
 ## Native threads
 
 The audit runs [Springtrap stage 1](springtrap/README.md) with 16 and

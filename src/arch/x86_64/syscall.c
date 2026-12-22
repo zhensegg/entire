@@ -1,4 +1,4 @@
-#include "process.h"
+#include "user_stack.h"
 #include "abi/system.h"
 #include "abi/thread.h"
 #include "drivers/pit/pit.h"
@@ -258,6 +258,12 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
             return cpu_count();
+        case SYS_STACK_CREATE:
+            return user_stack_create(a, b);
+        case SYS_STACK_RELEASE:
+            return user_stack_release(a, b, frame->rsp);
+        case SYS_MONOTONIC_MS:
+            return get_ticks64() * 1000 / PIT_TICKS_PER_SECOND;
         case 100:
             return sys_uring_create(a);
         case 101: {
@@ -284,6 +290,11 @@ static void check_user_return(const struct interrupt_frame* frame) {
 int syscall_dispatch(struct interrupt_frame* frame) {
     irq_lock();
     check_user_return(frame);
+    // An inline syscall may pass a freshly reserved output buffer before
+    // touching the stack. Commit through RSP before validating arguments.
+    if (current_task->process->stacks && frame->rsp >= USER_BRK_LIMIT &&
+        frame->rsp < USER_STACK_ARENA)
+        (void)user_stack_fault(frame->rsp, frame->rsp);
     irq_unlock();
     // Keep long copies and page walks preemptible. A pending termination
     // takes effect only after the syscall has released its temporary state.

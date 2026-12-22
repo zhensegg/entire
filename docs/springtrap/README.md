@@ -1,11 +1,14 @@
 # entire/springtrap
 
-Springtrap is the concurrency runtime under development for Entire x86-64.
-Stage 1 provides native worker threads, static ELF TLS, private futexes
-and a mutex in libc. Each worker is a preemptible kernel task. The planned
-M:N scheduler will run many user-space Springs on a smaller set of workers.
-User-space context switching, work stealing and an asynchronous runtime
-over uring are future stages.
+Springtrap provides two layers of concurrency for Entire x86-64.
+
+- [Springs](springs.md) are cooperative tasks with growable stacks, local
+  storage, timers and joins. Stage 2 schedules them on one native thread.
+- Native workers are preemptible kernel tasks with static ELF TLS, private
+  futexes and a mutex in libc. Their API is documented below.
+
+Work stealing across native workers and automatic suspension on uring I/O
+are planned for later stages.
 
 ## Start a worker
 

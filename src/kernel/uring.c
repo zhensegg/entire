@@ -36,6 +36,26 @@ static struct uring* owned_ring(int id) {
     return ring;
 }
 
+// Only requests retaining a file can still touch user memory. A wait
+// timeout does not release that reference.
+int uring_uses_range(uintptr_t start, uintptr_t end) {
+    uintptr_t flags = irq_save();
+    for (unsigned i = 0; i < URING_MAX_RINGS; i++) {
+        const struct uring* ring = &rings[i];
+        if (ring->owner != current_task) continue;
+        for (unsigned j = 0; j < ring->count; j++) {
+            const struct uring_req* req = &ring->queue[j];
+            uintptr_t buf = (uintptr_t)req->sqe.buf;
+            if (req->file && req->sqe.len && buf < end && buf + req->sqe.len > start) {
+                irq_restore(flags);
+                return 1;
+            }
+        }
+    }
+    irq_restore(flags);
+    return 0;
+}
+
 static void reset_ring(struct uring* ring) {
     unsigned int flags = irq_save();
     if (disk_ring == ring) disk_ring = NULL;

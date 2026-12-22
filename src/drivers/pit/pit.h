@@ -7,5 +7,6 @@
 
 void pit_init(unsigned int frequency);
 unsigned int get_ticks(void);
+uint64_t get_ticks64(void);
 
 #endif

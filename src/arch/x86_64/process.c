@@ -1,4 +1,4 @@
-#include "process.h"
+#include "user_stack.h"
 #include "kernel/uring.h"
 #include "lib/lib.h"
 
@@ -101,6 +101,12 @@ int fork_process(const struct interrupt_frame* frame) {
     struct process* p = new_process(root);
     if (!p) return -1;
     const struct process* parent = current_task->process;
+    if (clone_user_stacks(p, parent) < 0) {
+        fs_close_context(p->task->files);
+        release_task(p->task);
+        kfree(p);
+        return -1;
+    }
     p->heap_start = parent->heap_start;
     p->heap_end = parent->heap_end;
     p->task->fs_base = current_task->fs_base;
@@ -119,6 +125,7 @@ int exec_process(struct interrupt_frame* frame, const char* path, const char* ar
     // Publish the new image and its return frame in one scheduler-visible step.
     uintptr_t flags = irq_save();
     uring_release_task(current_task);
+    forget_user_stacks(current_task->process);
     pte_t* old = current_task->page_dir;
     current_task->page_dir = image.page_dir;
     activate_address_space(image.page_dir);
@@ -203,6 +210,7 @@ static void finish(struct process* p, int status) {
     struct task* task = p->task;
     uring_release_task(task);
     free_threads(p);
+    forget_user_stacks(p);
     fs_close_context(task->files);
     if ((unsigned int)p->pid == console_pid) {
         for (struct process* job = processes; job; job = job->next)

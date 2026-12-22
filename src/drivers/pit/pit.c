@@ -1,6 +1,6 @@
 #include "pit.h"
 
-volatile unsigned int timer_ticks = 0;
+volatile uint64_t timer_ticks = 0;
 
 void pit_init(unsigned int frequency) {
     // The value sent to the PIT divides its input clock (1193180 Hz) to achieve the target frequency.
@@ -17,6 +17,10 @@ void pit_init(unsigned int frequency) {
     outb(0x40, h);
 }
 
-unsigned int get_ticks(void) {
+uint64_t get_ticks64(void) {
     return __atomic_load_n(&timer_ticks, __ATOMIC_RELAXED);
+}
+
+unsigned int get_ticks(void) {
+    return (unsigned)get_ticks64();
 }

@@ -13,6 +13,7 @@ from disk_test_image import disk_options
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = (
     ("smoketest", (128,)),
+    ("springtests", (16, 128)),
     ("threadtests", (16, 128)),
     ("longmode", (16, 128, 5120)),
     ("alltests", (16, 128, 384)),

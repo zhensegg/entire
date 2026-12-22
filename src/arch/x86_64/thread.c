@@ -31,7 +31,7 @@ static void unmap_stack(uintptr_t bottom, uintptr_t top) {
 // is published we never revoke it under a concurrent syscall's user copy.
 static int grow_pool(struct process* p) {
     uintptr_t top = stack_top_for(p->stack_slots);
-    if (top < USER_BRK_LIMIT + NATIVE_STACK_BYTES + PAGE_SIZE) return -1;
+    if (top < USER_STACK_ARENA + NATIVE_STACK_BYTES + PAGE_SIZE) return -1;
     uintptr_t bottom = top - NATIVE_STACK_BYTES;
     for (uintptr_t addr = bottom; addr < top; addr += PAGE_SIZE) {
         void* page = pmm_alloc_page();
@@ -54,7 +54,7 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     if (!t) return -1;
     struct task* task = allocate_task(NULL, NULL, NULL);
     uintptr_t flags = irq_save();
-    if (!task || self->signal || p->exiting || p->next_tid == __INT_MAX__) goto fail;
+    if (!task || p->stacks || self->signal || p->exiting || p->next_tid == __INT_MAX__) goto fail;
 
     // Ordered by slot. Reuse holes without recycling externally visible IDs.
     struct native_thread** link = &p->threads;

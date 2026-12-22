@@ -1,4 +1,4 @@
-#include "task.h"
+#include "user_stack.h"
 #include "drivers/serial/serial.h"
 
 struct gate {
@@ -33,7 +33,7 @@ static struct cpu_tables {
 
 static struct gate idt[256] __attribute__((aligned(16)));
 extern const uintptr_t interrupt_vectors[256];
-extern volatile unsigned int timer_ticks;
+extern volatile uint64_t timer_ticks;
 
 void set_kernel_stack(uintptr_t top) {
     struct cpu* cpu = local_cpu();
@@ -203,6 +203,8 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
     if (vector == 14) {
         uintptr_t address;
         asm volatile("mov %%cr2, %0" : "=r"(address));
+        if (user && (frame->error == 4 || frame->error == 6) &&
+            user_stack_fault(address, frame->rsp) == 0) return frame;
         if ((frame->error & ~4ul) == 3 && resolve_write_fault(address) == 0) return frame;
         if (frame->cs == 8 && recover_test_fault(address, frame->rip, frame->error)) {
             extern void probe_recovered(void);
