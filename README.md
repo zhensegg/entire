@@ -16,7 +16,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | --- | --- |
 | **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling on up to 32 logical CPUs, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2, Ext4 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext4 journals data and metadata together, checks CRC32C and replays committed changes on boot. |
-| **Asynchronous I/O** | Process-owned `uring` queues execute requests in the background. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
+| **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) suspends individual Springs while their I/O is pending. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
@@ -109,6 +109,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh diskfaults` | Ext4 recovery plus injected write errors and remounts on a separate Ext2 and FAT32 control disk. Checks partial writes, failed file extension, neighboring files, and filesystem consistency. |
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
+| `./build_macos.sh springio-check` | Tests cooperative uring waits on 1–32 CPUs, 128 concurrent pipes, timeouts, cleanup and filesystem consistency. |
 | `./build_macos.sh mn-check` | Runs the M:N scheduler on every CPU count from 1 through 32, checking APIC placement, work stealing, migration, joins and shutdown. |
 | `./build_macos.sh spring-check` | Tests the cooperative scheduler with up to 100,000 Springs on one native thread, guarded stack growth, joins and timers. |
 | `./build_macos.sh smp-check` | Tests 1–32 CPUs, sparse APIC IDs, SMT and the CPU limit. Compares concurrent fork and disk I/O on 1, 2, 7 and 32 CPUs over ATA and NVMe. |

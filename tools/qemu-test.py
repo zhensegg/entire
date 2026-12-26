@@ -80,11 +80,11 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
-                                         "identitytests", "ttytests", "longmode", "xmtests", "mntests", "springtests", "threadtests", "stress64", "smptopology"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "springio", "mntests", "springtests", "threadtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
-                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64/springtests/mntests)")
+                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64/springtests/mntests/springio)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     parser.add_argument("--cpus", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
@@ -98,7 +98,7 @@ def main():
     long_mode = args.test in ("longmode", "smptopology")
     mixed = args.test == "stress64"
     if args.timeout is None:
-        args.timeout = 240 if mixed or args.test in ("identitytests", "springtests", "mntests") else 30
+        args.timeout = 240 if mixed or args.test in ("identitytests", "springtests", "mntests", "springio") else 30
     mode, marker = {
         "nvmeraw": ("", ""),
         "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
@@ -109,6 +109,7 @@ def main():
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
+        "springio": ("springio", "ALLTESTS_EXIT status=0"),
         "mntests": ("mntests", "ALLTESTS_EXIT status=0"),
         "springtests": ("springtests", "ALLTESTS_EXIT status=0"),
         "threadtests": ("threadtests", "ALLTESTS_EXIT status=0"),
@@ -224,17 +225,19 @@ def main():
         faults = frame_faults(args.timeout) if stress else nullcontext([])
         disk_faults = args.test == "diskfaults"
         slow = args.test == "slowdisk"
-        if mixed or disk_faults or slow or args.test == "filetests":
+        if mixed or disk_faults or slow or args.test in ("filetests", "springio"):
             disk = disk_test_image(args.image, disk_faults, slow=slow, transport=args.disk)
         else:
             disk = nullcontext((base_disk, None, None))
-        if not (mixed or disk_faults or slow):
+        if not (mixed or disk_faults or slow or args.test == "springio"):
             headless.append("-snapshot")
         checks = {
             "xmtests": ["[PASS] xm/masked-divide", "[PASS] xm/masked-invalid",
                         "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
-            "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK"],
+            "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK", "SPRING_NET_OK"],
+            "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK",
+                         "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
             "mntests": [f"MN_CPUS_{args.cpus}_OK", "MN_MIGRATE_OK", "MN_PINS_OK",
                         "MN_JOIN_OK", "MN_PHASES_OK", "MN_LOAD_OK", "MN_STOP_OK"],
             "springtests": ["SPRING_CONTEXT_OK", "SPRING_JOIN_OK", "SPRING_TIMERS_OK",
@@ -272,7 +275,7 @@ def main():
             checks.append("[PASS] memory/above-128m")
         with disk as (drive, remount, check_disk), peers, faults as fault_options:
             boot(headless, mode, marker, drive + fault_options, args.timeout, checks)
-            if mixed or remount:
+            if mixed or remount or args.test == "springio":
                 check_disk()
             if slow:
                 resume = throttle + b"0 0 0 0 0"
@@ -280,8 +283,10 @@ def main():
                     (b"DISK_TIMEOUT_URING_OK", resume, 0),
                     (b"DISK_ARM_READ", throttle + b"64 0 0 0 0\nsendkey r", 0),
                     (b"DISK_READ_TIMEOUT_OK", resume, 0),
+                    (b"SPRING_DISK_ARM", throttle + b"64 0 0 0 0\nsendkey s", 0),
+                    (b"SPRING_DISK_DETACHED", resume, 0),
                 ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 2,
-                    b"DISK_WAITER_SIGNAL_OK": 2, b"DISK_RECOVERY_OK": 1})
+                    b"DISK_WAITER_SIGNAL_OK": 2, b"DISK_RECOVERY_OK": 1, b"SPRING_DISK_RECOVERED": 1})
                 check_disk(recovered=True)
             elif remount:
                 boot(headless, "diskremount" + suffix, marker, remount, args.timeout,

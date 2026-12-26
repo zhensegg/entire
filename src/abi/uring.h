@@ -1,6 +1,21 @@
 #ifndef ABI_URING_H
 #define ABI_URING_H
 
+#define URING_MAX_RINGS 64
+#define URING_MAX_SQES 32
+#define URING_TIMED_OUT (-3)
+#define URING_PENDING (-2)
+
+enum {
+    SYS_URING_CREATE = 100,
+    SYS_URING_SUBMIT,
+    SYS_URING_WAIT,
+    SYS_URING_FREE,
+    SYS_URING_PARK,
+    SYS_URING_SUBMIT_TIMED,
+    SYS_URING_TRY_WAIT
+};
+
 #define URING_OP_READ  0
 #define URING_OP_WRITE 1
 

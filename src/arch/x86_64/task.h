@@ -65,6 +65,7 @@ struct task {
     int fork_in_progress, foreground_child;
     unsigned int console_session;
     void* waiting_for_io;
+    uint64_t uring_watch;
     struct fx_state fx;
 };
 _Static_assert(sizeof(struct task) <= PAGE_SIZE, "Task overlaps stack guard");

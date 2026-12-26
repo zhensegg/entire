@@ -39,6 +39,11 @@ test programs. Only use those modes on disposable images.
 
 ## Springs
 
+Use `make springio-check` for the [Springtrap I/O matrix](springtrap/io.md#reproduce-the-tests).
+The audit runs `springio` with 16 and 128 MiB. `nettests` checks cooperative
+socket waits while a timer runs on the same worker. `slowdisk` also
+checks a timed-out Spring read and ring reuse under device throttling.
+
 Run `make mn-check` on [all 32 CPU configurations](springtrap/springs.md#reproduce-the-load-tests).
 Each guest checks actual APIC IDs and steals a suspended stack while its
 original worker is blocked. The audit includes `mntests` at 16 and 128 MiB.

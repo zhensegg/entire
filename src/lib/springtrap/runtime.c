@@ -8,7 +8,7 @@
 #define STEAL_LIMIT 32u
 #define NO_SLOT (~0u)
 
-enum state { READY, RUNNING, SLEEPING, WAITING, FINISHED };
+enum state { READY, RUNNING, SLEEPING, WAITING, IO_WAIT, FINISHED };
 
 struct worker;
 
@@ -21,6 +21,8 @@ struct spring {
     struct spring *next, *prev, *waiting_on, *joiners;
     struct worker* last;
     uint64_t deadline;
+    struct uring_cqe* cqes;
+    int io_result, max_cqes;
     unsigned index, cacheable, pins;
     enum state state;
 } __attribute__((aligned(16)));
@@ -35,6 +37,11 @@ struct queue {
     unsigned count;
 };
 
+struct lane {
+    struct spring* head;
+    unsigned count;
+};
+
 struct worker {
     thread_mutex lock;
     struct queue mobile, bound;
@@ -46,6 +53,8 @@ struct worker {
     struct spring* current;
     uintptr_t scheduler_sp;
     _Atomic uint64_t dispatches, yields, migrations;
+    uint64_t watch, raw;
+    struct lane lanes[URING_MAX_RINGS];
 } __attribute__((aligned(64)));
 
 // control protects the slot table, timers, lifecycle, join graph and
@@ -435,6 +444,150 @@ static uint64_t now_ms(void) {
     return raw_syscall0(SYS_MONOTONIC_MS);
 }
 
+// Ring metadata belongs exclusively to its native worker. A managed ring
+// multiplexes one request per suspended Spring. The slot stays live until
+// completion, so the kernel needs only an index, never a Spring pointer.
+int st_uring_reserved(int ring) {
+    return self && (unsigned)ring < URING_MAX_RINGS && (self->watch & (1ull << ring));
+}
+
+static int await_io(struct spring* s, unsigned ring) {
+    struct lane* lane = &self->lanes[ring];
+    s->state = IO_WAIT;
+    s->next = lane->head;
+    lane->head = s;
+    lane->count++;
+    self->watch |= 1ull << ring;
+    suspend();
+    return s->io_result;
+}
+
+// The libc wait contract includes immediate return for an empty ring,
+// validation of the output range, and no cancellation on a wait timeout.
+int st_uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned ms) {
+    if (st_uring_reserved(ring)) return -1;
+    struct spring* s = current();
+    if (!s || !ms || max <= 0)
+        return raw_syscall4(SYS_URING_WAIT, ring, (uintptr_t)cqes, max, ms);
+    uint64_t deadline = now_ms() + ms;
+    int result = raw_syscall3(SYS_URING_TRY_WAIT, ring, (uintptr_t)cqes, max);
+    if (result != URING_PENDING) return result;
+    if (st_pin()) return -1;
+    s->deadline = deadline;
+    s->cqes = cqes;
+    s->max_cqes = max;
+    self->raw |= 1ull << ring;
+    result = await_io(s, ring);
+    st_unpin();
+    return result;
+}
+
+static int transfer(int op, int fd, void* buffer, unsigned size, unsigned ms) {
+    struct spring* s = current();
+    if (!s) return -1;
+    uint64_t available = self->watch & ~self->raw;
+    while (available && self->lanes[__builtin_ctzll(available)].count == URING_MAX_SQES)
+        available &= available - 1;
+    int ring = available ? __builtin_ctzll(available) : uring_create(URING_MAX_SQES);
+    if (ring < 0) return -1;
+    struct uring_sqe sqe = {.op = op, .fd = fd, .buf = buffer, .len = size, .uarg = s->index};
+    if (raw_syscall3(SYS_URING_SUBMIT_TIMED, ring, (uintptr_t)&sqe, ms)) {
+        if (!available) raw_syscall1(SYS_URING_FREE, ring);
+        return -1;
+    }
+    return await_io(s, ring);
+}
+
+int st_read(int fd, void* buffer, unsigned size) {
+    return transfer(URING_OP_READ, fd, buffer, size, 0);
+}
+
+int st_write(int fd, const void* buffer, unsigned size) {
+    return transfer(URING_OP_WRITE, fd, (void*)buffer, size, 0);
+}
+
+int st_read_timeout(int fd, void* buffer, unsigned size, unsigned ms) {
+    return ms ? transfer(URING_OP_READ, fd, buffer, size, ms) : -1;
+}
+
+int st_write_timeout(int fd, const void* buffer, unsigned size, unsigned ms) {
+    return ms ? transfer(URING_OP_WRITE, fd, (void*)buffer, size, ms) : -1;
+}
+
+// Only the scheduler calls these helpers, under control, after saving
+// the outgoing stack. A completed mobile Spring can be stolen immediately.
+static void resume_io(struct lane* lane, struct spring** link, int result, int timeout) {
+    struct spring* s = *link;
+    *link = s->next;
+    lane->count--;
+    s->io_result = result;
+    rt.stats.io_waiting--;
+    rt.stats.io_completed++;
+    if (timeout) rt.stats.io_timeouts++;
+    enqueue(self, s);
+}
+
+// Single-worker fork copies suspended stacks but no kernel rings. Fail
+// inherited waits before the child can reuse any of the parent's IDs.
+void st_after_fork(void) {
+    if (!self || !self->watch) return;
+    lock(&rt.control);
+    while (self->watch) {
+        struct lane* lane = &self->lanes[__builtin_ctzll(self->watch)];
+        self->watch &= self->watch - 1;
+        while (lane->head) resume_io(lane, &lane->head, -1, 0);
+    }
+    self->raw = 0;
+    thread_mutex_unlock(&rt.control);
+}
+
+static void drain(unsigned ring) {
+    struct lane* lane = &self->lanes[ring];
+    struct uring_cqe cqes[URING_MAX_SQES];
+    int n = raw_syscall4(SYS_URING_WAIT, ring, (uintptr_t)cqes, URING_MAX_SQES, 0);
+    int failed = n <= 0;
+    for (int i = 0; i < n; i++) {
+        struct spring** link = &lane->head;
+        while (*link && (*link)->index != cqes[i].uarg) link = &(*link)->next;
+        if (!*link) {
+            failed = 1;
+            break;
+        }
+        resume_io(lane, link, cqes[i].res, cqes[i].res == ST_TIMEOUT);
+    }
+    if (failed || !lane->count) {
+        // Detach first, including on loss of the queue, before returning
+        // any failed buffer to its caller.
+        raw_syscall1(SYS_URING_FREE, ring);
+        self->watch &= ~(1ull << ring);
+        while (lane->head) resume_io(lane, &lane->head, -1, 0);
+    }
+}
+
+static uint64_t service_io(struct worker* w, uint64_t now) {
+    uint64_t ready = raw_syscall4(SYS_URING_PARK, w->watch, 0, 0, 0);
+    uint64_t next = 0;
+    for (uint64_t todo = ready | w->raw; todo; todo &= todo - 1) {
+        unsigned ring = __builtin_ctzll(todo);
+        uint64_t bit = 1ull << ring;
+        if (!(w->raw & bit)) {
+            drain(ring);
+            continue;
+        }
+        struct lane* lane = &w->lanes[ring];
+        struct spring* s = lane->head;
+        if (!(ready & bit) && s->deadline > now) {
+            if (!next || next > s->deadline) next = s->deadline;
+            continue;
+        }
+        int n = raw_syscall4(SYS_URING_WAIT, ring, (uintptr_t)s->cqes, s->max_cqes, 0);
+        w->watch &= ~bit;
+        w->raw &= ~bit;
+        resume_io(lane, &lane->head, n, !n);
+    }
+    return next;
+}
+
 int st_sleep(unsigned ms) {
     if (!current()) return -1;
     if (!ms) return st_yield();
@@ -521,7 +674,10 @@ static void returned(struct worker* w, struct spring* s) {
     // thread. Completion cannot publish a waiter until this unlock.
     if (s->state != WAITING) {
         lock(&rt.control);
-        if (s->state == SLEEPING) insert_timer(s);
+        if (s->state == IO_WAIT) {
+            if (++rt.stats.io_waiting > rt.stats.io_peak)
+                rt.stats.io_peak = rt.stats.io_waiting;
+        } else if (s->state == SLEEPING) insert_timer(s);
         else finish(s);
     }
     thread_mutex_unlock(&rt.control);
@@ -531,8 +687,11 @@ static struct spring* find_work(struct worker* w) {
     lock(&rt.control);
     struct spring* s = NULL;
     if (rt.running) {
-        uint64_t now = rt.timers ? now_ms() : 0;
+        uint64_t now = (rt.timers || w->raw) ? now_ms() : 0;
+        uint64_t next = w->watch ? service_io(w, now) : 0;
         if (rt.timers) expire(now);
+        if (rt.timers && (!next || next > rt.slots[0].timer->deadline))
+            next = rt.slots[0].timer->deadline;
         // Publish idle before the final scan. A yielding producer either
         // sees this bit or has already published its available count.
         unsigned bit = 1u << w->index;
@@ -541,14 +700,19 @@ static struct spring* find_work(struct worker* w) {
         if (!s && rt.n > 1) s = steal(w);
         if (!s) {
             unsigned timeout = FUTEX_FOREVER;
-            if (rt.timers) {
-                uint64_t delay = rt.slots[0].timer->deadline - now;
+            if (next) {
+                uint64_t delay = next - now;
                 timeout = delay >= FUTEX_FOREVER ? FUTEX_FOREVER - 1 : (unsigned)delay;
             }
             unsigned event = w->event;
             rt.stats.parks++;
+            if (w->watch) rt.stats.io_parks++;
             thread_mutex_unlock(&rt.control);
-            futex_wait(&w->event, event, timeout);
+            // The kernel checks the event and the ring levels in the
+            // same critical section that parks the worker.
+            if (w->watch)
+                raw_syscall4(SYS_URING_PARK, w->watch, (uintptr_t)&w->event, event, timeout);
+            else futex_wait(&w->event, event, timeout);
             lock(&rt.control);
         }
         rt.idle &= ~bit;
@@ -561,7 +725,7 @@ static void schedule(struct worker* w) {
     unsigned budget = TIMER_INTERVAL;
     while (rt.running) {
         struct spring* s = NULL;
-        if (budget || !rt.timers) s = local_pop(w);
+        if (budget || (!rt.timers && !w->watch)) s = local_pop(w);
         if (!s) {
             s = find_work(w);
             budget = TIMER_INTERVAL;

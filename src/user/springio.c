@@ -1,0 +1,278 @@
+#include "entire/springtrap.h"
+#include "lib/lib.h"
+#include "lib/syscall_raw.h"
+#include "lib/thread.h"
+
+#define CHECK(expr) do { if (!(expr)) { print("Spring I/O failed: " #expr "\n"); exit(1); } } while (0)
+
+static struct st_stats stats(void) {
+    struct st_stats s;
+    CHECK(!st_stats(&s));
+    return s;
+}
+
+static void number(uint64_t n) {
+    char text[21] = {0};
+    unsigned i = sizeof(text) - 1;
+    do {
+        text[--i] = '0' + n % 10;
+        n /= 10;
+    } while (n);
+    print(text + i);
+}
+
+static int ends[2], stage;
+
+static void read_first(void* arg) {
+    (void)arg;
+    char byte = 0;
+    CHECK(!stage && !st_worker_id());
+    stage = 1;
+    CHECK(st_read_timeout(ends[0], &byte, 1, 2000) == 1);
+    CHECK(byte == 'a' && stage == 2 && !st_worker_id());
+    stage = 3;
+}
+
+static void produce(void* arg) {
+    (void)arg;
+    CHECK(stage == 1 && stats().io_waiting == 1);
+    CHECK(!st_sleep(20));
+    stage = 2;
+    CHECK(st_write(ends[1], "a", 1) == 1);
+}
+
+static void busy(void* arg) {
+    (void)arg;
+    // Keep the worker runnable so completions must be checked on budget.
+    while (stage != 3) CHECK(!st_yield());
+}
+
+static void one(void) {
+    CHECK(st_read(-1, NULL, 0) < 0 && !st_init(1) && !pipe(ends));
+    CHECK(st_spawn(read_first, NULL) && st_spawn(produce, NULL) && st_spawn(busy, NULL));
+    CHECK(!st_run() && stage == 3 && stats().yields && stats().io_completed == 2);
+    // Pause at an external join with a live read, then resume the same pool.
+    stage = 0;
+    CHECK(st_spawn(read_first, NULL));
+    st_id writer = st_spawn(produce, NULL);
+    CHECK(writer && !st_join(writer) && !st_run() && stage == 3);
+    CHECK(stats().io_parks && !stats().io_waiting);
+    print("IO_ONE_OK\n");
+}
+
+static int ring, raw_stage;
+static void wait_raw(void* arg) {
+    (void)arg;
+    char buf[2] = {0};
+    struct uring_sqe sqe = {.op = URING_OP_READ, .fd = ends[0], .buf = buf, .len = 1, .uarg = 91};
+    struct uring_cqe result;
+    ring = uring_create(2);
+    CHECK(ring >= 0 && !uring_wait(ring, &result, 1, 1000));
+    CHECK(!uring_submit(ring, &sqe));
+    CHECK(uring_wait(ring, NULL, 1, 1000) < 0 && !uring_wait(ring, &result, 1, 0));
+    raw_stage = 1;
+    CHECK(uring_wait(ring, &result, 1, 40) == 0 && raw_stage == 2);
+    // A wait timeout leaves the original request outstanding.
+    raw_stage = 3;
+    CHECK(uring_wait(ring, &result, 1, 2000) == 1);
+    CHECK(result.uarg == 91 && result.res == 1 && buf[0] == 'b');
+    CHECK(!uring_free(ring));
+}
+
+static void supply_raw(void* arg) {
+    (void)arg;
+    struct uring_cqe cqe;
+    CHECK(raw_stage == 1 && uring_wait(ring, &cqe, 1, 0) < 0 && uring_free(ring) < 0);
+    raw_stage = 2;
+    while (raw_stage != 3) CHECK(!st_yield());
+    CHECK(st_write(ends[1], "b", 1) == 1);
+}
+
+static void deadlines(void* arg) {
+    (void)arg;
+    char byte = 'q';
+    CHECK(st_read(-1, &byte, 1) == -1 && st_write(-1, &byte, 1) == -1);
+    CHECK(st_read(ends[0], NULL, 1) == -1);
+    CHECK(st_read(ends[0], NULL, 0) == 0);
+    for (unsigned i = 0; i < 4; i++) {
+        CHECK(st_read_timeout(ends[0], &byte, 1, 20) == ST_TIMEOUT);
+        CHECK(st_write_timeout(ends[1], "c", 1, 2000) == 1);
+        CHECK(byte == 'q');
+        char other;
+        CHECK(st_read_timeout(ends[0], &other, 1, 2000) == 1 && other == 'c');
+    }
+    // Exercise bit 63 and allocation failure without losing the live ring.
+    int ids[URING_MAX_RINGS];
+    for (int i = 0; i < URING_MAX_RINGS; i++) CHECK((ids[i] = uring_create(1)) == i);
+    CHECK(st_write(ends[1], "x", 1) == -1);
+    CHECK(!uring_free(ids[URING_MAX_RINGS - 1]));
+    CHECK(st_write(ends[1], "d", 1) == 1 && st_read(ends[0], &byte, 1) == 1 && byte == 'd');
+    for (int i = 0; i < URING_MAX_RINGS - 1; i++) CHECK(!uring_free(ids[i]));
+    CHECK(!close(ends[1]) && st_read(ends[0], &byte, 1) == 0 && !close(ends[0]));
+}
+
+static char payload[65549];
+static void files(void* arg) {
+    const char* path = arg;
+    char data[sizeof(payload)];
+    CHECK(!create_file(path));
+    int fd = open(path);
+    CHECK(fd >= 0 && st_write(fd, payload, sizeof(payload)) == (int)sizeof(payload));
+    CHECK(!close(fd));
+    fd = open(path);
+    CHECK(fd >= 0 && st_read(fd, data, sizeof(data)) == (int)sizeof(data));
+    CHECK(!memcmp(data, payload, sizeof(data)) && !close(fd) && !unlink(path));
+}
+
+static int child_pid;
+static void inherited(void* arg) {
+    (void)arg;
+    char byte;
+    int n = st_read(ends[0], &byte, 1);
+    if (!child_pid) CHECK(n == -1);
+    else CHECK(n == 1 && byte == 'f');
+}
+
+static void duplicate(void* arg) {
+    (void)arg;
+    CHECK(stats().io_waiting == 1);
+    child_pid = fork();
+    CHECK(child_pid >= 0);
+    if (!child_pid) {
+        CHECK(!stats().io_waiting);
+        int fresh = uring_create(1);
+        CHECK(fresh >= 0 && !uring_free(fresh));
+    } else CHECK(st_write(ends[1], "f", 1) == 1);
+}
+
+static void fork_parked(void) {
+    CHECK(!pipe(ends) && !st_init(1));
+    CHECK(st_spawn(inherited, NULL) && st_spawn(duplicate, NULL));
+    CHECK(!st_run() && !st_shutdown());
+    if (!child_pid) exit(27);
+    CHECK(wait(child_pid) == 27 && !close(ends[0]) && !close(ends[1]));
+    print("IO_FORK_OK\n");
+}
+
+static void serial_tests(void) {
+    one();
+    CHECK(st_spawn(wait_raw, NULL) && st_spawn(supply_raw, NULL) && !st_run());
+    print("IO_RAW_OK\n");
+    CHECK(st_spawn(deadlines, NULL) && !st_run() && stats().io_timeouts == 5);
+    print("IO_TIMEOUT_OK\n");
+    for (unsigned i = 0; i < sizeof(payload); i++) payload[i] = i * 139 + 73;
+    CHECK(st_spawn(files, "/stio.bin") && st_spawn(files, "/fat32/stio.bin"));
+    CHECK(!st_run() && !st_shutdown());
+    print("IO_FILES_OK\n");
+}
+
+enum { CHANNELS = 128, ROUNDS = 8 };
+static int channels[CHANNELS][2];
+static unsigned cpus;
+static _Atomic unsigned arrived;
+
+static void worker(void* arg) {
+    (void)arg;
+    unsigned id = st_worker_id();
+    CHECK(id < cpus && !st_pin());
+    unsigned n = ++arrived;
+    if (n == cpus) CHECK(futex_wake(&arrived, ~0u) >= 0);
+    while ((n = arrived) < cpus) {
+        int result = futex_wait(&arrived, n, 10000);
+        CHECK(!result || result == FUTEX_CHANGED);
+    }
+    // Every native owner needs a ring. The barrier also checks that no
+    // worker blocks in a wait while other owners are becoming runnable.
+    unsigned data = 0;
+    CHECK(st_write(channels[id][1], &id, sizeof(id)) == sizeof(id));
+    CHECK(st_read(channels[id][0], &data, sizeof(data)) == sizeof(data));
+    CHECK(id == data && (unsigned)st_worker_id() == id && !st_unpin());
+}
+
+static void consumer(void* arg) {
+    unsigned i = (uintptr_t)arg;
+    st_id id = st_current();
+    for (unsigned n = 0; n < ROUNDS; n++) {
+        unsigned data = 0;
+        CHECK(st_read_timeout(channels[i][0], &data, sizeof(data), 10000) == sizeof(data));
+        CHECK(data == ((n + 1) << 16 | i) && st_current() == id);
+    }
+}
+
+static void producer(void* arg) {
+    unsigned i = (uintptr_t)arg;
+    for (unsigned n = 0; n < ROUNDS; n++) {
+        unsigned data = (n + 1) << 16 | i;
+        CHECK(st_write_timeout(channels[i][1], &data, sizeof(data), 10000) == sizeof(data));
+        if (!(n % 3)) CHECK(!st_yield());
+    }
+}
+
+static void load(void) {
+    CHECK(!st_init(ST_AUTO));
+    for (unsigned i = 0; i < CHANNELS; i++) CHECK(!pipe(channels[i]));
+    for (unsigned i = 0; i < cpus; i++) CHECK(st_spawn(worker, NULL));
+    CHECK(!st_run() && stats().active_workers == cpus && arrived == cpus);
+    print("IO_WORKERS_"); number(cpus); print("_OK\n");
+
+    // More pending reads than one ring holds. Reverse completion order
+    // and force multiple batches while consumers keep resubmitting.
+    for (uintptr_t i = 0; i < CHANNELS; i++) CHECK(st_spawn(consumer, (void*)i));
+    for (uintptr_t i = CHANNELS; i; i--) CHECK(st_spawn(producer, (void*)(i - 1)));
+    CHECK(!st_run());
+    struct st_stats s = stats();
+    CHECK(!s.live && !s.io_waiting && !s.retired && !s.io_timeouts);
+    CHECK(s.io_completed == 2 * (cpus + CHANNELS * ROUNDS));
+    if (cpus == 1) CHECK(s.io_peak >= CHANNELS);
+    for (unsigned i = 0; i < CHANNELS; i++)
+        CHECK(!close(channels[i][0]) && !close(channels[i][1]));
+    CHECK(!st_shutdown());
+    print("completions="); number(s.io_completed);
+    print(" peak="); number(s.io_peak);
+    print(" parks="); number(s.io_parks);
+    print("\nIO_LOAD_OK\n");
+}
+
+static void pending(void* arg) {
+    (void)arg;
+    char byte;
+    st_read(ends[0], &byte, 1);
+    exit(1);
+}
+
+static void announce(void* arg) {
+    int fd = (uintptr_t)arg;
+    while (stats().io_waiting != 64) CHECK(!st_yield());
+    CHECK(write(fd, "!", 1) == 1);
+}
+
+static void cleanup(void) {
+    int ready[2];
+    CHECK(!pipe(ready) && !pipe(ends));
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        CHECK(!close(ready[0]) && !st_init(ST_AUTO));
+        for (unsigned i = 0; i < 64; i++) CHECK(st_spawn(pending, NULL));
+        CHECK(st_spawn(announce, (void*)(uintptr_t)ready[1]) && !st_run());
+        exit(1);
+    }
+    char byte;
+    CHECK(!close(ends[0]) && !close(ready[1]));
+    CHECK(read(ready[0], &byte, 1) == 1 && byte == '!');
+    CHECK(!kill(pid, 9) && wait(pid) == 137 && write(ends[1], "?", 1) < 0);
+    CHECK(!close(ready[0]) && !close(ends[1]));
+    int ids[URING_MAX_RINGS];
+    for (int i = 0; i < URING_MAX_RINGS; i++) CHECK((ids[i] = uring_create(1)) >= 0);
+    for (int i = 0; i < URING_MAX_RINGS; i++) CHECK(!uring_free(ids[i]));
+    print("IO_EXIT_OK\n");
+}
+
+int main(void) {
+    cpus = thread_cpu_count();
+    serial_tests();
+    fork_parked();
+    load();
+    cleanup();
+    return 0;
+}

@@ -1,5 +1,6 @@
 #include "../../lib/lib.h"
 #include "lib/process.h"
+#include "entire/springtrap.h"
 #include "lib/syscall_raw.h"
 
 #define CHECK(expr) do { \
@@ -151,6 +152,30 @@ static void recovery(void) {
     print("DISK_RECOVERY_OK\n");
 }
 
+// Detach a running disk read, immediately reuse its ring and buffer,
+// then verify the late transfer never touches the old destination.
+static void detach(void* arg) {
+    int* fds = arg;
+    char old[sizeof(data)], fresh[sizeof(data)];
+    CHECK(st_read_timeout(fds[0], old, sizeof(old), 100) == ST_TIMEOUT);
+    memset(old, 0x55, sizeof(old));
+    print("SPRING_DISK_DETACHED\n");
+    CHECK(st_read_timeout(fds[1], fresh, sizeof(fresh), 7000) == sizeof(fresh));
+    CHECK(fresh[0] == 'F' && !memcmp(fresh + 1, data + 1, sizeof(fresh) - 1));
+    for (unsigned i = 0; i < sizeof(old); i++) CHECK(old[i] == 0x55);
+}
+
+static void timed_read(void) {
+    int fds[] = {open(paths[0]), open(paths[1])};
+    CHECK(fds[0] >= 0 && fds[1] >= 0 && !st_init(1));
+    char key;
+    print("SPRING_DISK_ARM\n");
+    CHECK(read(0, &key, 1) == 1 && key == 's');
+    CHECK(st_spawn(detach, fds) && !st_run() && !st_shutdown());
+    CHECK(!close(fds[0]) && !close(fds[1]));
+    print("SPRING_DISK_RECOVERED\n");
+}
+
 int main(void) {
     for (unsigned int i = 0; i < sizeof(data); i++) data[i] = 1 + i % 251;
     int fd = open(paths[0]);
@@ -160,6 +185,7 @@ int main(void) {
     if (len == (int)sizeof(data)) {
         CHECK(!memcmp(data, copy, sizeof(data)));
         recovery();
+        timed_read();
         return 0;
     }
     CHECK(len == 1 && copy[0] == 'A');

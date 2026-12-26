@@ -1,4 +1,5 @@
 #include "../../lib/lib.h"
+#include "entire/springtrap.h"
 
 static int submit(int ring, int op, int fd, char* buf, int size) {
     struct uring_sqe sqe = { .op = op, .fd = fd, .buf = buf, .len = size };
@@ -10,6 +11,24 @@ static int send_marker(int ring, int fd, char* text) {
     int len = strlen(text);
     return submit(ring, URING_OP_WRITE, fd, text, len) == 0 &&
            uring_wait(ring, &result, 1, 1500) == 1 && result.res == len;
+}
+
+struct delayed_reply {
+    int reader, fd, tick, sent;
+};
+
+static void tick(void* arg) {
+    struct delayed_reply* test = arg;
+    if (!st_sleep(20)) test->tick = 1;
+}
+
+// The same native worker must run the timer while the socket read is
+// outstanding. The host checks the time between start and reply.
+static void reply(void* arg) {
+    struct delayed_reply* test = arg;
+    struct uring_cqe result;
+    if (!uring_wait(test->reader, &result, 1, 200) && test->tick &&
+        st_write_timeout(test->fd, "reply", 5, 1500) == 5) test->sent = 1;
 }
 
 static int exchange(const char* proto) {
@@ -53,9 +72,10 @@ static int exchange(const char* proto) {
     char buf[32];
     if (!send_marker(writer, fd, "start")) return 4;
     if (submit(reader, URING_OP_READ, fd, buf, sizeof(buf)) < 0 ||
-        uring_wait(reader, &result, 1, 0) != 0 ||
-        uring_wait(reader, &result, 1, 200) != 0) return 5;
-    if (!send_marker(writer, fd, "reply")) return 6;
+        uring_wait(reader, &result, 1, 0) != 0) return 5;
+    struct delayed_reply test = {.reader = reader, .fd = fd};
+    if (st_init(1) || !st_spawn(reply, &test) || !st_spawn(tick, &test) ||
+        st_run() || !test.sent || st_shutdown()) return 6;
     close(fd); // The pending SQE now owns the last reference.
     if (uring_wait(reader, &result, 1, 2000) != 1 || result.res != 4 ||
         memcmp(buf, "pong", 4)) return 7;
@@ -147,6 +167,6 @@ int main(void) {
     if (status) return 10 + status;
     for (int i = 0; i < HELD_SOCKETS; i++) close(tcp[i]);
     print("TCP_TABLE_OK\n");
-    print("TCP_ROUNDTRIP_OK\n");
+    print("TCP_ROUNDTRIP_OK\nSPRING_NET_OK\n");
     return 0;
 }

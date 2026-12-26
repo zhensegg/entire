@@ -54,6 +54,7 @@ sections. Use `st_init(1)` to run a single worker.
 | `st_run()` | Drive the queue until all callbacks, including nested spawns, return. Recursive entry fails. |
 | `st_yield()` | Move the current Spring to the tail and switch to the scheduler. |
 | `st_sleep(ms)` | Park the current Spring. Zero is equivalent to yield. |
+| `st_read`, `st_write` and their `_timeout` variants | [Transfer data through uring](io.md) while other Springs run. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
 | `st_set_local(ptr)`, `st_local()` | Store or read one caller-owned pointer per Spring. Starts at NULL. C thread-local variables remain shared by Springs on the same thread. |
@@ -69,8 +70,9 @@ before its caller receives the ID. Publish inputs before spawning. Avoid
 Status calls return 0 on success and -1 on failure. Keep the arguments
 and any referenced objects alive through their last use. Returning from a
 callback completes that Spring. Calling `exit` ends the process. A busy
-loop must yield explicitly. A synchronous blocking call such as `read`,
-`sleep` or `uring_wait` suspends the entire worker. Do not hold a native
+loop must yield explicitly. Synchronous libc `read`, `write` and `sleep`
+suspend the entire worker. The [libc uring wait](io.md#application-owned-rings)
+suspends just the caller inside a Spring. Do not hold a native
 mutex across a suspension if another Spring may acquire it.
 
 Joins support multiple waiters. An ID consists of a 32-bit generation and
@@ -174,6 +176,7 @@ With a multi-worker pool, shut it down before `fork`, `exec`, credential
 changes or heap shrink. The native thread restrictions apply even while
 workers are parked. With a single worker, fork inherits the runtime and
 reservation index using COW. The child has no inherited uring queues.
+The libc fork wrapper resumes copied I/O waiters with -1 in the child.
 Exec and process exit discard the index.
 
 ## Kernel ABI

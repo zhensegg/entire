@@ -19,12 +19,20 @@ int read(int fd, char* buf, int count) {
     return raw_syscall3(3, fd, (uintptr_t)buf, count);
 }
 
+extern void st_after_fork(void) __attribute__((weak));
+
+static int fork_with_flags(unsigned syscall) {
+    int pid = raw_syscall0(syscall);
+    if (!pid && st_after_fork) st_after_fork();
+    return pid;
+}
+
 int fork(void) {
-    return raw_syscall0(18);
+    return fork_with_flags(18);
 }
 
 int fork_foreground(void) {
-    return raw_syscall0(34);
+    return fork_with_flags(34);
 }
 
 int exec(const char* path, const char* args) {
@@ -140,20 +148,28 @@ int geteuid(void) {
     return raw_syscall0(33);
 }
 
+// Weak links keep programs that do not use Springs independent of the
+// runtime. A pending wait has one consumer on its native ring owner.
+extern int st_uring_wait(int, struct uring_cqe*, int, unsigned) __attribute__((weak));
+extern int st_uring_reserved(int) __attribute__((weak));
+
 int uring_create(unsigned int entries) {
-    return raw_syscall1(100, entries);
+    return raw_syscall1(SYS_URING_CREATE, entries);
 }
 
 int uring_submit(int ring, const struct uring_sqe* sqe) {
-    return raw_syscall2(101, ring, (uintptr_t)sqe);
+    if (st_uring_reserved && st_uring_reserved(ring)) return -1;
+    return raw_syscall2(SYS_URING_SUBMIT, ring, (uintptr_t)sqe);
 }
 
 int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
-    return raw_syscall4(102, ring, (uintptr_t)cqes, max, timeout_ms);
+    if (st_uring_wait) return st_uring_wait(ring, cqes, max, timeout_ms);
+    return raw_syscall4(SYS_URING_WAIT, ring, (uintptr_t)cqes, max, timeout_ms);
 }
 
 int uring_free(int ring) {
-    return raw_syscall1(103, ring);
+    if (st_uring_reserved && st_uring_reserved(ring)) return -1;
+    return raw_syscall1(SYS_URING_FREE, ring);
 }
 
 int get_system_info(struct system_info* info) {

@@ -2,6 +2,7 @@
 #include "kernel.h"
 #include "syscall.h"
 #include "task.h"
+#include "arch/x86_64/process.h"
 #include "../lib/lib.h"
 #include "../fs/fs.h"
 #include "../drivers/pit/pit.h"
@@ -14,15 +15,17 @@ struct uring_req {
     struct fs_file* file; // NULL once the request completes.
     int result;
     int running;
+    uint64_t deadline;
 };
 
 struct uring {
-    const struct task* owner;
+    struct task* owner;
     struct uring_req queue[URING_MAX_SQES];
     unsigned int capacity;
     unsigned int count;
 };
 
+_Static_assert(URING_MAX_RINGS == 64, "One watch bit per ring");
 static struct uring rings[URING_MAX_RINGS];
 static struct uring* disk_ring;
 static char disk_buffer[32 * 1024];
@@ -92,7 +95,7 @@ int sys_uring_create(unsigned int entries) {
     return -1;
 }
 
-int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg) {
+int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg, unsigned timeout_ms) {
     struct uring* ring = owned_ring(ring_id);
     if (!ring || ring->count >= ring->capacity) return -1;
     if (op != URING_OP_READ && op != URING_OP_WRITE) return -1;
@@ -109,8 +112,71 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     req->sqe = (struct uring_sqe){ .op = op, .fd = fd, .buf = user_buf, .len = len, .uarg = uarg };
     req->file = file;
     req->running = 0;
+    req->deadline = timeout_ms ? get_ticks64() +
+        ((uint64_t)timeout_ms * PIT_TICKS_PER_SECOND + 999) / 1000 : 0;
     irq_restore(flags);
     return 0;
+}
+
+// Only the owner can consume a ring. Completion, checking the level,
+// linking the futex waiter and switching to sleep share the IRQ lock.
+static void completion(struct uring* ring) {
+    struct task* owner = ring->owner;
+    uint64_t bit = 1ull << (ring - rings);
+    if ((owner->waiting_for_io == ring || (owner->uring_watch & bit)) &&
+        (owner->state == TIMED_WAIT || owner->state == WAITING))
+        owner->state = RUNNABLE;
+}
+
+static uint64_t ready_rings(uint64_t mask) {
+    uint64_t ready = 0;
+    while (mask) {
+        unsigned i = __builtin_ctzll(mask);
+        mask &= mask - 1;
+        struct uring* ring = &rings[i];
+        // Empty and stale handles must be rechecked rather than slept on.
+        if (ring->owner != current_task || !ring->count) {
+            ready |= 1ull << i;
+            continue;
+        }
+        for (unsigned j = 0; j < ring->count; j++) {
+            if (!ring->queue[j].file) {
+                ready |= 1ull << i;
+                break;
+            }
+        }
+    }
+    return ready;
+}
+
+uint64_t sys_uring_park(uint64_t mask, uintptr_t event, unsigned expected, unsigned ms) {
+    uintptr_t flags = irq_save();
+    uint64_t ready = ready_rings(mask);
+    if (mask && !ready && ms) {
+        current_task->uring_watch = mask;
+        futex_wait_native(event, expected, ms);
+        current_task->uring_watch = 0;
+        ready = ready_rings(mask);
+    }
+    irq_restore(flags);
+    return ready;
+}
+
+// An operation deadline differs from a wait timeout. Detach the disk
+// worker before publishing a timeout. It owns a file reference and uses
+// only its bounce buffer after detachment, even if the ring is reused.
+static int expire_request(struct uring* ring, struct uring_req* req) {
+    if (!req->deadline || get_ticks64() < req->deadline) return 0;
+    if (req->running) {
+        disk_ring = NULL;
+        req->running = 0;
+    } else {
+        fs_release_file(req->file);
+    }
+    req->file = NULL;
+    req->result = URING_TIMED_OUT;
+    completion(ring);
+    return 1;
 }
 
 static void run_request(struct uring_req* req) {
@@ -146,12 +212,13 @@ void uring_poll(void) {
                 irq_restore(flags);
                 break;
             }
-            if (ring->queue[j].file && !fs_file_is_disk(ring->queue[j].file)) {
+            struct uring_req* req = &ring->queue[j];
+            if (req->file && !expire_request(ring, req) && !fs_file_is_disk(req->file)) {
                 uintptr_t saved_cr3;
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
                 asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(ring->owner->page_dir)) : "memory");
                 run_request(&ring->queue[j]);
-                if (!ring->queue[j].file) wakeup_tasks_waiting_for_io(ring);
+                if (!ring->queue[j].file) completion(ring);
                 asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
             }
             irq_restore(flags);
@@ -200,7 +267,7 @@ static struct uring_req* next_disk_request(void) {
         struct uring* ring = &rings[index];
         for (unsigned int j = 0; j < ring->count; j++) {
             struct uring_req* req = &ring->queue[j];
-            if (req->file && fs_file_is_disk(req->file)) {
+            if (req->file && fs_file_is_disk(req->file) && !expire_request(ring, req)) {
                 start = (index + 1) % URING_MAX_RINGS;
                 disk_ring = ring;
                 return req;
@@ -264,10 +331,11 @@ void uring_disk_worker(void) {
             for (unsigned int j = 0; j < disk_ring->count; j++) {
                 req = &disk_ring->queue[j];
                 if (!req->running) continue;
+                if (expire_request(disk_ring, req)) break;
                 req->result = result;
                 req->file = NULL;
                 req->running = 0;
-                wakeup_tasks_waiting_for_io(disk_ring);
+                completion(disk_ring);
                 break;
             }
             disk_ring = NULL;
@@ -278,7 +346,7 @@ void uring_disk_worker(void) {
     }
 }
 
-int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
+int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms, int probe) {
     struct uring* ring = owned_ring(ring_id);
     if (!ring) return -1;
     if (max <= 0) return 0;
@@ -299,7 +367,12 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
         }
         unsigned i = 0;
         while (i < ring->count && ring->queue[i].file) i++;
-        if (i < ring->count || get_ticks() - start >= timeout_ticks) break;
+        if (i < ring->count) break;
+        if (probe) {
+            irq_restore(flags);
+            return URING_PENDING;
+        }
+        if (get_ticks() - start >= timeout_ticks) break;
         sleep_on_io_until(ring, start + timeout_ticks);
     }
 

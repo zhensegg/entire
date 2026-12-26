@@ -9,9 +9,9 @@ Springtrap provides two layers of concurrency for Entire x86-64.
   futexes and a mutex in libc. Their API is documented below.
 
 Use `st_init(ST_AUTO)` to run one worker per online CPU or `st_init(1)`
-for a single worker. Rings still belong to their native thread. Pin the
-Spring before using a ring across suspension points. Automatic suspension
-on uring I/O is planned for a later stage.
+for a single worker. [Springtrap I/O](io.md) parks the calling Spring
+during `st_read`, `st_write` and libc `uring_wait`. Other Springs on the
+worker can run until the result arrives.
 
 ## Start a worker
 
@@ -72,7 +72,7 @@ is no owner-death recovery.
 - A synchronous read, write or seek retains the open file through the
   operation, even if a sibling closes and reuses the descriptor number.
   The existing uring ABI still assigns each ring to its creating thread.
-  The limits are eight rings system-wide and 32 requests per ring. A
+  The limits are 64 rings system-wide and 32 requests per ring. A
   wait timeout leaves a request pending. Keep buffers mapped and alive
   until completion or ring teardown. In particular, do not lend another
   thread a pointer into a stack that may be recycled before I/O finishes.

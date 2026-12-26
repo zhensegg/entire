@@ -268,17 +268,22 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return user_stack_release(a, b, frame->rsp);
         case SYS_MONOTONIC_MS:
             return get_ticks64() * 1000 / PIT_TICKS_PER_SECOND;
-        case 100:
+        case SYS_URING_CREATE:
             return sys_uring_create(a);
-        case 101: {
+        case SYS_URING_SUBMIT:
+        case SYS_URING_SUBMIT_TIMED: {
             struct uring_sqe sqe;
             if (!user_buffer(b, sizeof(sqe), 0)) return -1;
             memcpy(&sqe, (const void*)b, sizeof(sqe));
-            return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg);
+            return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg,
+                                    frame->rax == SYS_URING_SUBMIT_TIMED ? c : 0);
         }
-        case 102:
-            return sys_uring_wait(a, (struct uring_cqe*)b, c, d);
-        case 103:
+        case SYS_URING_WAIT:
+        case SYS_URING_TRY_WAIT:
+            return sys_uring_wait(a, (struct uring_cqe*)b, c, d, frame->rax == SYS_URING_TRY_WAIT);
+        case SYS_URING_PARK:
+            return sys_uring_park(a, b, c, d);
+        case SYS_URING_FREE:
             return sys_uring_free(a);
         default:
             return -1;

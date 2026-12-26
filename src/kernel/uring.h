@@ -4,12 +4,10 @@
 #include "../abi/uring.h"
 #include "stddef.h"
 
-#define URING_MAX_RINGS 8
-#define URING_MAX_SQES   32
-
 int sys_uring_create(unsigned int entries);
-int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg);
-int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms);
+int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg, unsigned timeout_ms);
+int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int timeout_ms, int probe);
+uint64_t sys_uring_park(uint64_t mask, uintptr_t event, unsigned expected, unsigned ms);
 int sys_uring_free(int ring_id);
 
 int uring_uses_range(uintptr_t start, uintptr_t end);
