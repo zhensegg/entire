@@ -239,7 +239,7 @@ def main():
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK", "SPRING_NET_OK"],
             "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK", "IO_LIBC_OK",
-                         "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
+                         "IO_SLEEP_OK", "IO_PING_OK", "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
             "mntests": [f"MN_CPUS_{args.cpus}_OK", "MN_MIGRATE_OK", "MN_PINS_OK",
                         "MN_JOIN_OK", "MN_PHASES_OK", "MN_LOAD_OK", "MN_STOP_OK"],
             "springtests": ["SPRING_CONTEXT_OK", "SPRING_JOIN_OK", "SPRING_TIMERS_OK",

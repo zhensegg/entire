@@ -219,24 +219,65 @@ static void handle_arp(const unsigned char* p, unsigned int len) {
 
 // -------- ICMP -------------------------------------------------------------
 
-static struct {
-    int active;
-    unsigned int id;
-    unsigned int seq;
-    int got;
-    unsigned int ttl;
-} g_ping = {0};
+// The echo identifier and sequence form one 32-bit key. Buckets contain
+// only live probes, embedded in open files or native callers' stacks.
+// RX, uring polling and cancellation all run under the scheduler lock.
+#define ICMP_BUCKETS 64
+static struct icmp_probe* probes[ICMP_BUCKETS];
+static unsigned next_token;
 
-void icmp_echo_reply(unsigned int ip, const unsigned char* payload, unsigned int len, unsigned int ttl) {
-    if (!g_ping.active) return;
-    if (len < 8) return;
-    unsigned int id = net_get16(payload + 4);
-    unsigned int seq = net_get16(payload + 6);
-    if (id == g_ping.id && seq == g_ping.seq) {
-        g_ping.got = 1;
-        g_ping.ttl = ttl;
-        (void)ip;
+static struct icmp_probe** probe_link(unsigned token) {
+    struct icmp_probe** link = &probes[token % ICMP_BUCKETS];
+    while (*link && (*link)->token != token) link = &(*link)->next;
+    return link;
+}
+
+void icmp_start(struct icmp_probe* probe, unsigned ip, unsigned timeout_ms) {
+    do { next_token++; } while (!next_token || *probe_link(next_token));
+    struct icmp_probe** head = &probes[next_token % ICMP_BUCKETS];
+    *probe = (struct icmp_probe){
+        .ip = ip, .token = next_token, .next = *head,
+        .deadline = get_ticks64() + ((uint64_t)timeout_ms * PIT_TICKS_PER_SECOND + 999) / 1000
+    };
+    *head = probe;
+}
+
+void icmp_cancel(struct icmp_probe* probe) {
+    if (!probe->token) return;
+    struct icmp_probe** link = probe_link(probe->token);
+    if (*link == probe) *link = probe->next;
+    probe->token = 0;
+    probe->next = NULL;
+}
+
+int icmp_poll(struct icmp_probe* probe) {
+    uint64_t now = get_ticks64();
+    if (!probe->token) return -1;
+    if (!probe->ttl && now < probe->deadline && net_enabled) {
+        if (probe->sent || now < probe->retry) return 0;
+        unsigned char req[8] = {8};
+        net_put32(req + 4, probe->token);
+        net_put16(req + 2, net_checksum(req, sizeof(req)));
+        int n = net_ip_send_nosleep(probe->ip, IP_PROTO_ICMP, req, sizeof(req));
+        if (n == -2) {
+            // ARP is still pending. Limit retries to one every 100 ms.
+            probe->retry = now + PIT_TICKS_PER_SECOND / 10;
+            return 0;
+        }
+        if (n >= 0) {
+            probe->sent = 1;
+            return 0;
+        }
     }
+    icmp_cancel(probe);
+    return probe->ttl ? (int)probe->ttl : -1;
+}
+
+static void icmp_echo_reply(unsigned ip, const unsigned char* payload, unsigned len, unsigned ttl) {
+    if (len != 8 || payload[1] || !ttl || net_checksum(payload, len)) return;
+    struct icmp_probe* probe = *probe_link(net_get32(payload + 4));
+    if (probe && probe->sent && !probe->ttl && probe->ip == ip && get_ticks64() < probe->deadline)
+        probe->ttl = ttl;
 }
 
 static void handle_icmp(unsigned int src_ip, const unsigned char* p, unsigned int len, unsigned int ttl) {
@@ -343,34 +384,18 @@ void net_dump_arp(char* out, int n) {
 }
 
 int icmp_ping(unsigned int ip, unsigned int timeout_ms) {
-    if (!net_enabled) return -1;
-    g_ping.active = 1;
-    g_ping.id = (get_ticks() * 7) & 0xFFFF;
-    g_ping.seq = 0;
-    g_ping.got = 0;
-
-    unsigned char req[16];
-    req[0] = 8; req[1] = 0;
-    net_put16(req + 2, 0);
-    net_put16(req + 4, (unsigned short)g_ping.id);
-    net_put16(req + 6, 0);
-    net_put16(req + 2, net_checksum(req, 8));
-
-    if (net_ip_send(ip, IP_PROTO_ICMP, req, 8) < 0) {
-        g_ping.active = 0;
-        return -1;
+    struct icmp_probe probe;
+    uintptr_t flags = irq_save();
+    icmp_start(&probe, ip, timeout_ms);
+    while (!task_interrupted()) {
+        int result = icmp_poll(&probe);
+        irq_restore(flags);
+        if (result) return result;
+        sleep(10);
+        flags = irq_save();
     }
-
-    unsigned int deadline = get_ticks() + timeout_ms / 10 + 1;
-    while (get_ticks() < deadline && !task_interrupted()) {
-        sleep(100);
-        if (g_ping.got) {
-            unsigned int ttl = g_ping.ttl;
-            g_ping.active = 0;
-            return (int)ttl;
-        }
-    }
-    g_ping.active = 0;
+    icmp_cancel(&probe);
+    irq_restore(flags);
     return -1;
 }
 

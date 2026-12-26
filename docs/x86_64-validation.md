@@ -41,7 +41,10 @@ test programs. Only use those modes on disposable images.
 
 Use `make springio-check` for the [Springtrap I/O matrix](springtrap/io.md#reproduce-the-tests).
 The audit runs `springio` with 16 and 128 MiB. The suite checks ordinary
-libc transfers, including large pipe writes across descriptor replacement.
+libc timers and transfers, including large pipe writes across descriptor
+replacement. Concurrent ICMP clients share workers with pipe consumers.
+The suite checks that a blocked probe releases its file on cancellation
+or exit and that an independent gateway ping can finish on the same worker.
 `nettests` checks cooperative TCP and UDP transfers. `ttytests` checks line
 input and foreground restrictions. `slowdisk` verifies that another Spring
 can run during an ordinary file read after an earlier request timed out.

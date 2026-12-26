@@ -33,7 +33,8 @@ struct fs_stat {
 struct fs_driver {
     int (*open)(const char* path);
     // Socket bindings return their one-based ownership key, other files return zero.
-    int (*bind_file)(char* path, void** state);
+    // A control file can select its own operations for the opened instance.
+    int (*bind_file)(char* path, void** state, struct fs_driver** operations);
     int (*read)(const char* path, char* buf, size_t size, unsigned int offset);
     int (*write)(const char* path, const char* data, size_t size, unsigned int offset);
     int (*replace_file)(const char* path, const char* expected, unsigned int old_size,
@@ -51,6 +52,8 @@ struct fs_driver {
     int (*read_state)(void* state, char* buf, size_t size, int blocking);
     int (*write_state)(void* state, const char* data, size_t size, int blocking,
                        unsigned* progress);
+    // A cancellable write returns a nonzero request token in progress.
+    void (*cancel_write)(void* state, unsigned token);
     int (*poll_device)(const char* path, const struct task* owner, int writing,
                        char* buf, unsigned size, unsigned* progress);
     int (*try_read)(const char* path, char* buf, size_t size, unsigned int offset);
@@ -97,6 +100,7 @@ int fs_stat(const char* path, struct fs_stat* st);
 // A retained file remains valid after its descriptor is closed or reused.
 struct fs_file* fs_retain_file(int fd);
 void fs_release_file(struct fs_file* file);
+void fs_cancel_write(struct fs_file* file, unsigned token);
 
 #define FS_IO_WOULD_BLOCK (-2)
 void fs_lock_disk(void);

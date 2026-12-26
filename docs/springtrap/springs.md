@@ -53,7 +53,7 @@ sections. Use `st_init(1)` to run a single worker.
 | `st_spawn_sized(fn, arg, bytes)` | Set the stack limit, rounded up to 4 KiB. Accepts 1 through 1,048,576 bytes. |
 | `st_run()` | Drive the queue until all callbacks, including nested spawns, return. Recursive entry fails. |
 | `st_yield()` | Move the current Spring to the tail and switch to the scheduler. |
-| `st_sleep(ms)` | Park the current Spring. Zero is equivalent to yield. |
+| `sleep(ms)` or `st_sleep(ms)` | Park the current Spring. Zero is equivalent to yield. |
 | libc `read` and `write`, `st_read`, `st_write` and their `_timeout` variants | [Transfer data through uring](io.md) while other Springs run. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
@@ -72,9 +72,9 @@ and any referenced objects alive through their last use. Returning from a
 callback completes that Spring. Calling `exit` ends the process. A busy
 loop must yield explicitly. The libc calls [`read`, `write`](io.md) and
 [`uring_wait`](io.md#application-owned-rings) suspend only the calling
-Spring. This includes output via `print`. Native `sleep` still suspends the
-entire worker. Do not hold a native mutex across a suspension if another
-Spring may acquire it.
+Spring. This includes output via `print` and [ICMP echo](io.md#icmp-echo).
+The libc `sleep` wrapper uses the scheduler timer inside a Spring. Do not
+hold a native mutex across a suspension if another Spring may acquire it.
 
 Joins support multiple waiters. An ID consists of a 32-bit generation and
 a one-based slot number. Repeated joins on a completed ID succeed until

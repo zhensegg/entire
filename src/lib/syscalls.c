@@ -68,7 +68,11 @@ int pipe(int fd[2]) {
     return raw_syscall1(17, (uintptr_t)fd);
 }
 
+// st_sleep declines calls outside a Spring, including on an idle worker.
+extern int st_sleep(unsigned int ms) __attribute__((weak));
+
 void sleep(unsigned int ms) {
+    if (st_sleep && !st_sleep(ms)) return;
     raw_syscall1(22, ms);
 }
 

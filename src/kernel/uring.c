@@ -61,11 +61,20 @@ int uring_uses_range(uintptr_t start, uintptr_t end) {
     return 0;
 }
 
+// Drop driver state before releasing the file. The queue can move during
+// CQE collection, so drivers identify pending work by token, never by SQE.
+static void release_request(struct uring_req* req) {
+    if (req->sqe.op == URING_OP_WRITE && req->progress)
+        fs_cancel_write(req->file, req->progress);
+    fs_release_file(req->file);
+    req->file = NULL;
+}
+
 static void reset_ring(struct uring* ring) {
     unsigned int flags = irq_save();
     if (disk_ring == ring) disk_ring = NULL;
     for (unsigned int i = 0; i < ring->count; i++) {
-        if (ring->queue[i].file && !ring->queue[i].running) fs_release_file(ring->queue[i].file);
+        if (ring->queue[i].file && !ring->queue[i].running) release_request(&ring->queue[i]);
     }
 
     ring->count = 0;
@@ -177,10 +186,10 @@ static int expire_request(struct uring* ring, struct uring_req* req) {
     if (req->running) {
         disk_ring = NULL;
         req->running = 0;
+        req->file = NULL;
     } else {
-        fs_release_file(req->file);
+        release_request(req);
     }
-    req->file = NULL;
     req->result = URING_TIMED_OUT;
     completion(ring);
     return 1;
@@ -202,9 +211,7 @@ static void run_request(struct uring_req* req, const struct task* owner) {
     }
     if (result == FS_IO_WOULD_BLOCK) return;
     req->result = result;
-
-    fs_release_file(req->file);
-    req->file = NULL;
+    release_request(req);
 }
 
 void uring_poll(void) {

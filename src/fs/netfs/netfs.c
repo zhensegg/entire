@@ -1,4 +1,5 @@
 #include "../fs.h"
+#include "../../memory/memory.h"
 #include "../../kernel/net/net.h"
 #include "../../kernel/kernel.h"
 #include "../../kernel/task.h"
@@ -16,8 +17,6 @@
 //   icmp/ctl      write: ping A.B.C.D   read: last ping result
 
 static int netfs_enabled = 0;
-
-static char icmp_result[64];
 
 static const char* tcp_state_name(int s) {
     switch (s) {
@@ -94,9 +93,129 @@ static struct socket_binding* lookup_binding(const char* proto, int id) {
     return NULL;
 }
 
-static int netfs_bind(char* path, void** state) {
+// Each open owns its reply. dup2 and fork share that open description.
+// A second writer cannot replace an outstanding command on the same file.
+struct ping_control {
+    struct icmp_probe probe;
+    int native_busy;
+    char result[64];
+};
+
+static int parse_ping(const char* data, size_t size, unsigned* ip) {
+    char cmd[64];
+    if (size >= sizeof(cmd)) return -1;
+    memcpy(cmd, data, size);
+    cmd[size] = 0;
+    const char* p = cmd;
+    skip_spaces(&p);
+    if (strncmp(p, "ping ", 5)) return -1;
+    p += 5;
+    skip_spaces(&p);
+    unsigned addr = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (i && *p++ != '.') return -1;
+        if (*p < '0' || *p > '9') return -1;
+        unsigned octet = 0;
+        while (*p >= '0' && *p <= '9') {
+            octet = octet * 10 + (*p++ - '0');
+            if (octet > 255) return -1;
+        }
+        addr = (addr << 8) | octet;
+    }
+    skip_spaces(&p);
+    if (p != cmd + size) return -1;
+    *ip = addr;
+    return 0;
+}
+
+static int ping_read(void* state, char* buf, size_t size, int blocking) {
+    (void)blocking;
+    struct ping_control* ctl = state;
+    uintptr_t flags = irq_save();
+    size_t n = strlen(ctl->result);
+    if (n > size) n = size;
+    memcpy(buf, ctl->result, n);
+    irq_restore(flags);
+    return n;
+}
+
+static int ping_write(void* state, const char* data, size_t size, int blocking,
+                      unsigned* token) {
+    struct ping_control* ctl = state;
+    struct icmp_probe* probe = &ctl->probe;
+    unsigned ip;
+    int ttl;
+    if (!size) return 0;
+    uintptr_t flags = irq_save();
+    if (!blocking && token && *token) {
+        if (*token != probe->token) goto fail;
+        ip = probe->ip;
+    } else {
+        if (ctl->native_busy || probe->token || parse_ping(data, size, &ip)) goto fail;
+        if (!blocking) {
+            if (!token) goto fail;
+            icmp_start(probe, ip, 1500);
+            *token = probe->token;
+        }
+    }
+
+    if (blocking) {
+        ctl->native_busy = 1;
+        irq_restore(flags);
+        ttl = icmp_ping(ip, 1500);
+        flags = irq_save();
+        ctl->native_busy = 0;
+    } else {
+        ttl = icmp_poll(probe);
+        if (!ttl) {
+            irq_restore(flags);
+            return FS_IO_WOULD_BLOCK;
+        }
+        *token = 0;
+    }
+    if (ttl > 0) {
+        sprintf(ctl->result, "reply from %u.%u.%u.%u ttl=%d\n",
+                ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, ttl);
+    } else {
+        strcpy(ctl->result, "no reply\n");
+    }
+    irq_restore(flags);
+    return size;
+fail:
+    irq_restore(flags);
+    return -1;
+}
+
+static void ping_cancel(void* state, unsigned token) {
+    struct ping_control* ctl = state;
+    if (ctl->probe.token == token) icmp_cancel(&ctl->probe);
+}
+
+static int ping_close(unsigned offset, void* state, int mode) {
+    (void)offset;
+    (void)mode;
+    struct ping_control* ctl = state;
+    icmp_cancel(&ctl->probe);
+    kfree(ctl);
+    return 0;
+}
+
+static struct fs_driver ping_ops = {
+    .read_state = ping_read, .write_state = ping_write,
+    .cancel_write = ping_cancel, .close = ping_close
+};
+
+static int netfs_bind(char* path, void** state, struct fs_driver** operations) {
     if (!netfs_enabled) return -1;
-    if (!strcmp(path, "eth0/status") || !strcmp(path, "arp") || !strcmp(path, "icmp/ctl")) return 0;
+    if (!strcmp(path, "eth0/status") || !strcmp(path, "arp")) return 0;
+    if (!strcmp(path, "icmp/ctl")) {
+        struct ping_control* ctl = kmalloc(sizeof(*ctl));
+        if (!ctl) return -1;
+        *ctl = (struct ping_control){0};
+        *state = ctl;
+        *operations = &ping_ops;
+        return 0;
+    }
 
     int id;
     int tcp = !strcmp(path, "tcp/ctl");
@@ -155,13 +274,6 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
         kfree(tmp);
         return n;
     }
-    if (strcmp(path, "icmp/ctl") == 0) {
-        int n = (int)strlen(icmp_result);
-        if (n > (int)size) n = (int)size;
-        memcpy(buf, icmp_result, (unsigned int)n);
-        return n;
-    }
-
     char proto[16], file[16];
     int id;
     if (split3(path, proto, &id, file) < 0) return -1;
@@ -226,23 +338,6 @@ static int write_network_file(const char* path, const char* data, size_t size, i
 
     const char* p = tmp;
     skip_spaces(&p);
-
-    if (strcmp(path, "icmp/ctl") == 0) {
-        if (try_only) return -1;
-        if (!strncmp(p, "ping ", 5)) {
-            unsigned int ip = parse_ip(p + 5);
-            int ttl = icmp_ping(ip, 1500);
-            if (ttl >= 0) {
-                icmp_result[0] = 0;
-                sprintf(icmp_result, "reply from %u.%u.%u.%u ttl=%d\n",
-                        (ip >> 24) & 0xFF, (ip >> 16) & 0xFF, (ip >> 8) & 0xFF, ip & 0xFF, ttl);
-            } else {
-                strcpy(icmp_result, "no reply\n");
-            }
-            return (int)strlen(icmp_result) + 1;
-        }
-        return -1;
-    }
 
     char proto[16], file[16];
     int id;

@@ -25,7 +25,8 @@ static void reader(void* unused) {
 
 static void writer(void* unused) {
     (void)unused;
-    if (!st_sleep(20)) sent = write(ends[1], "x", 1) == 1;
+    sleep(20);
+    sent = write(ends[1], "x", 1) == 1;
 }
 
 int main(void) {
@@ -57,11 +58,46 @@ A weak link keeps Springtrap out of programs that never use it.
   input and reads through newline or the supplied length. `/dev/ttyS0`
   supports output and reads as EOF. `/dev/null` discards writes.
 - Negative lengths, invalid buffers, exhausted rings and unsupported
-  operations return -1. There is no blocking retry. The ICMP ping
-  command on `/net/icmp/ctl` requires a native thread.
+  operations return -1. There is no blocking retry.
+- Inside a Spring, libc `sleep(ms)` uses the same scheduler timer as
+  `st_sleep(ms)`. The duration is in milliseconds. `sleep(0)` yields.
+  A sleeping Spring consumes no uring slot. Outside a Spring, libc
+  continues to use the native sleep syscall.
 - Calls such as `print` that use `write` can now suspend and resume on
   another worker. Avoid holding native locks across these calls. Pin
   the Spring when working with thread-owned resources.
+
+## ICMP echo
+
+Open one `/net/icmp/ctl` file per concurrent ping. In a Spring both
+calls below use the worker's managed rings. Other Springs can run while
+the kernel waits for ARP resolution or an echo reply.
+
+```c
+static void ping(void* unused) {
+    (void)unused;
+    int fd = open("/net/icmp/ctl");
+    if (fd < 0) return;
+    const char command[] = "ping 10.0.2.2";
+    char reply[64];
+    if (write(fd, command, sizeof(command) - 1) == sizeof(command) - 1) {
+        int n = read(fd, reply, sizeof(reply));
+        if (n > 0) write(1, reply, n);
+    }
+    close(fd);
+}
+```
+
+The command accepts a dotted IPv4 address. A completed write returns the
+command length. Read the same open file for the reply line or `no reply`.
+The probe has a 1500 ms budget including ARP. A fresh open reads as empty.
+Aliases created by `dup2` or `fork` share the last result. A second write
+while a probe is pending on that open file returns -1.
+
+For a shorter deadline use `st_write_timeout`. An operation timeout,
+ring cancellation or owner exit unregisters the probe and preserves
+the previous result. A wait timeout on a manual ring keeps the request
+active. The kernel matches replies by peer, echo identifier and sequence.
 
 ## Explicit transfers
 
@@ -88,8 +124,7 @@ already in flight to reach the device. Check application state before
 retrying a write. Deadlines use 10 ms PIT ticks. Dispatch, device polling
 and other callbacks affect the observed delay.
 
-The libc `sleep` call still blocks a worker. Use `st_sleep` for
-cooperative timers. A CPU-bound callback must still yield.
+A CPU-bound callback must still yield to let other Springs run.
 
 ## Application-owned rings
 
@@ -156,7 +191,11 @@ progress under continuous yields, pipe writes across descriptor reuse,
 reader exit, operation and wait timeouts, ring exhaustion, fork, process
 teardown and files on the root and FAT32 volumes. In the load test 128
 pairs of Springs alternate eight rounds of ordinary libc transfers with
-eight rounds of timed operations on the same pipes.
+eight rounds of timed operations on the same pipes. At the same time
+16 Springs each run eight timer and gateway ping cycles. The single-worker
+case checks a successful gateway ping while another open waits for an
+unanswered ARP request on QEMU's private subnet. The suite also checks
+timeout recovery, ring compaction and cancellation on process exit.
 The host checks both filesystems after each run. The network test checks
 TCP and UDP against loopback peers. The console test sends keystrokes
 after a sibling Spring prints a prompt. The slow disk test expires a

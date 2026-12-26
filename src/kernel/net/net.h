@@ -1,6 +1,8 @@
 #ifndef NET_H
 #define NET_H
 
+#include "../stddef.h"
+
 // Network stack for Entire (IPv4 over Ethernet on the Intel e1000).
 // IP addresses are stored in host byte order (e.g. 10.0.2.15 = 0x0A00020F);
 // port numbers likewise. Wire conversions happen in the framing code.
@@ -11,8 +13,6 @@
 
 #define ARP_TABLE_SIZE 16
 #define ARP_CACHE_TTL 30           // seconds
-
-#define ICMP_SLOTS   1
 
 #define TCP_RX_SIZE 8192
 
@@ -122,6 +122,18 @@ int  tcp_rd_ready(int id);          // 1 if a read would not block / EOF reached
 void* tcp_sleep_obj(int id);        // stable address used for sleep_on_io/wake
 
 // -------- ICMP ------------------------------------------------------------
-int  icmp_ping(unsigned int ip, unsigned int timeout_ms); // returns ttl or -1
+// Keep a probe at a stable address until completion or cancellation.
+// The caller holds the scheduler lock for start, poll and cancel.
+struct icmp_probe {
+    struct icmp_probe* next;
+    uint64_t deadline, retry;
+    unsigned ip, token, ttl;
+    int sent;
+};
+
+void icmp_start(struct icmp_probe* probe, unsigned ip, unsigned timeout_ms);
+int icmp_poll(struct icmp_probe* probe); // positive TTL, zero pending, -1 no reply
+void icmp_cancel(struct icmp_probe* probe);
+int icmp_ping(unsigned int ip, unsigned int timeout_ms); // native blocking call
 
 #endif

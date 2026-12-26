@@ -224,12 +224,120 @@ static void fork_parked(void) {
     print("IO_FORK_OK\n");
 }
 
+static uint64_t now(void) {
+    return raw_syscall0(SYS_MONOTONIC_MS);
+}
+
+static int woke;
+static void sleeper(void* arg) {
+    (void)arg;
+    uint64_t start = now();
+    sleep(31);
+    CHECK(now() >= start + 31 && woke == 1);
+    uint64_t yields = stats().yields;
+    sleep(0);
+    CHECK(stats().yields == yields + 1);
+    woke = 2;
+}
+
+static void witness(void* arg) {
+    (void)arg;
+    CHECK(!woke && stats().sleeping == 1);
+    woke = 1;
+}
+
+#define PING_CTL "/net/icmp/ctl"
+static const char gateway[] = "ping 10.0.2.2\n";
+// An unused on-link address in QEMU's private subnet never answers ARP.
+static const char silent[] = "ping 10.0.2.254";
+static int quiet_fd, reply_fd, sibling_done;
+
+static void ping_gateway(int fd) {
+    CHECK(write(fd, gateway, sizeof(gateway) - 1) == sizeof(gateway) - 1);
+}
+
+static void check_reply(int fd) {
+    char buf[64];
+    const char prefix[] = "reply from 10.0.2.2 ttl=";
+    int n = read(fd, buf, sizeof(buf));
+    CHECK(n > (int)sizeof(prefix) && !memcmp(buf, prefix, sizeof(prefix) - 1));
+    CHECK(buf[n-1] == '\n');
+}
+
+static void missing_peer(void* arg) {
+    (void)arg;
+    uint64_t start = now();
+    CHECK(write(quiet_fd, silent, sizeof(silent) - 1) == sizeof(silent) - 1);
+    CHECK(sibling_done && now() >= start + 1500);
+    char buf[16];
+    CHECK(read(quiet_fd, buf, sizeof(buf)) == 9 && !memcmp(buf, "no reply\n", 9));
+    // The later timeout on another open must not overwrite this result.
+    check_reply(reply_fd);
+}
+
+static void live_peer(void* arg) {
+    (void)arg;
+    CHECK(stats().io_waiting == 1);
+    sleep(30);
+    CHECK(stats().io_waiting == 1);
+    CHECK(write(quiet_fd, gateway, sizeof(gateway) - 1) == -1);
+    ping_gateway(reply_fd);
+    check_reply(reply_fd);
+    sibling_done = 1;
+}
+
+static void ping_cancel(void* arg) {
+    (void)arg;
+    int fd = open(PING_CTL);
+    char buf[64];
+    CHECK(fd >= 0 && !read(fd, buf, sizeof(buf)));
+    CHECK(write(fd, "ping 300.1.1.1", 14) == -1);
+    CHECK(write(fd, "ping 1.2", 8) == -1);
+    CHECK(st_write_timeout(fd, silent, sizeof(silent) - 1, 50) == ST_TIMEOUT);
+    CHECK(!read(fd, buf, sizeof(buf)));
+    ping_gateway(fd);
+    // Compact the SQ before cancelling a live command. No queue address
+    // can be kept as a back-pointer by the network receive path.
+    CHECK(!st_pin());
+    int ring = uring_create(2);
+    struct uring_sqe get = {.op = URING_OP_READ, .fd = fd, .buf = buf, .len = sizeof(buf)};
+    struct uring_sqe put = {.op = URING_OP_WRITE, .fd = fd, .buf = (void*)silent,
+                            .len = sizeof(silent) - 1};
+    struct uring_cqe cqe;
+    CHECK(ring >= 0 && !uring_submit(ring, &get) && !uring_submit(ring, &put));
+    CHECK(uring_wait(ring, &cqe, 1, 1000) == 1 && cqe.op == URING_OP_READ && cqe.res > 0);
+    CHECK(!uring_wait(ring, &cqe, 1, 40));
+    CHECK(!uring_free(ring) && !st_unpin());
+    check_reply(fd);
+    ping_gateway(fd);
+    check_reply(fd);
+    CHECK(!close(fd));
+}
+
+static void sleep_and_ping(void) {
+    uint64_t start = now();
+    sleep(10);
+    CHECK(now() >= start + 10);
+    CHECK(st_spawn(sleeper, NULL) && st_spawn(witness, NULL) && !st_run());
+    CHECK(woke == 2 && !stats().sleeping);
+    print("IO_SLEEP_OK\n");
+
+    quiet_fd = open(PING_CTL);
+    reply_fd = open(PING_CTL);
+    CHECK(quiet_fd >= 0 && reply_fd >= 0);
+    CHECK(st_spawn(missing_peer, NULL) && st_spawn(live_peer, NULL) && !st_run());
+    CHECK(!close(quiet_fd) && !close(reply_fd));
+    CHECK(st_spawn(ping_cancel, NULL) && !st_run() && !stats().io_waiting);
+    print("IO_PING_OK\n");
+}
+
 static void serial_tests(void) {
     one();
     CHECK(st_spawn(wait_raw, NULL) && st_spawn(supply_raw, NULL) && !st_run());
     print("IO_RAW_OK\n");
     CHECK(st_spawn(deadlines, NULL) && !st_run() && stats().io_timeouts == 5);
     print("IO_TIMEOUT_OK\n");
+    sleep_and_ping();
     for (unsigned i = 0; i < sizeof(payload); i++) payload[i] = i * 139 + 73;
     libc_tests();
     CHECK(st_spawn(files, "/stio.bin") && st_spawn(files, "/fat32/stio.bin"));
@@ -284,6 +392,22 @@ static void producer(void* arg) {
     }
 }
 
+enum { PING_CLIENTS = 16, PING_ROUNDS = 8 };
+
+static void probe_load(void* arg) {
+    int fd = open(PING_CTL);
+    CHECK(fd >= 0);
+    for (unsigned i = 0; i < PING_ROUNDS; i++) {
+        unsigned delay = (i + (uintptr_t)arg) % 4;
+        uint64_t start = now();
+        sleep(delay);
+        CHECK(now() >= start + delay);
+        ping_gateway(fd);
+        check_reply(fd);
+    }
+    CHECK(!close(fd));
+}
+
 static void load(void) {
     CHECK(!st_init(ST_AUTO));
     for (unsigned i = 0; i < CHANNELS; i++) CHECK(!pipe(channels[i]));
@@ -294,11 +418,12 @@ static void load(void) {
     // More pending reads than one ring holds. Reverse completion order
     // and force multiple batches while consumers keep resubmitting.
     for (uintptr_t i = 0; i < CHANNELS; i++) CHECK(st_spawn(consumer, (void*)i));
+    for (uintptr_t i = 0; i < PING_CLIENTS; i++) CHECK(st_spawn(probe_load, (void*)i));
     for (uintptr_t i = CHANNELS; i; i--) CHECK(st_spawn(producer, (void*)(i - 1)));
     CHECK(!st_run());
     struct st_stats s = stats();
-    CHECK(!s.live && !s.io_waiting && !s.retired && !s.io_timeouts);
-    CHECK(s.io_completed == 2 * (cpus + CHANNELS * ROUNDS));
+    CHECK(!s.live && !s.sleeping && !s.io_waiting && !s.retired && !s.io_timeouts);
+    CHECK(s.io_completed == 2 * (cpus + CHANNELS * ROUNDS + PING_CLIENTS * PING_ROUNDS));
     if (cpus == 1) CHECK(s.io_peak >= CHANNELS);
     for (unsigned i = 0; i < CHANNELS; i++)
         CHECK(!close(channels[i][0]) && !close(channels[i][1]));
@@ -316,15 +441,28 @@ static void pending(void* arg) {
     exit(1);
 }
 
+static int shared_ping;
+
 static void announce(void* arg) {
     int fd = (uintptr_t)arg;
     while (stats().io_waiting != 64) CHECK(!st_yield());
+    // Leave the inherited control file busy while the parent kills us.
+    CHECK(!st_pin());
+    int ring = uring_create(1);
+    struct uring_sqe sqe = {.op = URING_OP_WRITE, .fd = shared_ping,
+                            .buf = (void*)silent, .len = sizeof(silent) - 1};
+    struct uring_cqe cqe;
+    CHECK(ring >= 0 && !uring_submit(ring, &sqe));
+    CHECK(!uring_wait(ring, &cqe, 1, 50));
     CHECK(write(fd, "!", 1) == 1);
+    sleep(60000);
+    exit(1);
 }
 
 static void cleanup(void) {
     int ready[2];
-    CHECK(!pipe(ready) && !pipe(ends));
+    shared_ping = open(PING_CTL);
+    CHECK(shared_ping >= 0 && !pipe(ready) && !pipe(ends));
     int pid = fork();
     CHECK(pid >= 0);
     if (!pid) {
@@ -336,7 +474,11 @@ static void cleanup(void) {
     char byte;
     CHECK(!close(ends[0]) && !close(ready[1]));
     CHECK(read(ready[0], &byte, 1) == 1 && byte == '!');
+    CHECK(write(shared_ping, gateway, sizeof(gateway) - 1) == -1);
     CHECK(!kill(pid, 9) && wait(pid) == 137 && write(ends[1], "?", 1) < 0);
+    ping_gateway(shared_ping);
+    check_reply(shared_ping);
+    CHECK(!close(shared_ping));
     CHECK(!close(ready[0]) && !close(ends[1]));
     int ids[URING_MAX_RINGS];
     for (int i = 0; i < URING_MAX_RINGS; i++) CHECK((ids[i] = uring_create(1)) >= 0);

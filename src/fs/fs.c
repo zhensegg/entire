@@ -439,7 +439,7 @@ int fs_open(const char* path) {
         return -1;
     }
     if (driver->bind_file) {
-        int key = driver->bind_file(file->path, &file->internal_data);
+        int key = driver->bind_file(file->path, &file->internal_data, &file->driver);
         if (key < 0) {
             take_fd(current_task->files, fd);
             irq_restore(irq_flags);
@@ -513,9 +513,15 @@ int fs_try_io(struct fs_file* file, const struct task* owner, int writing,
         if (n > 0) file->offset += n;
         return n;
     }
-    if (stream && writing && file->driver->write_state)
+    // Cancellable control operations also need a token for raw SQEs.
+    if (writing && file->driver->write_state && (stream || file->driver->cancel_write))
         return file->driver->write_state(file->internal_data, buf, size, 0, progress);
     return writing ? write_file(file, buf, size, 1) : read_file(file, buf, size, 1);
+}
+
+void fs_cancel_write(struct fs_file* file, unsigned token) {
+    if (token && file->driver->cancel_write)
+        file->driver->cancel_write(file->internal_data, token);
 }
 
 int fs_disk_read_file(struct fs_file* file, char* buf, size_t size) {
