@@ -498,6 +498,12 @@ static int transfer(int op, int fd, void* buffer, unsigned size, unsigned ms) {
     return await_io(s, ring);
 }
 
+int st_libc_io(int op, int fd, void* buffer, int size, int* result) {
+    if (!current()) return 0;
+    *result = size < 0 ? -1 : transfer(op | URING_F_STREAM, fd, buffer, size, 0);
+    return 1;
+}
+
 int st_read(int fd, void* buffer, unsigned size) {
     return transfer(URING_OP_READ, fd, buffer, size, 0);
 }

@@ -459,8 +459,12 @@ int fs_open(const char* path) {
     return fd;
 }
 
+int fs_file_allows(const struct fs_file* file, int writing) {
+    return file && file->mode != (writing ? 1 : 2);
+}
+
 static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
-    if (!file || file->mode == 2) return -1;
+    if (!fs_file_allows(file, 0)) return -1;
     if (file->driver->read_state)
         return file->driver->read_state(file->internal_data, buf, size, !try_only);
     if (try_only ? !file->driver->try_read : !file->driver->read) return -1;
@@ -473,9 +477,9 @@ static int read_file(struct fs_file* file, char* buf, size_t size, int try_only)
 }
 
 static int write_file(struct fs_file* file, const char* data, size_t size, int try_only) {
-    if (!file || file->mode == 1) return -1;
+    if (!fs_file_allows(file, 1)) return -1;
     if (file->driver->write_state)
-        return file->driver->write_state(file->internal_data, data, size, !try_only);
+        return file->driver->write_state(file->internal_data, data, size, !try_only, NULL);
     if (try_only ? !file->driver->try_write : !file->driver->write) return -1;
 
     int bytes = try_only
@@ -501,12 +505,17 @@ int fs_write(int fd, const char* data, size_t size) {
     return bytes;
 }
 
-int fs_try_read_file(struct fs_file* file, char* buf, size_t size) {
-    return read_file(file, buf, size, 1);
-}
-
-int fs_try_write_file(struct fs_file* file, const char* data, size_t size) {
-    return write_file(file, data, size, 1);
+int fs_try_io(struct fs_file* file, const struct task* owner, int writing,
+              char* buf, unsigned size, unsigned* progress, int stream) {
+    if (!fs_file_allows(file, writing)) return -1;
+    if (file->driver->poll_device) {
+        int n = file->driver->poll_device(file->path, owner, writing, buf, size, progress);
+        if (n > 0) file->offset += n;
+        return n;
+    }
+    if (stream && writing && file->driver->write_state)
+        return file->driver->write_state(file->internal_data, buf, size, 0, progress);
+    return writing ? write_file(file, buf, size, 1) : read_file(file, buf, size, 1);
 }
 
 int fs_disk_read_file(struct fs_file* file, char* buf, size_t size) {

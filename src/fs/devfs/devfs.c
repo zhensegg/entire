@@ -57,6 +57,47 @@ static int devfs_write(const char* path, const char* data, size_t size, unsigned
     return -1;
 }
 
+// Called with the scheduler lock held and the owner's mappings active.
+// Never wait for input, a busy UART or the console lock here.
+static int poll_device(const char* path, const struct task* owner, int writing,
+                       char* buf, unsigned size, unsigned* progress) {
+    if (!strcmp(path, "null")) return writing ? (int)size : 0;
+    unsigned pos = *progress;
+    unsigned n = size - pos;
+    if (n > 128) n = 128;
+    if (!strcmp(path, "ttyS0")) {
+        if (!writing) return 0;
+        while (n-- && serial_try_putc(buf[pos])) pos++;
+    } else if (strcmp(path, "tty0")) {
+        return -1;
+    } else if (!writing) {
+        if (owner->signal || !task_console_can_read_for(owner))
+            return pos ? (int)pos : -1;
+        while (n-- && keyboard_has_char()) {
+            char c = keyboard_getchar_nb();
+            buf[pos++] = c;
+            if (c == '\n') return pos;
+        }
+    } else {
+        if (!task_console_can_write_for(owner)) return pos ? (int)pos : -1;
+        char text[129];
+        memcpy(text, buf + pos, n);
+        // Keep a trailing escape sequence together across poll batches.
+        if (pos + n < size) {
+            unsigned i = n;
+            while (i && (text[i-1] == ';' || (text[i-1] >= '0' && text[i-1] <= '9'))) i--;
+            if (i && text[i-1] == '[') i--;
+            if (i > 1 && text[i-1] == '\033') n = i - 1;
+        }
+        text[n] = 0;
+        if (!vga_try_print(text)) return FS_IO_WOULD_BLOCK;
+        if (strlen(text) < n) return size;
+        pos += n;
+    }
+    *progress = pos;
+    return pos == size ? (int)pos : FS_IO_WOULD_BLOCK;
+}
+
 static int devfs_create_file(const char* path) {
     (void)path;
     return -1;
@@ -101,6 +142,7 @@ struct fs_driver devfs_driver = {
     .open = devfs_open,
     .read = devfs_read,
     .write = devfs_write,
+    .poll_device = poll_device,
     .create_file = devfs_create_file,
     .create_dir = devfs_create_dir,
     .delete_file = devfs_delete_file,

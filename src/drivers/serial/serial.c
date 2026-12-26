@@ -13,9 +13,14 @@ void serial_init(void) {
     outb(COM1 + 4, 0x0B); // DTR + RTS + OUT2
 }
 
-void serial_putc(char c) {
-    while (!(inb(COM1 + 5) & 0x20));
+int serial_try_putc(char c) {
+    if (!(inb(COM1 + 5) & 0x20)) return 0;
     outb(COM1, c);
+    return 1;
+}
+
+void serial_putc(char c) {
+    while (!serial_try_putc(c)) {}
 }
 
 void serial_write(const char* str) {

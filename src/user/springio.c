@@ -28,7 +28,7 @@ static void read_first(void* arg) {
     char byte = 0;
     CHECK(!stage && !st_worker_id());
     stage = 1;
-    CHECK(st_read_timeout(ends[0], &byte, 1, 2000) == 1);
+    CHECK(read(ends[0], &byte, 1) == 1);
     CHECK(byte == 'a' && stage == 2 && !st_worker_id());
     stage = 3;
 }
@@ -38,7 +38,7 @@ static void produce(void* arg) {
     CHECK(stage == 1 && stats().io_waiting == 1);
     CHECK(!st_sleep(20));
     stage = 2;
-    CHECK(st_write(ends[1], "a", 1) == 1);
+    CHECK(write(ends[1], "a", 1) == 1);
 }
 
 static void busy(void* arg) {
@@ -105,6 +105,7 @@ static void deadlines(void* arg) {
     int ids[URING_MAX_RINGS];
     for (int i = 0; i < URING_MAX_RINGS; i++) CHECK((ids[i] = uring_create(1)) == i);
     CHECK(st_write(ends[1], "x", 1) == -1);
+    CHECK(write(ends[1], "x", 1) == -1 && read(ends[0], &byte, 1) == -1);
     CHECK(!uring_free(ids[URING_MAX_RINGS - 1]));
     CHECK(st_write(ends[1], "d", 1) == 1 && st_read(ends[0], &byte, 1) == 1 && byte == 'd');
     for (int i = 0; i < URING_MAX_RINGS - 1; i++) CHECK(!uring_free(ids[i]));
@@ -112,15 +113,84 @@ static void deadlines(void* arg) {
 }
 
 static char payload[65549];
+static int big[2], partial;
+
+static void large_writer(void* arg) {
+    (void)arg;
+    int n = write(big[1], payload, sizeof(payload));
+    CHECK(partial ? (n == 4096 || n == 4097) : n == (int)sizeof(payload));
+}
+
+static void drain(void* arg) {
+    (void)arg;
+    CHECK(stats().io_waiting == 1);
+    // Replacing the descriptor must not redirect the rest of the write.
+    int sink = open("/dev/null");
+    CHECK(sink >= 0 && dup2(sink, big[1]) == big[1] && !close(sink));
+    char chunk[703];
+    if (!partial) {
+        unsigned pos = 0;
+        int n;
+        while ((n = read(big[0], chunk, sizeof(chunk))) > 0) {
+            CHECK(pos + n <= sizeof(payload) && !memcmp(chunk, payload + pos, n));
+            pos += n;
+        }
+        CHECK(!n && pos == sizeof(payload));
+    } else {
+        // One byte of space can be refilled before close races the poller.
+        CHECK(read(big[0], chunk, 1) == 1 && chunk[0] == payload[0]);
+    }
+    CHECK(!close(big[0]) && !close(big[1]));
+}
+
+static void libc_errors(void* arg) {
+    (void)arg;
+    int pair[2];
+    char c = 0;
+    CHECK(!pipe(pair));
+    CHECK(read(-1, &c, 1) == -1 && write(-1, &c, 1) == -1);
+    CHECK(read(pair[0], &c, -1) == -1 && write(pair[1], &c, -1) == -1);
+    CHECK(read(pair[0], NULL, 1) == -1 && write(pair[1], NULL, 1) == -1);
+    CHECK(!read(pair[0], &c, 0) && !write(pair[1], &c, 0));
+    CHECK(read(pair[0], NULL, 0) == -1 && write(pair[1], NULL, 0) == -1);
+    // Explicit transfers retain the single-attempt short write contract.
+    CHECK(st_write(pair[1], payload, sizeof(payload)) == 4096);
+    CHECK(read(pair[1], &c, 0) == -1 && write(pair[0], &c, 0) == -1);
+    CHECK(!close(pair[0]) && write(pair[1], &c, 1) == -1 && !close(pair[1]));
+    int sink = open("/dev/null");
+    CHECK(sink >= 0 && !read(sink, &c, 1) && write(sink, &c, 1) == 1 && !close(sink));
+    print("IO_LIBC_OK\n");
+}
+
+static int native(void* arg) {
+    (void)arg;
+    char c;
+    int fd = open("/dev/null");
+    return fd >= 0 && !read(fd, &c, 1) && write(fd, "x", 1) == 1 && !close(fd);
+}
+
+static void libc_tests(void) {
+    uint64_t before = stats().io_completed;
+    int tid = thread_create(native, NULL), status;
+    CHECK(tid > 0 && native(NULL) && !thread_join(tid, &status) && status == 1);
+    CHECK(stats().io_completed == before);
+    CHECK(st_spawn(libc_errors, NULL) && !st_run());
+    for (partial = 0; partial <= 1; partial++) {
+        CHECK(!pipe(big));
+        CHECK(st_spawn(large_writer, NULL) && st_spawn(drain, NULL));
+        CHECK(!st_run() && !stats().io_waiting);
+    }
+}
+
 static void files(void* arg) {
     const char* path = arg;
     char data[sizeof(payload)];
     CHECK(!create_file(path));
     int fd = open(path);
-    CHECK(fd >= 0 && st_write(fd, payload, sizeof(payload)) == (int)sizeof(payload));
+    CHECK(fd >= 0 && write(fd, payload, sizeof(payload)) == (int)sizeof(payload));
     CHECK(!close(fd));
     fd = open(path);
-    CHECK(fd >= 0 && st_read(fd, data, sizeof(data)) == (int)sizeof(data));
+    CHECK(fd >= 0 && read(fd, data, sizeof(data)) == (int)sizeof(data));
     CHECK(!memcmp(data, payload, sizeof(data)) && !close(fd) && !unlink(path));
 }
 
@@ -161,12 +231,14 @@ static void serial_tests(void) {
     CHECK(st_spawn(deadlines, NULL) && !st_run() && stats().io_timeouts == 5);
     print("IO_TIMEOUT_OK\n");
     for (unsigned i = 0; i < sizeof(payload); i++) payload[i] = i * 139 + 73;
+    libc_tests();
     CHECK(st_spawn(files, "/stio.bin") && st_spawn(files, "/fat32/stio.bin"));
     CHECK(!st_run() && !st_shutdown());
     print("IO_FILES_OK\n");
 }
 
-enum { CHANNELS = 128, ROUNDS = 8 };
+// Mix eight ordinary rounds with eight deadline rounds on the same rings.
+enum { CHANNELS = 128, ROUNDS = 16 };
 static int channels[CHANNELS][2];
 static unsigned cpus;
 static _Atomic unsigned arrived;
@@ -184,8 +256,8 @@ static void worker(void* arg) {
     // Every native owner needs a ring. The barrier also checks that no
     // worker blocks in a wait while other owners are becoming runnable.
     unsigned data = 0;
-    CHECK(st_write(channels[id][1], &id, sizeof(id)) == sizeof(id));
-    CHECK(st_read(channels[id][0], &data, sizeof(data)) == sizeof(data));
+    CHECK(write(channels[id][1], (const char*)&id, sizeof(id)) == sizeof(id));
+    CHECK(read(channels[id][0], (char*)&data, sizeof(data)) == sizeof(data));
     CHECK(id == data && (unsigned)st_worker_id() == id && !st_unpin());
 }
 
@@ -194,7 +266,9 @@ static void consumer(void* arg) {
     st_id id = st_current();
     for (unsigned n = 0; n < ROUNDS; n++) {
         unsigned data = 0;
-        CHECK(st_read_timeout(channels[i][0], &data, sizeof(data), 10000) == sizeof(data));
+        int nread = n % 2 ? st_read_timeout(channels[i][0], &data, sizeof(data), 10000)
+                          : read(channels[i][0], (char*)&data, sizeof(data));
+        CHECK(nread == sizeof(data));
         CHECK(data == ((n + 1) << 16 | i) && st_current() == id);
     }
 }
@@ -203,7 +277,9 @@ static void producer(void* arg) {
     unsigned i = (uintptr_t)arg;
     for (unsigned n = 0; n < ROUNDS; n++) {
         unsigned data = (n + 1) << 16 | i;
-        CHECK(st_write_timeout(channels[i][1], &data, sizeof(data), 10000) == sizeof(data));
+        int sent = n % 2 ? st_write_timeout(channels[i][1], &data, sizeof(data), 10000)
+                         : write(channels[i][1], (const char*)&data, sizeof(data));
+        CHECK(sent == sizeof(data));
         if (!(n % 3)) CHECK(!st_yield());
     }
 }
@@ -236,7 +312,7 @@ static void load(void) {
 static void pending(void* arg) {
     (void)arg;
     char byte;
-    st_read(ends[0], &byte, 1);
+    read(ends[0], &byte, 1);
     exit(1);
 }
 

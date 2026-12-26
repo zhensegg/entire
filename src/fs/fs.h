@@ -9,6 +9,7 @@
 #define FS_PATH_MAX 256
 
 struct fs_file;
+struct task;
 
 // Owned by a process, shared by all its native threads.
 struct fs_context {
@@ -48,7 +49,10 @@ struct fs_driver {
     int (*stat)(const char* path, struct fs_stat* st);
     int (*close)(unsigned int offset, void* internal_data, int mode);
     int (*read_state)(void* state, char* buf, size_t size, int blocking);
-    int (*write_state)(void* state, const char* data, size_t size, int blocking);
+    int (*write_state)(void* state, const char* data, size_t size, int blocking,
+                       unsigned* progress);
+    int (*poll_device)(const char* path, const struct task* owner, int writing,
+                       char* buf, unsigned size, unsigned* progress);
     int (*try_read)(const char* path, char* buf, size_t size, unsigned int offset);
     int (*try_write)(const char* path, const char* data, size_t size, unsigned int offset);
 };
@@ -100,7 +104,8 @@ void fs_unlock_disk(void);
 int fs_file_is_disk(const struct fs_file* file);
 int fs_disk_read_file(struct fs_file* file, char* buf, size_t size);
 int fs_disk_write_file(struct fs_file* file, const char* buf, size_t size);
-int fs_try_read_file(struct fs_file* file, char* buf, size_t size);
-int fs_try_write_file(struct fs_file* file, const char* data, size_t size);
+int fs_file_allows(const struct fs_file* file, int writing);
+int fs_try_io(struct fs_file* file, const struct task* owner, int writing,
+              char* buf, unsigned size, unsigned* progress, int stream);
 
 #endif

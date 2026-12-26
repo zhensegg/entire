@@ -1,7 +1,13 @@
 #include "syscalls.h"
 #include "syscall_raw.h"
 
+// Keep native programs independent of the runtime. Only a running Spring
+// handles the call, including errors such as a full ring pool.
+extern int st_libc_io(int, int, void*, int, int*) __attribute__((weak));
+
 int write(int fd, const char* data, int size) {
+    int result;
+    if (st_libc_io && st_libc_io(URING_OP_WRITE, fd, (void*)data, size, &result)) return result;
     return raw_syscall3(7, fd, (uintptr_t)data, size);
 }
 
@@ -16,6 +22,8 @@ void exit(int status) {
 }
 
 int read(int fd, char* buf, int count) {
+    int result;
+    if (st_libc_io && st_libc_io(URING_OP_READ, fd, buf, count, &result)) return result;
     return raw_syscall3(3, fd, (uintptr_t)buf, count);
 }
 

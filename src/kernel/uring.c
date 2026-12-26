@@ -15,6 +15,8 @@ struct uring_req {
     struct fs_file* file; // NULL once the request completes.
     int result;
     int running;
+    unsigned progress;
+    int stream;
     uint64_t deadline;
 };
 
@@ -98,12 +100,15 @@ int sys_uring_create(unsigned int entries) {
 int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg, unsigned timeout_ms) {
     struct uring* ring = owned_ring(ring_id);
     if (!ring || ring->count >= ring->capacity) return -1;
+    int stream = op & URING_F_STREAM;
+    op &= ~URING_F_STREAM;
     if (op != URING_OP_READ && op != URING_OP_WRITE) return -1;
-    if (len > 0x7fffffff || (len && !validate_user_buffer(user_buf, len, op == URING_OP_READ))) return -1;
+    if (len > 0x7fffffff || ((len || stream) && !validate_user_buffer(user_buf, len, op == URING_OP_READ))) return -1;
 
     unsigned int flags = irq_save();
     struct fs_file* file = fs_retain_file(fd);
-    if (!file) {
+    if (!file || (stream && !fs_file_allows(file, op == URING_OP_WRITE))) {
+        if (file) fs_release_file(file);
         irq_restore(flags);
         return -1;
     }
@@ -112,6 +117,8 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     req->sqe = (struct uring_sqe){ .op = op, .fd = fd, .buf = user_buf, .len = len, .uarg = uarg };
     req->file = file;
     req->running = 0;
+    req->progress = 0;
+    req->stream = stream;
     req->deadline = timeout_ms ? get_ticks64() +
         ((uint64_t)timeout_ms * PIT_TICKS_PER_SECOND + 999) / 1000 : 0;
     irq_restore(flags);
@@ -179,7 +186,7 @@ static int expire_request(struct uring* ring, struct uring_req* req) {
     return 1;
 }
 
-static void run_request(struct uring_req* req) {
+static void run_request(struct uring_req* req, const struct task* owner) {
     if (!req->file) return;
 
     const struct uring_sqe* sqe = &req->sqe;
@@ -188,10 +195,9 @@ static void run_request(struct uring_req* req) {
         if (!validate_user_buffer(sqe->buf, sqe->len, sqe->op == URING_OP_READ) ||
             (sqe->op == URING_OP_READ && !prepare_user_write(sqe->buf, sqe->len))) {
             result = -1;
-        } else if (sqe->op == URING_OP_READ) {
-            result = fs_try_read_file(req->file, sqe->buf, sqe->len);
         } else {
-            result = fs_try_write_file(req->file, sqe->buf, sqe->len);
+            result = fs_try_io(req->file, owner, sqe->op == URING_OP_WRITE,
+                               sqe->buf, sqe->len, &req->progress, req->stream);
         }
     }
     if (result == FS_IO_WOULD_BLOCK) return;
@@ -217,7 +223,7 @@ void uring_poll(void) {
                 uintptr_t saved_cr3;
                 asm volatile("mov %%cr3, %0" : "=r"(saved_cr3));
                 asm volatile("mov %0, %%cr3" :: "r"(pmm_physical(ring->owner->page_dir)) : "memory");
-                run_request(&ring->queue[j]);
+                run_request(req, ring->owner);
                 if (!ring->queue[j].file) completion(ring);
                 asm volatile("mov %0, %%cr3" :: "r"(saved_cr3) : "memory");
             }
@@ -386,7 +392,7 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
         struct uring_req* req = &ring->queue[i];
         if (!req->file && copied < max) {
             cqes[copied++] = (struct uring_cqe){
-                .op = req->sqe.op, .fd = req->sqe.fd, .res = req->result, .uarg = req->sqe.uarg
+                .op = req->sqe.op | req->stream, .fd = req->sqe.fd, .res = req->result, .uarg = req->sqe.uarg
             };
         } else {
             ring->queue[remaining++] = *req;

@@ -35,12 +35,15 @@ static int read_pipe(void* state, char* buf, size_t size, int blocking) {
     return count;
 }
 
-static int write_pipe(void* state, const char* data, size_t size, int blocking) {
+static int write_pipe(void* state, const char* data, size_t size, int blocking,
+                      unsigned* progress) {
     pipe_t* p = state;
     if (!p) return -1;
     if (!size) return 0;
 
-    unsigned int written = 0;
+    // A suspended stream write resumes on the same pipe. Keep the original
+    // length for the atomicity decision, even for the final small tail.
+    unsigned int written = progress ? *progress : 0;
     unsigned int required = size <= PIPE_BUF_SIZE ? size : 1;
     while (written < size) {
         unsigned int flags = irq_save();
@@ -52,7 +55,10 @@ static int write_pipe(void* state, const char* data, size_t size, int blocking) 
         if (space < required) {
             if (blocking) sleep_on_io(p);
             irq_restore(flags);
-            if (!blocking) return written ? (int)written : FS_IO_WOULD_BLOCK;
+            if (!blocking) {
+                if (progress) *progress = written;
+                return !progress && written ? (int)written : FS_IO_WOULD_BLOCK;
+            }
             continue;
         }
 

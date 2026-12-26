@@ -1,5 +1,28 @@
 #include "../../lib/lib.h"
 #include "../../lib/process.h"
+#include "entire/springtrap.h"
+
+static int input_ok;
+
+static void spring_input(void* arg) {
+    int tty = *(int*)arg;
+    char line[8];
+    int n = read(tty, line, sizeof(line));
+    input_ok = n == 2 && line[0] == 's' && line[1] == '\n';
+}
+
+static void spring_ready(void* arg) {
+    struct st_stats stats;
+    int tty = *(int*)arg;
+    if (st_stats(&stats) || stats.io_waiting != 1 || write(tty, ">", 1) != 1) exit(1);
+    print("TTYTEST_SPRING_READY\n");
+}
+
+static void denied(void* arg) {
+    char c;
+    input_ok = read(*(int*)arg, &c, 1) == -1;
+}
+
 
 static int has_state(int pid, process_state_t state) {
     struct process_info tasks[32];
@@ -74,7 +97,9 @@ int main(void) {
     if (background == 0) {
         int tty = open("/dev/tty0");
         char byte;
-        exit(tty >= 0 && read(tty, &byte, 1) < 0 ? 0 : 1);
+        if (tty < 0 || read(tty, &byte, 1) >= 0 || st_init(1) ||
+            !st_spawn(denied, &tty) || st_run() || st_shutdown()) exit(1);
+        exit(input_ok ? 0 : 1);
     }
     if (background < 0 || !await_state(background, TASK_ZOMBIE) || wait(background) != 0) {
         print("TTYTEST_FAIL background process could read console input\n");
@@ -116,6 +141,11 @@ int main(void) {
         !has_state(background, TASK_SLEEPING) || kill(background, 9) < 0 ||
         wait(background) != 137) {
         print("TTYTEST_FAIL idle console interrupted a background job\n");
+        return 1;
+    }
+    if (st_init(1) || !st_spawn(spring_input, &tty) || !st_spawn(spring_ready, &tty) ||
+        st_run() || !input_ok || st_shutdown()) {
+        print("TTYTEST_FAIL Spring terminal I/O\n");
         return 1;
     }
     close(tty);

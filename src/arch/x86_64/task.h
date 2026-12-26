@@ -92,6 +92,8 @@ void sleep_on_io(void* object);
 void sleep_on_io_until(void* object, unsigned deadline);
 void wakeup_tasks_waiting_for_io(void* object);
 void task_interrupt_console(void);
+int task_console_can_read_for(const struct task* task);
+int task_console_can_write_for(const struct task* task);
 int task_console_can_read(void);
 int task_console_can_write(void);
 void release_task(struct task* task);

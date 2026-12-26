@@ -180,17 +180,25 @@ static int foreground(struct task* task) {
     return 0;
 }
 
-int task_console_can_read(void) {
-    if (!current_task->process) return 1;
+int task_console_can_read_for(const struct task* task) {
+    if (!task->process) return 1;
     uintptr_t flags = irq_save();
-    int allowed = console_pid && current_task->console_session == console_pid &&
-                  ((unsigned int)current_task->process->pid == console_pid || foreground(current_task->process->task));
+    int allowed = console_pid && task->console_session == console_pid &&
+                  ((unsigned int)task->process->pid == console_pid || foreground(task->process->task));
     irq_restore(flags);
     return allowed;
 }
 
+int task_console_can_write_for(const struct task* task) {
+    return !task->process || task->console_session == console_pid;
+}
+
+int task_console_can_read(void) {
+    return task_console_can_read_for(current_task);
+}
+
 int task_console_can_write(void) {
-    return !current_task->process || current_task->console_session == console_pid;
+    return task_console_can_write_for(current_task);
 }
 
 // Called by IRQ1. Interrupt the leaves of the foreground pipeline only.

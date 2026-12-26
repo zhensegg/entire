@@ -18,6 +18,8 @@ enum {
 
 #define URING_OP_READ  0
 #define URING_OP_WRITE 1
+// Apply native read/write validation and continue large pipe writes.
+#define URING_F_STREAM 0x100
 
 struct uring_sqe {
     int op;

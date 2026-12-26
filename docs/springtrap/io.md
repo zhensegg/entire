@@ -1,7 +1,7 @@
 # Springtrap I/O
 
-Use `st_read` and `st_write` inside a Spring. Each call submits one uring
-request and suspends the caller. Other Springs on the same worker can run
+Inside a Spring, libc `read` and `write` automatically submit one uring
+request and suspend the caller. Other Springs on the same worker can run
 until the result arrives. The [runtime](../../src/lib/springtrap/runtime.c)
 owns the rings used by these calls. Applications that already manage their
 own rings can keep calling [uring_wait](#application-owned-rings).
@@ -20,12 +20,12 @@ static int ends[2], received, sent;
 static void reader(void* unused) {
     (void)unused;
     char byte;
-    received = st_read_timeout(ends[0], &byte, 1, 2000) == 1 && byte == 'x';
+    received = read(ends[0], &byte, 1) == 1 && byte == 'x';
 }
 
 static void writer(void* unused) {
     (void)unused;
-    if (!st_sleep(20)) sent = st_write(ends[1], "x", 1) == 1;
+    if (!st_sleep(20)) sent = write(ends[1], "x", 1) == 1;
 }
 
 int main(void) {
@@ -38,7 +38,32 @@ int main(void) {
 }
 ```
 
-## Transfer contract
+## Ordinary libc calls
+
+Programs need no new descriptors or setup. The libc wrappers check the
+current Spring on the calling thread. Outside a Spring, including on the
+thread that initialized an idle runtime, they use native system calls.
+A weak link keeps Springtrap out of programs that never use it.
+
+- Regular files on Ext4, Ext2 and FAT32 use the disk worker. TCP and UDP
+  data sockets, pipes and devices use nonblocking polls. Reads can return
+  short. A socket read with no data can wait indefinitely. Use
+  `st_read_timeout` for a deadline.
+- A pipe write of at most 4096 bytes waits for enough space to write the
+  whole message. Larger writes can interleave and stay pending across
+  polls on the original open file. If the last reader closes, the writer
+  gets the number already transferred, or -1 if nothing was written.
+- `/dev/tty0` checks the ring owner's session and foreground status for
+  input and reads through newline or the supplied length. `/dev/ttyS0`
+  supports output and reads as EOF. `/dev/null` discards writes.
+- Negative lengths, invalid buffers, exhausted rings and unsupported
+  operations return -1. There is no blocking retry. The ICMP ping
+  command on `/net/icmp/ctl` requires a native thread.
+- Calls such as `print` that use `write` can now suspend and resume on
+  another worker. Avoid holding native locks across these calls. Pin
+  the Spring when working with thread-owned resources.
+
+## Explicit transfers
 
 | Call | Behavior |
 | --- | --- |
@@ -63,9 +88,8 @@ already in flight to reach the device. Check application state before
 retrying a write. Deadlines use 10 ms PIT ticks. Dispatch, device polling
 and other callbacks affect the observed delay.
 
-Ordinary libc `read`, `write` and `sleep` remain synchronous. They can
-block the worker and delay completion delivery for its Springs. Use
-`st_sleep` for cooperative timers. A CPU-bound callback must still yield.
+The libc `sleep` call still blocks a worker. Use `st_sleep` for
+cooperative timers. A CPU-bound callback must still yield.
 
 ## Application-owned rings
 
@@ -122,15 +146,19 @@ with watched rings, including events that race the sleep.
 ```sh
 make BUILD_DIR=build/spring-io LOCK_ROOT=1 DISK=nvme springio-check
 make BUILD_DIR=build/spring-io LOCK_ROOT=1 DISK=ata springio-check
-make BUILD_DIR=build/spring-io LOCK_ROOT=1 DISK=nvme CPUS=7 nettests slowdisk
+make BUILD_DIR=build/spring-io LOCK_ROOT=1 DISK=nvme CPUS=7 ttytests nettests slowdisk
 ```
 
 On macOS pass the variables through the environment and run
 `./build_macos.sh springio-check`. Use `springio` with `CPUS` for a single
 guest. The [guest suite](../../src/user/springio.c) checks one-worker
-progress under continuous yields, operation and wait timeouts, ring
-exhaustion, fork, process teardown, files on the root and FAT32 volumes,
-and 128 pairs of Springs transferring tagged data in eight rounds.
+progress under continuous yields, pipe writes across descriptor reuse,
+reader exit, operation and wait timeouts, ring exhaustion, fork, process
+teardown and files on the root and FAT32 volumes. In the load test 128
+pairs of Springs alternate eight rounds of ordinary libc transfers with
+eight rounds of timed operations on the same pipes.
 The host checks both filesystems after each run. The network test checks
-TCP and UDP against loopback peers. The slow disk test throttles reads,
-expires a request and checks the old buffer after the next transfer.
+TCP and UDP against loopback peers. The console test sends keystrokes
+after a sibling Spring prints a prompt. The slow disk test expires a
+request and keeps reads throttled until another Spring runs during
+an ordinary file read. It checks both the old and new buffers.

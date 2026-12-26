@@ -152,6 +152,15 @@ static void recovery(void) {
     print("DISK_RECOVERY_OK\n");
 }
 
+// The host only restores disk speed when this sibling runs. A synchronous
+// read on the single worker would time out before it could print the marker.
+static void release_disk(void* arg) {
+    (void)arg;
+    struct st_stats stats;
+    CHECK(!st_stats(&stats) && stats.io_waiting == 1);
+    print("SPRING_DISK_DETACHED\n");
+}
+
 // Detach a running disk read, immediately reuse its ring and buffer,
 // then verify the late transfer never touches the old destination.
 static void detach(void* arg) {
@@ -159,8 +168,8 @@ static void detach(void* arg) {
     char old[sizeof(data)], fresh[sizeof(data)];
     CHECK(st_read_timeout(fds[0], old, sizeof(old), 100) == ST_TIMEOUT);
     memset(old, 0x55, sizeof(old));
-    print("SPRING_DISK_DETACHED\n");
-    CHECK(st_read_timeout(fds[1], fresh, sizeof(fresh), 7000) == sizeof(fresh));
+    CHECK(st_spawn(release_disk, NULL));
+    CHECK(read(fds[1], fresh, sizeof(fresh)) == sizeof(fresh));
     CHECK(fresh[0] == 'F' && !memcmp(fresh + 1, data + 1, sizeof(fresh) - 1));
     for (unsigned i = 0; i < sizeof(old); i++) CHECK(old[i] == 0x55);
 }

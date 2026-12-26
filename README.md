@@ -16,7 +16,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | --- | --- |
 | **Kernel and user space** | Multiboot entry into long mode, four-level paging, user-mode ELF64 execution, preemptive scheduling on up to 32 logical CPUs, and native `syscall`/`sysretq`. The shell supports pipelines and background jobs. |
 | **Storage** | Ext2, Ext4 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext4 journals data and metadata together, checks CRC32C and replays committed changes on boot. |
-| **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) suspends individual Springs while their I/O is pending. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
+| **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) routes ordinary `read()` and `write()` calls through these queues and suspends only the calling Spring. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU

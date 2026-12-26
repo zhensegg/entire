@@ -10,7 +10,7 @@ Springtrap provides two layers of concurrency for Entire x86-64.
 
 Use `st_init(ST_AUTO)` to run one worker per online CPU or `st_init(1)`
 for a single worker. [Springtrap I/O](io.md) parks the calling Spring
-during `st_read`, `st_write` and libc `uring_wait`. Other Springs on the
+during ordinary libc `read`, `write` and `uring_wait`. Other Springs on the
 worker can run until the result arrives.
 
 ## Start a worker

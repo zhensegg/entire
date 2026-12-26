@@ -217,6 +217,8 @@ def main():
                 (b"TTYTEST_FOREGROUND_READY", b"sendkey ctrl-c", 0),
                 (b"TTYTEST_IDLE_READY", b"sendkey ctrl-c", 0.25),
                 (b"TTYTEST_IDLE_READY", b"sendkey x", 0),
+                (b"TTYTEST_SPRING_READY", b"sendkey s", 0.2),
+                (b"TTYTEST_SPRING_READY", b"sendkey ret", 0),
                 (b"TTYTEST_PIPELINE_READY", b"sendkey ctrl-c", 0),
             ], {cpus.encode(): 1, b"TTYTEST_OK": 1})
             return 0
@@ -236,7 +238,7 @@ def main():
                         "[PASS] xm/unmasked-divide", "[PASS] xm/unmasked-invalid",
                         "[PASS] xm/sticky-exact", "[PASS] xm/sticky-repeat", "[PASS] xm/packed"],
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK", "SPRING_NET_OK"],
-            "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK",
+            "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK", "IO_LIBC_OK",
                          "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
             "mntests": [f"MN_CPUS_{args.cpus}_OK", "MN_MIGRATE_OK", "MN_PINS_OK",
                         "MN_JOIN_OK", "MN_PHASES_OK", "MN_LOAD_OK", "MN_STOP_OK"],

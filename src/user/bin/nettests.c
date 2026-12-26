@@ -28,7 +28,13 @@ static void reply(void* arg) {
     struct delayed_reply* test = arg;
     struct uring_cqe result;
     if (!uring_wait(test->reader, &result, 1, 200) && test->tick &&
-        st_write_timeout(test->fd, "reply", 5, 1500) == 5) test->sent = 1;
+        write(test->fd, "reply", 5) == 5) test->sent = 1;
+}
+
+static void probe(void* arg) {
+    struct delayed_reply* test = arg;
+    char c;
+    test->sent = write(test->fd, "probe", 5) == 5 && read(test->fd, &c, 1) == 1 && c == '!';
 }
 
 static int exchange(const char* proto) {
@@ -70,11 +76,13 @@ static int exchange(const char* proto) {
 
     struct uring_cqe result;
     char buf[32];
+    struct delayed_reply test = {.reader = reader, .fd = fd};
+    if (st_init(1) || !st_spawn(probe, &test) || st_run() || !test.sent) return 11;
+    test.sent = 0;
     if (!send_marker(writer, fd, "start")) return 4;
     if (submit(reader, URING_OP_READ, fd, buf, sizeof(buf)) < 0 ||
         uring_wait(reader, &result, 1, 0) != 0) return 5;
-    struct delayed_reply test = {.reader = reader, .fd = fd};
-    if (st_init(1) || !st_spawn(reply, &test) || !st_spawn(tick, &test) ||
+    if (!st_spawn(reply, &test) || !st_spawn(tick, &test) ||
         st_run() || !test.sent || st_shutdown()) return 6;
     close(fd); // The pending SQE now owns the last reference.
     if (uring_wait(reader, &result, 1, 2000) != 1 || result.res != 4 ||

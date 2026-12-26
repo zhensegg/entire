@@ -322,11 +322,11 @@ void vga_putchar(char c) {
     vga_update_cursor();
 }
 
-void vga_print(const char* str) {
+int vga_try_print(const char* str) {
     // Writers share cursor state, escape processing and the shadow buffer.
-    // Keep interrupts enabled across potentially expensive framebuffer scrolls.
+    // The uring poller cannot wait for a preempted printer.
     static int printing;
-    while (__sync_lock_test_and_set(&printing, 1)) yield();
+    if (__sync_lock_test_and_set(&printing, 1)) return 0;
     while (*str) {
         if (*str == '\033' && *(str+1) == '[') {
             str += 2;
@@ -410,6 +410,11 @@ void vga_print(const char* str) {
         vga_putchar(*str++);
     }
     __sync_lock_release(&printing);
+    return 1;
+}
+
+void vga_print(const char* str) {
+    while (!vga_try_print(str)) yield();
 }
 
 void vga_printf(const char* format, ...) {

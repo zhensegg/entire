@@ -25,8 +25,12 @@ def check_elapsed(protocol, start):
 
 def udp_exchange(sock):
     data, peer = sock.recvfrom(1024)
+    if data != b"probe":
+        raise RuntimeError("unexpected UDP probe")
+    sock.sendto(b"!", peer)
+    data, sender = sock.recvfrom(1024)
     start = time.monotonic()
-    if data != b"start":
+    if sender != peer or data != b"start":
         raise RuntimeError("unexpected UDP start")
     data, sender = sock.recvfrom(1024)
     if sender != peer or data != b"reply":
@@ -39,6 +43,9 @@ def tcp_exchange(listener):
     conn, _ = listener.accept()
     with conn:
         conn.settimeout(4)
+        if receive_exact(conn, 5) != b"probe":
+            raise RuntimeError("unexpected TCP probe")
+        conn.sendall(b"!")
         if receive_exact(conn, 5) != b"start":
             raise RuntimeError("unexpected TCP start")
         start = time.monotonic()

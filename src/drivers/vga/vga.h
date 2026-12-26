@@ -4,6 +4,7 @@
 void vga_init(void);
 void vga_clear(void);
 void vga_putchar(char c);
+int vga_try_print(const char* str);
 void vga_print(const char* str);
 void vga_printf(const char* format, ...);
 void vga_update_cursor(void);
