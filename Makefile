@@ -76,7 +76,7 @@ blocktests:
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/block.c src/drivers/block/block.c -o "$(BUILD_DIR)/tests/block"
 	"$(BUILD_DIR)/tests/block"
 
-QEMU_TESTS = springio mntests springtests threadtests nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
+QEMU_TESTS = scopetests springio mntests springtests threadtests nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.
@@ -134,7 +134,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/process_tests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/process_tests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -184,6 +184,13 @@ springio-check: $(IMAGE)
 	@set -e; for n in $(CPU_COUNTS); do \
 		echo "springio $(DISK) $$n CPU(s)"; \
 		$(PYTHON) tools/qemu-test.py springio "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $$n; \
+	done
+
+.PHONY: scope-check
+scope-check: $(IMAGE)
+	@set -e; for n in $(CPU_COUNTS); do \
+		echo "scopetests $(DISK) $$n CPU(s)"; \
+		$(PYTHON) tools/qemu-test.py scopetests "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $$n; \
 	done
 
 .PHONY: mn-check

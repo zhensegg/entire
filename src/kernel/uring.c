@@ -178,11 +178,10 @@ uint64_t sys_uring_park(uint64_t mask, uintptr_t event, unsigned expected, unsig
     return ready;
 }
 
-// An operation deadline differs from a wait timeout. Detach the disk
-// worker before publishing a timeout. It owns a file reference and uses
-// only its bounce buffer after detachment, even if the ring is reused.
-static int expire_request(struct uring* ring, struct uring_req* req) {
-    if (!req->deadline || get_ticks64() < req->deadline) return 0;
+// Under the same lock as disk copies and device polling, detach before
+// publishing a result. The disk worker keeps its own file reference and
+// can only touch its bounce buffer after detachment.
+static void detach_request(struct uring* ring, struct uring_req* req, int result) {
     if (req->running) {
         disk_ring = NULL;
         req->running = 0;
@@ -190,9 +189,33 @@ static int expire_request(struct uring* ring, struct uring_req* req) {
     } else {
         release_request(req);
     }
-    req->result = URING_TIMED_OUT;
+    req->result = result;
     completion(ring);
+}
+
+static int expire_request(struct uring* ring, struct uring_req* req) {
+    if (!req->deadline || get_ticks64() < req->deadline) return 0;
+    detach_request(ring, req, URING_TIMED_OUT);
     return 1;
+}
+
+// Owner only. Already posted completions win. Cancel the first pending
+// match and leave its CQE for the normal drain, including after compaction.
+int sys_uring_cancel(int ring_id, unsigned tag) {
+    struct uring* ring = owned_ring(ring_id);
+    if (!ring) return -1;
+    uintptr_t flags = irq_save();
+    int result = 0;
+    for (unsigned i = 0; i < ring->count; i++) {
+        struct uring_req* req = &ring->queue[i];
+        if (req->file && req->sqe.uarg == tag) {
+            detach_request(ring, req, URING_CANCELLED);
+            result = 1;
+            break;
+        }
+    }
+    irq_restore(flags);
+    return result;
 }
 
 static void run_request(struct uring_req* req, const struct task* owner) {

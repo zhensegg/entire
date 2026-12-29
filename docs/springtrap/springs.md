@@ -56,6 +56,9 @@ sections. Use `st_init(1)` to run a single worker.
 | `sleep(ms)` or `st_sleep(ms)` | Park the current Spring. Zero is equivalent to yield. |
 | libc `read` and `write`, `st_read`, `st_write` and their `_timeout` variants | [Transfer data through uring](io.md) while other Springs run. |
 | `st_send`, `st_recv` and their `_timeout` variants | Exchange a word over a [FIFO channel](channels.md). Only the calling Spring parks. |
+| `st_select`, `st_select_timeout` | [Choose one channel operation](channels.md#select) with an optional deadline. |
+| `st_cancel(id)`, `st_cancelled()` | Request or observe [cooperative cancellation](scopes.md#cooperative-cancellation). |
+| `st_scope(fn, arg)`, `st_scope_fail(code)` | [Run a group](scopes.md) to completion or request cleanup after an error. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
 | `st_set_local(ptr)`, `st_local()` | Store or read one caller-owned pointer per Spring. Starts at NULL. C thread-local variables remain shared by Springs on the same thread. |
@@ -71,7 +74,8 @@ before its caller receives the ID. Publish inputs before spawning. Avoid
 Status calls normally return 0 on success and -1 on failure.
 [Channel operations](channels.md#delivery-and-lifetime) also report close
 and timeout. A drive returns [`ST_DEADLOCK`](channels.md#scheduling-and-recovery)
-when every remaining Spring is parked on joins or untimed channel waits.
+when every remaining Spring is parked on joins, scopes or untimed channel
+waits. Cancelled operations can return `ST_CANCELLED`.
 
 Keep arguments and referenced objects alive through their last use.
 Returning from a callback completes that Spring. Calling `exit` ends the process. A busy
@@ -84,7 +88,8 @@ hold a native mutex across a suspension if another Spring may acquire it.
 Joins support multiple waiters. An ID consists of a 32-bit generation and
 a one-based slot number. Repeated joins on a completed ID succeed until
 shutdown, even after slot reuse. An unknown ID, self-join or cycle of
-join dependencies fails. IDs from an earlier runtime in this process are
+join dependencies fails. A [scope member](scopes.md) can join live
+Springs only within its own group. IDs from an earlier runtime in this process are
 invalid. A join synchronizes completion only. It never keeps the target's
 local variables alive.
 

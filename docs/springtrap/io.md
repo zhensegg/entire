@@ -124,6 +124,11 @@ already in flight to reach the device. Check application state before
 retrying a write. Deadlines use 10 ms PIT ticks. Dispatch, device polling
 and other callbacks affect the observed delay.
 
+[Cancelling a Spring](scopes.md#cooperative-cancellation) wakes its ring
+owner. Managed requests use a unique live slot tag. A cancelled transfer
+returns `ST_CANCELLED` after the kernel detaches its buffer. A completion
+already queued keeps its result. Other requests on that ring continue.
+
 A CPU-bound callback must still yield to let other Springs run.
 
 ## Application-owned rings
@@ -135,7 +140,9 @@ are pending, the Spring waits on the owner worker. Another Spring cannot
 wait on, submit to or free the same ring through libc during the wait.
 Outside a Spring the native wait behavior is unchanged.
 
-**A wait timeout returns zero and leaves requests outstanding.** Keep
+**A wait timeout returns zero and leaves requests outstanding.** A cancelled
+blocking wait also leaves requests outstanding and returns `ST_CANCELLED`.
+Zero-timeout polls remain available after cancellation. Keep
 their buffers alive until a subsequent completion or `uring_free`. This
 differs from the operation deadlines of the timed transfer helpers.
 The runtime keeps a waiting Spring on its native thread through the
@@ -200,4 +207,4 @@ The host checks both filesystems after each run. The network test checks
 TCP and UDP against loopback peers. The console test sends keystrokes
 after a sibling Spring prints a prompt. The slow disk test expires a
 request and keeps reads throttled until another Spring runs during
-an ordinary file read. It checks both the old and new buffers.
+an ordinary file read. It checks the cancelled, timed-out and fresh buffers.

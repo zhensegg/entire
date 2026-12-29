@@ -72,7 +72,7 @@ int pipe(int fd[2]) {
 extern int st_sleep(unsigned int ms) __attribute__((weak));
 
 void sleep(unsigned int ms) {
-    if (st_sleep && !st_sleep(ms)) return;
+    if (st_sleep && st_sleep(ms) != -1) return;
     raw_syscall1(22, ms);
 }
 

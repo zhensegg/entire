@@ -21,12 +21,14 @@ struct st_stats {
     unsigned live, peak, ready, sleeping, waiting, cached, retired;
     uint64_t channel_sent, channel_received, channel_timeouts;
     unsigned channel_waiting;
+    unsigned scope_waiting;
+    uint64_t cancellations, selections;
 };
 
 // One pool per process. Init, run and shutdown belong to the initial
 // thread. ST_AUTO selects the number of online CPUs. A drive (st_run
 // or external st_join) returns ST_DEADLOCK if all remaining Springs
-// are blocked on joins and untimed channel operations.
+// are blocked on joins, scopes and untimed channel operations.
 #define ST_DEADLOCK (-4)
 int st_init(unsigned workers);
 int st_run(void);
@@ -39,6 +41,17 @@ st_id st_spawn_sized(st_fn fn, void* arg, size_t stack_bytes);
 st_id st_current(void);
 int st_join(st_id id);
 int st_yield(void);
+
+// Sticky, cooperative cancellation. A callback still runs its cleanup.
+#define ST_CANCELLED URING_CANCELLED
+int st_cancel(st_id id);
+int st_cancelled(void);
+
+// Run a child and its transitive spawns as one scope. Returns only
+// after every member has exited. The first nonzero failure wins.
+int st_scope(st_fn fn, void* arg);
+int st_scope_fail(int error);
+
 // Worker indices are zero-based. Pin before using thread-bound resources
 // across a suspension. Pins nest and are local to the current Spring.
 int st_worker_id(void);
@@ -48,7 +61,7 @@ int st_sleep(unsigned milliseconds);
 
 // FIFO channels carry one machine word per message. Capacity zero
 // requires a direct handoff. Only a Spring may send or receive.
-// Calls return 0, ST_CLOSED, ST_TIMEOUT or -1. Zero ms probes once.
+// Zero ms probes once. A cancelled wait returns ST_CANCELLED.
 #define ST_CLOSED (-2)
 typedef struct st_channel st_channel;
 st_channel* st_channel_create(size_t capacity);
@@ -57,6 +70,18 @@ int st_recv(st_channel* channel, uintptr_t* out);
 int st_send_timeout(st_channel* channel, uintptr_t value, unsigned ms);
 int st_recv_timeout(st_channel* channel, uintptr_t* out, unsigned ms);
 int st_channel_close(st_channel* channel);
+
+enum st_case_op { ST_RECV, ST_SEND };
+struct st_case {
+    st_channel* channel;
+    enum st_case_op op;
+    uintptr_t value;
+};
+// Return 0 or ST_CLOSED with the winning index. On success a receive
+// updates only the selected case. Other errors leave both outputs alone.
+int st_select(struct st_case* cases, unsigned count, unsigned* selected);
+int st_select_timeout(struct st_case* cases, unsigned count, unsigned* selected, unsigned ms);
+
 // Destroy a closed channel from the idle leader after its last user.
 int st_channel_destroy(st_channel* channel);
 

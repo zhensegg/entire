@@ -71,6 +71,37 @@ int main(void) {
   discards unread words. The caller must ensure no future callback
   accesses that channel, including callbacks paused by an external join.
 
+## Select
+
+Use `st_select(cases, count, &index)` to wait for one of several sends
+or receives. `st_select_timeout(cases, count, &index, ms)` adds a deadline.
+Zero milliseconds implements a default branch. For example, a Spring
+can try to send work while listening for a stop message.
+
+```c
+struct st_case cases[] = {{jobs, ST_SEND, 42}, {stop, ST_RECV, 0}};
+unsigned index;
+int result = st_select_timeout(cases, 2, &index, 100);
+```
+
+On success exactly one operation commits. The zero-based `index` names
+the case. A receive stores the word in `cases[index].value`. A closed
+send or drained, closed receive is ready and returns `ST_CLOSED` with
+its index. `ST_TIMEOUT`, `ST_CANCELLED` and -1 leave both outputs unchanged.
+Keep the array and the index distinct and exclusive through return.
+An empty list, NULL channel or invalid direction fails before any case
+can commit. This API selects channel operations. For file descriptors
+use [uring](io.md).
+
+Each Spring rotates the first probe past its previous multi-case winner.
+If no operation is ready, the runtime links all alternatives under the
+same control lock. Every case gets its own link, including duplicates.
+Opposite operations on the same channel cannot match each other within
+a single call. A match, close, timeout or [cancellation](scopes.md)
+removes every link before the Spring can resume. Up to four cases use
+stack storage. Larger blocking calls allocate one temporary array and
+can return -1 if allocation fails.
+
 ## Scheduling and recovery
 
 Channel queues share the scheduler control lock. A waiting Spring passes
@@ -78,10 +109,10 @@ that lock to its scheduler until the assembly switch saves the complete
 context. A wake unlinks the waiter and withdraws its timer before making
 it runnable. Each timer records its heap position so withdrawal takes
 O(log n). Pinned waiters return to their original worker. No allocation
-is needed for individual messages or waits.
+is needed for ordinary single-channel waits or messages.
 
-If every live Spring is waiting for a join or an indefinite channel
-operation, `st_run` or an external `st_join` returns `ST_DEADLOCK`. The
+If every live Spring is waiting for a join, a scope or an indefinite
+channel operation, `st_run` or an external `st_join` returns `ST_DEADLOCK`. The
 leader can spawn the missing peer or close a channel, then drive the pool
 again. Waiters and buffered messages survive. This check covers a fully
 stalled pool. A pending timer, outstanding I/O or a runnable callback

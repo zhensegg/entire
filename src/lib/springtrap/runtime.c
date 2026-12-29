@@ -8,7 +8,7 @@
 #define STEAL_LIMIT 32u
 #define NO_SLOT (~0u)
 
-enum state { READY, RUNNING, SLEEPING, WAITING, CHANNEL_WAIT, IO_WAIT, FINISHED };
+enum state { READY, RUNNING, SLEEPING, WAITING, CHANNEL_WAIT, SCOPE_WAIT, IO_WAIT, FINISHED };
 
 struct worker;
 
@@ -21,10 +21,17 @@ struct spring {
     struct spring *next, *prev, *waiting_on, *joiners;
     struct worker* last;
     struct channel_wait* channel;
+    struct scope *group, *owned;
+    struct spring *group_prev, *group_next, *cancel_next;
+    _Atomic unsigned cancelled;
+    unsigned select_cursor;
+    // Only control can read or write parked. The dispatch state below
+    // also changes on queue-local fast paths outside that lock.
+    enum state parked;
     unsigned timer_pos; // One-based heap position, zero when untimed.
     uint64_t deadline;
     struct uring_cqe* cqes;
-    int io_result, max_cqes;
+    int result, max_cqes;
     unsigned index, cacheable, pins;
     enum state state;
 } __attribute__((aligned(16)));
@@ -39,18 +46,35 @@ struct queue {
     unsigned count;
 };
 
+// A select registers one independent link per alternative. A Spring
+// can appear on both sides of a channel without matching itself.
+struct wait_queue {
+    struct arm *head, *tail;
+};
+
 struct st_channel {
-    struct queue senders, receivers;
+    struct wait_queue senders, receivers;
     size_t capacity, head, count;
     int closed;
     uintptr_t data[];
 };
 
-// Lives on the caller's suspended stack. Never publish an application
-// output pointer to another worker. Copy out only after resumption.
-struct channel_wait {
-    struct queue* queue;
+struct arm {
+    struct arm *next, *prev;
+    struct wait_queue* queue;
+    struct spring* owner;
     uintptr_t value;
+};
+
+struct channel_wait {
+    struct arm* arms;
+    unsigned count, winner;
+    uintptr_t value;
+};
+
+// Lives on the waiting parent's stack until the last member retires.
+struct scope {
+    struct spring *parent, *members;
     int result;
 };
 
@@ -71,6 +95,7 @@ struct worker {
     uintptr_t scheduler_sp;
     _Atomic uint64_t dispatches, yields, migrations;
     uint64_t watch, raw;
+    unsigned cancel_io; // under control, serviced only by the ring owner
     struct lane lanes[URING_MAX_RINGS];
 } __attribute__((aligned(64)));
 
@@ -247,6 +272,7 @@ static void notify_one(void) {
 }
 
 static void enqueue(struct worker* w, struct spring* s) {
+    s->parked = READY;
     unsigned pinned = s->pins;
     if (pinned) w = s->last;
     s->state = READY;
@@ -371,7 +397,8 @@ int st_stats(struct st_stats* out) {
     return 0;
 }
 
-static st_id spawn_locked(st_fn fn, void* arg, size_t bytes) {
+static st_id spawn_locked(st_fn fn, void* arg, size_t bytes, struct scope* group) {
+    if ((current() && current()->cancelled) || (group && group->result)) return 0;
     if (!fn || !bytes || bytes > STACK_MAX_BYTES) return 0;
     bytes = (bytes + STACK_PAGE_BYTES - 1) & ~(STACK_PAGE_BYTES - 1);
     struct spring* s;
@@ -401,6 +428,12 @@ static st_id spawn_locked(st_fn fn, void* arg, size_t bytes) {
     st_id id = ((st_id)generation << 32) | (index + 1);
     *s = (struct spring){.fn = fn, .arg = arg, .index = index, .id = id,
                          .cacheable = bytes == ST_DEFAULT_STACK};
+    if (group) {
+        s->group = group;
+        s->group_next = group->members;
+        if (group->members) group->members->group_prev = s;
+        group->members = s;
+    }
     slot->active = s;
     init_frame(s);
     enqueue(self, s);
@@ -412,7 +445,7 @@ static st_id spawn_locked(st_fn fn, void* arg, size_t bytes) {
 st_id st_spawn_sized(st_fn fn, void* arg, size_t bytes) {
     if (!self) return 0;
     lock(&rt.control);
-    st_id id = spawn_locked(fn, arg, bytes);
+    st_id id = spawn_locked(fn, arg, bytes, current() ? current()->group : NULL);
     thread_mutex_unlock(&rt.control);
     return id;
 }
@@ -453,9 +486,10 @@ int st_set_local(void* value) {
 
 int st_yield(void) {
     if (!current()) return -1;
-    current()->state = READY;
+    struct spring* s = current();
+    s->state = READY;
     suspend();
-    return 0;
+    return s->cancelled ? ST_CANCELLED : 0;
 }
 
 static uint64_t now_ms(void) {
@@ -477,7 +511,7 @@ static int await_io(struct spring* s, unsigned ring) {
     lane->count++;
     self->watch |= 1ull << ring;
     suspend();
-    return s->io_result;
+    return s->result;
 }
 
 // The libc wait contract includes immediate return for an empty ring,
@@ -487,6 +521,7 @@ int st_uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned ms) {
     struct spring* s = current();
     if (!s || !ms || max <= 0)
         return raw_syscall4(SYS_URING_WAIT, ring, (uintptr_t)cqes, max, ms);
+    if (s->cancelled) return ST_CANCELLED;
     uint64_t deadline = now_ms() + ms;
     int result = raw_syscall3(SYS_URING_TRY_WAIT, ring, (uintptr_t)cqes, max);
     if (result != URING_PENDING) return result;
@@ -503,6 +538,7 @@ int st_uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned ms) {
 static int transfer(int op, int fd, void* buffer, unsigned size, unsigned ms) {
     struct spring* s = current();
     if (!s) return -1;
+    if (s->cancelled) return ST_CANCELLED;
     uint64_t available = self->watch & ~self->raw;
     while (available && self->lanes[__builtin_ctzll(available)].count == URING_MAX_SQES)
         available &= available - 1;
@@ -544,7 +580,7 @@ static void resume_io(struct lane* lane, struct spring** link, int result, int t
     struct spring* s = *link;
     *link = s->next;
     lane->count--;
-    s->io_result = result;
+    s->result = result;
     rt.stats.io_waiting--;
     rt.stats.io_completed++;
     if (timeout) rt.stats.io_timeouts++;
@@ -589,6 +625,16 @@ static void drain(unsigned ring) {
 }
 
 static uint64_t service_io(struct worker* w, uint64_t now) {
+    // Only the owner issues cancellation. The kernel serializes the
+    // request with completion and posts one CQE on the original ring.
+    if (w->cancel_io) {
+        w->cancel_io = 0;
+        for (uint64_t mask = w->watch & ~w->raw; mask; mask &= mask - 1) {
+            unsigned ring = __builtin_ctzll(mask);
+            for (struct spring* s = w->lanes[ring].head; s; s = s->next)
+                if (s->cancelled) raw_syscall2(SYS_URING_CANCEL, ring, s->index);
+        }
+    }
     uint64_t ready = raw_syscall4(SYS_URING_PARK, w->watch, 0, 0, 0);
     uint64_t next = 0;
     for (uint64_t todo = ready | w->raw; todo; todo &= todo - 1) {
@@ -600,6 +646,13 @@ static uint64_t service_io(struct worker* w, uint64_t now) {
         }
         struct lane* lane = &w->lanes[ring];
         struct spring* s = lane->head;
+        // An application-owned wait never takes ownership of its SQEs.
+        if (s->cancelled) {
+            w->watch &= ~bit;
+            w->raw &= ~bit;
+            resume_io(lane, &lane->head, ST_CANCELLED, 0);
+            continue;
+        }
         if (!(ready & bit) && s->deadline > now) {
             if (!next || next > s->deadline) next = s->deadline;
             continue;
@@ -615,10 +668,12 @@ static uint64_t service_io(struct worker* w, uint64_t now) {
 int st_sleep(unsigned ms) {
     if (!current()) return -1;
     if (!ms) return st_yield();
-    current()->state = SLEEPING;
-    current()->deadline = now_ms() + ms;
+    struct spring* s = current();
+    if (s->cancelled) return ST_CANCELLED;
+    s->state = SLEEPING;
+    s->deadline = now_ms() + ms;
     suspend();
-    return 0;
+    return s->result;
 }
 
 // A timed channel wait may complete anywhere in the heap. Track each
@@ -665,20 +720,26 @@ static void remove_timer(struct spring* s) {
     place_timer(pos, last);
 }
 
-// Match, close and timeout all claim a waiter under control. Remove both
-// links before enqueue, which can publish the stack to another CPU.
-static void wake_channel(struct spring* s, int result) {
+// Match, close, timeout and cancellation serialize under control. Revoke
+// every other registration before publishing the winner to a worker.
+static void wake_channel(struct spring* s, struct arm* winner, int result, uintptr_t value) {
     struct channel_wait* wait = s->channel;
-    struct queue* q = wait->queue;
-    if (s->prev) s->prev->next = s->next;
-    else q->head = s->next;
-    if (s->next) s->next->prev = s->prev;
-    else q->tail = s->prev;
-    q->count--;
+    if (winner) {
+        if (wait->count > 1) rt.stats.selections++;
+        wait->winner = winner - wait->arms;
+        wait->value = value;
+    }
+    for (unsigned i = 0; i < wait->count; i++) {
+        struct arm* a = &wait->arms[i];
+        if (a->prev) a->prev->next = a->next;
+        else a->queue->head = a->next;
+        if (a->next) a->next->prev = a->prev;
+        else a->queue->tail = a->prev;
+    }
     if (s->timer_pos) remove_timer(s);
     rt.stats.channel_waiting--;
     if (result == ST_TIMEOUT) rt.stats.channel_timeouts++;
-    wait->result = result;
+    s->result = result;
     s->channel = NULL;
     enqueue(self, s);
 }
@@ -686,10 +747,11 @@ static void wake_channel(struct spring* s, int result) {
 static void expire(uint64_t now) {
     while (rt.timers && rt.slots[0].timer->deadline <= now) {
         struct spring* s = rt.slots[0].timer;
-        if (s->state == CHANNEL_WAIT) wake_channel(s, ST_TIMEOUT);
+        if (s->parked == CHANNEL_WAIT) wake_channel(s, NULL, ST_TIMEOUT, 0);
         else {
             remove_timer(s);
             rt.stats.sleeping--;
+            s->result = 0;
             enqueue(self, s);
         }
     }
@@ -708,8 +770,10 @@ int st_channel_close(st_channel* c) {
     lock(&rt.control);
     int result = c->closed ? ST_CLOSED : 0;
     c->closed = 1;
-    while (c->senders.head) wake_channel(c->senders.head, ST_CLOSED);
-    while (c->receivers.head) wake_channel(c->receivers.head, ST_CLOSED);
+    while (c->senders.head)
+        wake_channel(c->senders.head->owner, c->senders.head, ST_CLOSED, 0);
+    while (c->receivers.head)
+        wake_channel(c->receivers.head->owner, c->receivers.head, ST_CLOSED, 0);
     thread_mutex_unlock(&rt.control);
     return result;
 }
@@ -726,56 +790,112 @@ static void buffer_push(st_channel* c, uintptr_t value) {
     rt.stats.channel_sent++;
 }
 
-// NULL out means send. A negative wait means no deadline. In the full
-// buffer case refill before unlocking so a new producer cannot overtake
-// the oldest queued sender.
-static int channel_op(st_channel* c, uintptr_t value, uintptr_t* out, long ms) {
-    struct spring* s = current();
-    if (!s || !c) return -1;
-    int result = 0;
-    lock(&rt.control);
-    if (!out && c->closed) result = ST_CLOSED;
-    else if (!out && c->receivers.head) {
-        struct spring* peer = c->receivers.head;
-        peer->channel->value = value;
-        wake_channel(peer, 0);
-        rt.stats.channel_sent++;
+// Commit immediately or leave all channel state untouched.
+static int try_case(const struct st_case* item, uintptr_t* value) {
+    st_channel* c = item->channel;
+    if (item->op == ST_SEND) {
+        if (c->closed) return ST_CLOSED;
+        struct arm* peer = c->receivers.head;
+        if (peer) {
+            wake_channel(peer->owner, peer, 0, item->value);
+            rt.stats.channel_sent++;
+            rt.stats.channel_received++;
+        } else if (c->count < c->capacity) buffer_push(c, item->value);
+        else return ST_TIMEOUT;
+    } else {
+        struct arm* peer = c->senders.head;
+        if (c->count) {
+            *value = c->data[c->head];
+            c->head = (c->head + 1) % c->capacity;
+            c->count--;
+            if (peer) buffer_push(c, peer->value);
+        } else if (peer) {
+            *value = peer->value;
+            rt.stats.channel_sent++;
+        } else return c->closed ? ST_CLOSED : ST_TIMEOUT;
+        if (peer) wake_channel(peer->owner, peer, 0, 0);
         rt.stats.channel_received++;
-    } else if (!out && c->count < c->capacity) {
-        buffer_push(c, value);
-    } else if (out && c->count) {
-        value = c->data[c->head];
-        c->head = (c->head + 1) % c->capacity;
-        c->count--;
-        rt.stats.channel_received++;
-        if (c->senders.head) {
-            buffer_push(c, c->senders.head->channel->value);
-            wake_channel(c->senders.head, 0);
-        }
-    } else if (out && c->senders.head) {
-        value = c->senders.head->channel->value;
-        wake_channel(c->senders.head, 0);
-        rt.stats.channel_sent++;
-        rt.stats.channel_received++;
-    } else if (c->closed) result = ST_CLOSED;
-    else if (!ms) result = ST_TIMEOUT;
-    else {
-        struct channel_wait wait = {.queue = out ? &c->receivers : &c->senders,
-                                    .value = value};
-        s->state = CHANNEL_WAIT;
-        s->channel = &wait;
-        append(wait.queue, s);
-        rt.stats.channel_waiting++;
-        if (ms > 0) {
-            s->deadline = now_ms() + ms;
-            insert_timer(s);
-        }
-        suspend(); // returned() unlocks control after the switch
-        if (!wait.result && out) *out = wait.value;
-        return wait.result;
     }
+    return 0;
+}
+
+// A probe of every alternative precedes registration, under one lock.
+// Rotate the first candidate on each selection. Duplicate channels
+// need independent queue links, including opposite directions.
+static int choose(struct st_case* cases, unsigned count, unsigned* selected, long ms) {
+    struct spring* s = current();
+    if (!s || !cases || !count || !selected) return -1;
+    for (unsigned i = 0; i < count; i++)
+        if (!cases[i].channel || (cases[i].op != ST_SEND && cases[i].op != ST_RECV))
+            return -1;
+
+    struct arm local[4];
+    struct arm* arms = count > 4 && ms ? malloc(count * sizeof(*arms)) : local;
+    if (!arms) return -1;
+    struct channel_wait wait = {.arms = arms, .count = count};
+    int result = ST_CANCELLED;
+    lock(&rt.control);
+    if (s->cancelled) goto unlock;
+    unsigned first = s->select_cursor % count;
+    unsigned i = first;
+    do {
+        result = try_case(&cases[i], &wait.value);
+        if (result != ST_TIMEOUT) {
+            if (count > 1) rt.stats.selections++;
+            wait.winner = i;
+            goto unlock;
+        }
+        if (++i == count) i = 0;
+    } while (i != first);
+    if (!ms) goto unlock;
+
+    do {
+        st_channel* c = cases[i].channel;
+        struct wait_queue* q = cases[i].op == ST_SEND ? &c->senders : &c->receivers;
+        struct arm* a = &arms[i];
+        *a = (struct arm){.owner = s, .queue = q, .prev = q->tail,
+                          .value = cases[i].op == ST_SEND ? cases[i].value : 0};
+        if (q->tail) q->tail->next = a;
+        else q->head = a;
+        q->tail = a;
+        if (++i == count) i = 0;
+    } while (i != first);
+    s->state = CHANNEL_WAIT;
+    s->channel = &wait;
+    rt.stats.channel_waiting++;
+    if (ms > 0) {
+        s->deadline = now_ms() + ms;
+        insert_timer(s);
+    }
+    suspend(); // returned() unlocks control after the switch
+    result = s->result;
+    goto done;
+unlock:
     thread_mutex_unlock(&rt.control);
-    if (!result && out) *out = value;
+done:
+    if (arms != local) free(arms);
+    if (!result || result == ST_CLOSED) {
+        *selected = wait.winner;
+        if (count > 1) s->select_cursor = wait.winner + 1;
+        if (!result && cases[wait.winner].op == ST_RECV)
+            cases[wait.winner].value = wait.value;
+    }
+    return result;
+}
+
+int st_select(struct st_case* cases, unsigned count, unsigned* selected) {
+    return choose(cases, count, selected, -1);
+}
+
+int st_select_timeout(struct st_case* cases, unsigned count, unsigned* selected, unsigned ms) {
+    return choose(cases, count, selected, ms);
+}
+
+static int channel_op(st_channel* c, uintptr_t value, uintptr_t* out, long ms) {
+    struct st_case item = {c, out ? ST_RECV : ST_SEND, value};
+    unsigned index;
+    int result = choose(&item, 1, &index, ms);
+    if (!result && out) *out = item.value;
     return result;
 }
 
@@ -795,6 +915,123 @@ int st_recv_timeout(st_channel* c, uintptr_t* out, unsigned ms) {
     return out ? channel_op(c, 0, out, ms) : -1;
 }
 
+int st_cancelled(void) {
+    return current() && current()->cancelled;
+}
+
+// Only parked is stable under control. A running or queued Spring
+// observes the sticky flag at a checkpoint. Mark before linking so the
+// work list needs neither recursion nor allocation even for deep scopes.
+static void request_cancel(struct spring* s, struct spring** list) {
+    if (s->cancelled) return;
+    s->cancelled = 1;
+    rt.stats.cancellations++;
+    s->cancel_next = *list;
+    *list = s;
+}
+
+static void cancel_group(struct scope* group, int error, struct spring** list) {
+    if (group->result) return;
+    group->result = error;
+    for (struct spring* it = group->members; it; it = it->group_next)
+        request_cancel(it, list);
+}
+
+static void deliver_cancellations(struct spring* list) {
+    while (list) {
+        struct spring* s = list;
+        list = s->cancel_next;
+        s->cancel_next = NULL;
+        switch (s->parked) {
+        case SLEEPING:
+            remove_timer(s);
+            rt.stats.sleeping--;
+            s->result = ST_CANCELLED;
+            enqueue(self, s);
+            break;
+        case WAITING: {
+            if (s->prev) s->prev->next = s->next;
+            else s->waiting_on->joiners = s->next;
+            if (s->next) s->next->prev = s->prev;
+            s->waiting_on = NULL;
+            rt.stats.waiting--;
+            s->result = ST_CANCELLED;
+            enqueue(self, s);
+            break;
+        }
+        case CHANNEL_WAIT:
+            wake_channel(s, NULL, ST_CANCELLED, 0);
+            break;
+        case IO_WAIT:
+            s->last->cancel_io = 1;
+            notify(s->last);
+            break;
+        case SCOPE_WAIT:
+            // Parent storage stays live until the last child exits.
+            cancel_group(s->owned, ST_CANCELLED, &list);
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+int st_cancel(st_id id) {
+    if (!self) return -1;
+    unsigned index = (unsigned)id - 1;
+    lock(&rt.control);
+    struct spring* s = index < rt.used ? rt.slots[index].active : NULL;
+    int valid = s && s->id == id;
+    if (valid) {
+        struct spring* list = NULL;
+        request_cancel(s, &list);
+        deliver_cancellations(list);
+    }
+    thread_mutex_unlock(&rt.control);
+    return valid ? 0 : -1;
+}
+
+int st_scope(st_fn fn, void* arg) {
+    struct spring* s = current();
+    if (!s || !fn) return -1;
+    struct scope group = {.parent = s};
+    lock(&rt.control);
+    if (s->cancelled || !spawn_locked(fn, arg, ST_DEFAULT_STACK, &group)) {
+        int result = s->cancelled ? ST_CANCELLED : -1;
+        thread_mutex_unlock(&rt.control);
+        return result;
+    }
+    s->owned = &group;
+    s->state = SCOPE_WAIT;
+    rt.stats.scope_waiting++;
+    suspend();
+    return group.result;
+}
+
+int st_scope_fail(int error) {
+    struct spring* s = current();
+    if (!s || !s->group || !error) return -1;
+    lock(&rt.control);
+    struct spring* list = NULL;
+    cancel_group(s->group, error, &list);
+    deliver_cancellations(list);
+    thread_mutex_unlock(&rt.control);
+    return 0;
+}
+
+static void leave_scope(struct spring* s) {
+    struct scope* group = s->group;
+    if (s->group_prev) s->group_prev->group_next = s->group_next;
+    else group->members = s->group_next;
+    if (s->group_next) s->group_next->group_prev = s->group_prev;
+    if (!group->members) {
+        struct spring* parent = group->parent;
+        parent->owned = NULL;
+        rt.stats.scope_waiting--;
+        enqueue(self, parent);
+    }
+}
+
 static void stop_drive(int result) {
     rt.drive_result = result;
     rt.target = NULL;
@@ -803,11 +1040,11 @@ static void stop_drive(int result) {
 }
 
 // All possible channel peers are Springs. With only indefinite channel
-// waits and joins left there is no internal wake source. Return control
+// waits, joins and scopes left there is no wake source. Return control
 // to the leader, preserving the queues for a close or a new producer.
 static int stalled(void) {
     return rt.stats.live && !rt.timers &&
-           rt.stats.live == rt.stats.waiting + rt.stats.channel_waiting;
+           rt.stats.live == rt.stats.waiting + rt.stats.channel_waiting + rt.stats.scope_waiting;
 }
 
 static void finish(struct spring* s) {
@@ -815,9 +1052,11 @@ static void finish(struct spring* s) {
         struct spring* w = s->joiners;
         s->joiners = w->next;
         w->waiting_on = NULL;
+        w->result = 0;
         rt.stats.waiting--;
         enqueue(self, w);
     }
+    if (s->group) leave_scope(s);
     rt.slots[s->index].active = NULL;
     rt.stats.live--;
     rt.stats.completed++;
@@ -844,18 +1083,25 @@ static void returned(struct worker* w, struct spring* s) {
         }
         return;
     }
-    // Join and channel waits pass control to this scheduler on the
-    // same native thread. No waiter can be published until this unlock.
-    if (s->state != WAITING && s->state != CHANNEL_WAIT) {
+    // Join, channel and scope waits passed control across the switch.
+    // Sleep and I/O must recheck cancellation after acquiring control
+    // to cover a request racing the initial check and context save.
+    if (s->state != WAITING && s->state != CHANNEL_WAIT && s->state != SCOPE_WAIT)
         lock(&rt.control);
-        if (s->state == IO_WAIT) {
-            if (++rt.stats.io_waiting > rt.stats.io_peak)
-                rt.stats.io_peak = rt.stats.io_waiting;
-        } else if (s->state == SLEEPING) {
+    s->parked = s->state;
+    if (s->state == IO_WAIT) {
+        if (++rt.stats.io_waiting > rt.stats.io_peak)
+            rt.stats.io_peak = rt.stats.io_waiting;
+        if (s->cancelled) w->cancel_io = 1;
+    } else if (s->state == SLEEPING) {
+        if (s->cancelled) {
+            s->result = ST_CANCELLED;
+            enqueue(w, s);
+        } else {
             rt.stats.sleeping++;
             insert_timer(s);
-        } else finish(s);
-    }
+        }
+    } else if (s->state == FINISHED) finish(s);
     if (rt.running && stalled()) stop_drive(ST_DEADLOCK);
     thread_mutex_unlock(&rt.control);
 }
@@ -975,15 +1221,24 @@ int st_join(st_id id) {
         thread_mutex_unlock(&rt.control);
         return completed ? 0 : drive(target);
     }
+    if (s->cancelled) {
+        thread_mutex_unlock(&rt.control);
+        return ST_CANCELLED;
+    }
+    // A scope adds implicit parent -> member edges. Restrict joins by
+    // members to their own group so a path cannot cross back upwards.
+    if (s->group && s->group != target->group) goto invalid;
     for (struct spring* it = target; it; it = it->waiting_on)
         if (it == s) goto invalid;
     s->state = WAITING;
     s->waiting_on = target;
+    s->prev = NULL;
     s->next = target->joiners;
+    if (s->next) s->next->prev = s;
     target->joiners = s;
     rt.stats.waiting++;
     suspend(); // returned() unlocks control after the switch
-    return 0;
+    return s->result;
 invalid:
     thread_mutex_unlock(&rt.control);
     return -1;

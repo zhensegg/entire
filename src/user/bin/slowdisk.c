@@ -174,13 +174,32 @@ static void detach(void* arg) {
     for (unsigned i = 0; i < sizeof(old); i++) CHECK(old[i] == 0x55);
 }
 
+static st_id pending_read;
+static char cancelled[sizeof(data)];
+
+static void blocked_read(void* arg) {
+    CHECK(read(*(int*)arg, cancelled, sizeof(cancelled)) == ST_CANCELLED);
+    memset(cancelled, 0x33, sizeof(cancelled));
+}
+
+static void cancel_read(void* arg) {
+    (void)arg;
+    CHECK(!st_sleep(100) && !st_cancel(pending_read) && !st_join(pending_read));
+}
+
 static void timed_read(void) {
     int fds[] = {open(paths[0]), open(paths[1])};
     CHECK(fds[0] >= 0 && fds[1] >= 0 && !st_init(1));
     char key;
     print("SPRING_DISK_ARM\n");
     CHECK(read(0, &key, 1) == 1 && key == 's');
+    pending_read = st_spawn(blocked_read, &fds[0]);
+    CHECK(pending_read && st_spawn(cancel_read, NULL) && !st_run());
+    // The device is still stalled. Reuse the ring for a timed request,
+    // then a successful read, and check both detached buffers.
     CHECK(st_spawn(detach, fds) && !st_run() && !st_shutdown());
+    for (unsigned i = 0; i < sizeof(cancelled); i++) CHECK(cancelled[i] == 0x33);
+    print("SPRING_DISK_CANCEL_OK\n");
     CHECK(!close(fds[0]) && !close(fds[1]));
     print("SPRING_DISK_RECOVERED\n");
 }

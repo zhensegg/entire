@@ -49,6 +49,10 @@ or exit and that an independent gateway ping can finish on the same worker.
 input and foreground restrictions. `slowdisk` verifies that another Spring
 can run during an ordinary file read after an earlier request timed out.
 
+Use `make scope-check` on 1–32 CPUs for [structured concurrency](springtrap/scopes.md#coordination-and-tests).
+The audit includes `scopetests` at 16 and 128 MiB. The slow disk case
+checks that a cancelled read cannot modify a reused buffer.
+
 Run `make mn-check` on [all 32 CPU configurations](springtrap/springs.md#reproduce-the-load-tests).
 Each guest checks actual APIC IDs and steals a suspended stack while its
 original worker is blocked. [Channel tests](springtrap/channels.md#validation)

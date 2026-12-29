@@ -283,6 +283,8 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return sys_uring_wait(a, (struct uring_cqe*)b, c, d, frame->rax == SYS_URING_TRY_WAIT);
         case SYS_URING_PARK:
             return sys_uring_park(a, b, c, d);
+        case SYS_URING_CANCEL:
+            return sys_uring_cancel(a, b);
         case SYS_URING_FREE:
             return sys_uring_free(a);
         default:

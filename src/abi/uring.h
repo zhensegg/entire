@@ -3,6 +3,7 @@
 
 #define URING_MAX_RINGS 64
 #define URING_MAX_SQES 32
+#define URING_CANCELLED (-5)
 #define URING_TIMED_OUT (-3)
 #define URING_PENDING (-2)
 
@@ -13,7 +14,8 @@ enum {
     SYS_URING_FREE,
     SYS_URING_PARK,
     SYS_URING_SUBMIT_TIMED,
-    SYS_URING_TRY_WAIT
+    SYS_URING_TRY_WAIT,
+    SYS_URING_CANCEL
 };
 
 #define URING_OP_READ  0
