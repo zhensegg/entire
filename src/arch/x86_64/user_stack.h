@@ -3,6 +3,8 @@
 
 #include "process.h"
 
+int configure_spring_tick(uintptr_t first, uintptr_t end, uintptr_t handler, uintptr_t slot);
+void spring_tick(struct interrupt_frame* frame);
 uintptr_t user_stack_create(uintptr_t slot, uintptr_t bytes);
 int user_stack_release(uintptr_t top, uintptr_t keep, uintptr_t sp);
 int pin_user_stack(uintptr_t address, size_t size);

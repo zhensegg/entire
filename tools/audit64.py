@@ -14,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SUITES = (
     ("smoketest", (128,)),
     ("springio", (16, 128)),
+    ("preempttests", (16, 128)),
     ("scopetests", (16, 128)),
     ("mntests", (16, 128)),
     ("springtests", (16, 128)),

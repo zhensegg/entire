@@ -92,9 +92,11 @@ IDs return -1. A successful request marks the target permanently. Use
 before dispatch runs with `st_cancelled()` true so it can release its
 arguments. New spawns from a cancelled Spring return zero.
 
-Check `st_cancelled()` and yield periodically in compute loops. Cancellation
-cannot interrupt arbitrary C code or a blocking native syscall. A Spring
-that ignores the request can delay its scope indefinitely.
+Check `st_cancelled()` to clean up and return. A compute loop that
+never suspends can be [forcibly retired](preemption.md#cancelling-a-loop)
+after a grace slice. Forced retirement skips remaining application cleanup.
+A native blocking call, a long guard or a callback that keeps yielding
+but ignores cancellation can still delay a scope indefinitely.
 
 | Operation | When cancellation wins |
 | --- | --- |

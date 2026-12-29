@@ -129,7 +129,8 @@ owner. Managed requests use a unique live slot tag. A cancelled transfer
 returns `ST_CANCELLED` after the kernel detaches its buffer. A completion
 already queued keeps its result. Other requests on that ring continue.
 
-A CPU-bound callback must still yield to let other Springs run.
+[Timer preemption](preemption.md) lets the worker service rings during
+an application compute loop. A long critical section can delay polling.
 
 ## Application-owned rings
 

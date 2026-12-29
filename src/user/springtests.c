@@ -290,10 +290,14 @@ static unsigned tasks, rounds, progress;
 static void runner(void* arg) {
     unsigned i = (uintptr_t)arg;
     volatile unsigned cookie = i ^ 0x51aff1;
+    // This test checks exact FIFO order at voluntary suspension points.
+    // The guard belongs to this Spring and must survive explicit yields.
+    CHECK(!st_preempt_disable());
     for (unsigned n = 0; n < rounds; n++) {
         CHECK(progress++ == n * tasks + i);
         CHECK(!st_yield() && cookie == (i ^ 0x51aff1));
     }
+    CHECK(!st_preempt_enable());
 }
 
 static void number(unsigned value) {

@@ -80,11 +80,11 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
-                                         "identitytests", "ttytests", "longmode", "xmtests", "springio", "scopetests", "mntests", "springtests", "threadtests", "stress64", "smptopology"))
+                                         "identitytests", "ttytests", "longmode", "xmtests", "springio", "preempttests", "scopetests", "mntests", "springtests", "threadtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
     parser.add_argument("--timeout", type=float,
-                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64/springtests/mntests/scopetests/springio)")
+                        help="timeout in seconds (default: 30, or 240 for identitytests/stress64/springtests/mntests/preempttests/scopetests/springio)")
     parser.add_argument("--memory", type=int, default=128, help="guest RAM in MiB")
     parser.add_argument("--cpus", type=int, choices=range(1, 33), default=1)
     parser.add_argument("--disk", choices=("ata", "nvme"), default="ata")
@@ -98,7 +98,7 @@ def main():
     long_mode = args.test in ("longmode", "smptopology")
     mixed = args.test == "stress64"
     if args.timeout is None:
-        args.timeout = 240 if mixed or args.test in ("identitytests", "springtests", "mntests", "scopetests", "springio") else 30
+        args.timeout = 240 if mixed or args.test in ("identitytests", "springtests", "mntests", "preempttests", "scopetests", "springio") else 30
     mode, marker = {
         "nvmeraw": ("", ""),
         "nvmeprobe": ("nvmeprobe", "NVME_PCI_OK"),
@@ -110,6 +110,7 @@ def main():
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "springio": ("springio", "ALLTESTS_EXIT status=0"),
+        "preempttests": ("preempttests", "ALLTESTS_EXIT status=0"),
         "scopetests": ("scopetests", "ALLTESTS_EXIT status=0"),
         "mntests": ("mntests", "ALLTESTS_EXIT status=0"),
         "springtests": ("springtests", "ALLTESTS_EXIT status=0"),
@@ -241,6 +242,9 @@ def main():
             "nettests": ["SOCKET_ALIAS_OK", "UDP_ROUNDTRIP_OK", "TCP_ROUNDTRIP_OK", "SPRING_NET_OK"],
             "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK", "IO_LIBC_OK",
                          "IO_SLEEP_OK", "IO_PING_OK", "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
+            "preempttests": ["PREEMPT_ABI_OK", "PREEMPT_CONTEXT_OK", "PREEMPT_GUARD_OK",
+                             "PREEMPT_PAUSE_OK", "PREEMPT_IO_OK",
+                             "PREEMPT_SCOPE_OK", "PREEMPT_FORK_OK", "PREEMPT_LOAD_OK"],
             "scopetests": ["SELECT_OK", "CANCEL_TAG_OK", "CANCEL_IO_OK", "CANCEL_JOIN_OK",
                            "SCOPE_TREE_OK", "SCOPE_FAIL_OK", "SELECT_RACE_OK", "SCOPE_LOAD_OK"],
             "mntests": [f"MN_CPUS_{args.cpus}_OK", "MN_MIGRATE_OK", "MN_PINS_OK",

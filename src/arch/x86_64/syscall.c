@@ -266,6 +266,8 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return user_stack_create(a, b);
         case SYS_STACK_RELEASE:
             return user_stack_release(a, b, frame->rsp);
+        case SYS_SPRING_TICK:
+            return configure_spring_tick(a, b, c, d);
         case SYS_MONOTONIC_MS:
             return get_ticks64() * 1000 / PIT_TICKS_PER_SECOND;
         case SYS_URING_CREATE:

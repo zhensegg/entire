@@ -21,6 +21,10 @@ typedef struct {
 
 #define THREAD_MUTEX_INIT {0}
 
+// Include the scheduler's fast acquisition path in the same per-thread
+// count. A timer must not switch callbacks while a native mutex is held.
+int thread_mutex_held(void);
+int thread_mutex_trylock(thread_mutex* mutex);
 void thread_mutex_lock(thread_mutex* mutex);
 void thread_mutex_unlock(thread_mutex* mutex);
 

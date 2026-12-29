@@ -23,6 +23,7 @@ struct st_stats {
     unsigned channel_waiting;
     unsigned scope_waiting;
     uint64_t cancellations, selections;
+    uint64_t preemptions, forced_exits;
 };
 
 // One pool per process. Init, run and shutdown belong to the initial
@@ -42,7 +43,10 @@ st_id st_current(void);
 int st_join(st_id id);
 int st_yield(void);
 
-// Sticky, cooperative cancellation. A callback still runs its cleanup.
+// A cancelled compute loop can be retired after a grace quantum.
+// Guard short critical regions with balanced disable/enable calls.
+int st_preempt_disable(void);
+int st_preempt_enable(void);
 #define ST_CANCELLED URING_CANCELLED
 int st_cancel(st_id id);
 int st_cancelled(void);

@@ -57,6 +57,11 @@ struct task {
     // A worker borrows its leader's page_dir until it switches away.
     struct native_thread *thread, *joining;
     uintptr_t fs_base;
+    // Per-thread Ring 3 timer upcall. Never interpret a user-supplied
+    // context as a privileged return frame.
+    struct spring_tick {
+        uintptr_t first, end, handler, slot;
+    } tick;
     // At most three independent buffers today (replace_file). Fail
     // validation rather than retaining an untracked stack pointer.
     uintptr_t stack_pins[4];

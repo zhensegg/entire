@@ -2,7 +2,7 @@
 
 Springtrap provides two layers of concurrency for Entire x86-64.
 
-- [Springs](springs.md) are cooperative tasks with growable stacks, local
+- [Springs](springs.md) are [preemptible tasks](preemption.md) with growable stacks, local
   storage, timers, joins and [channels](channels.md). Use
   [select](channels.md#select) to wait for a channel operation and
   [scopes](scopes.md) to manage child lifetimes and cancellation.

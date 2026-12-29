@@ -49,6 +49,11 @@ or exit and that an independent gateway ping can finish on the same worker.
 input and foreground restrictions. `slowdisk` verifies that another Spring
 can run during an ordinary file read after an earlier request timed out.
 
+Use `make preempt-check` to exercise [timer preemption](springtrap/preemption.md)
+on 1–32 CPUs. The audit runs `preempttests` with 16 and 128 MiB.
+Every worker must time-slice a pinned infinite loop and retire it on
+cancellation. The single-worker cases also check I/O and timer progress.
+
 Use `make scope-check` on 1–32 CPUs for [structured concurrency](springtrap/scopes.md#coordination-and-tests).
 The audit includes `scopetests` at 16 and 128 MiB. The slow disk case
 checks that a cancelled read cannot modify a reused buffer.
@@ -60,7 +65,7 @@ check FIFO order, exactly-once delivery, close and timeout races, and
 recovery when all Springs are parked. The audit includes `mntests` at 16 and 128 MiB.
 The smaller guest forces partial pool startup and checks rollback.
 
-The audit runs [the cooperative scheduler tests](springtrap/springs.md#reproduce-the-load-tests)
+The audit runs [the single-worker scheduler tests](springtrap/springs.md#reproduce-the-load-tests)
 at 16 and 128 MiB. Use `make spring-check` to include the 1 GiB guest with
 100,000 runnable Springs, one million explicit yields and a second wave
 of timers. Guest CPU counts vary while the runtime uses one worker.

@@ -8,7 +8,15 @@ PHDRS {
 }
 SECTIONS {
     . = 0x100000000;
-    .text : { *(.text .text.*) } :code
+    .text : {
+        /* Timer upcalls may interrupt application instructions only.
+           Exclude libc, allocator, scheduler and both switch paths. */
+        *libspringtrap.a:*(.text .text.*)
+        */lib/*.o(.text .text.*)
+        __spring_text_begin = .;
+        *(.text .text.*)
+        __spring_text_end = .;
+    } :code
     .rodata ALIGN(4096) : { *(.rodata .rodata.*) *(.eh_frame*) } :constants
     .tdata ALIGN(64) : {
         __tls_start = .;

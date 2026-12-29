@@ -55,17 +55,31 @@ int futex_wake(_Atomic unsigned* word, unsigned count) {
     return raw_syscall2(SYS_FUTEX_WAKE, (uintptr_t)word, count);
 }
 
+static _Thread_local unsigned thread_mutex_depth;
+
+int thread_mutex_held(void) {
+    return thread_mutex_depth != 0;
+}
+
+int thread_mutex_trylock(thread_mutex* mutex) {
+    unsigned expected = 0;
+    if (!__atomic_compare_exchange_n(&mutex->state, &expected, 1, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
+    thread_mutex_depth++;
+    return 1;
+}
+
 // 0 = free, 1 = locked, 2 = locked with potential sleepers. Contenders
 // keep the wake chain alive even when a fresh caller wins the fast path.
 void thread_mutex_lock(thread_mutex* mutex) {
-    unsigned expected = 0;
-    if (__atomic_compare_exchange_n(&mutex->state, &expected, 1, 0,
-                                    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+    if (thread_mutex_trylock(mutex)) return;
     while (__atomic_exchange_n(&mutex->state, 2, __ATOMIC_ACQUIRE))
         futex_wait(&mutex->state, 2, FUTEX_FOREVER);
+    thread_mutex_depth++;
 }
 
 void thread_mutex_unlock(thread_mutex* mutex) {
+    thread_mutex_depth--;
     if (__atomic_exchange_n(&mutex->state, 0, __ATOMIC_RELEASE) == 2)
         futex_wake(&mutex->state, 1);
 }

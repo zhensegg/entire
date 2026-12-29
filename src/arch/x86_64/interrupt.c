@@ -198,6 +198,7 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         process_exit(128 + current_task->signal);
     // Reject invalid user return addresses before IRETQ faults in Ring 0.
     if (bad_return) process_exit(139);
+    if (user && (vector == 32 || vector == AP_TICK_VECTOR)) spring_tick(frame);
     if (vector == 32 || vector == AP_TICK_VECTOR || vector == 129) return schedule(frame);
     if (hardware || vector == SPURIOUS_VECTOR) return frame;
     if (vector == 14) {

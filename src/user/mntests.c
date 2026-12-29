@@ -530,7 +530,9 @@ static void load(void) {
     struct st_stats after = stats();
     CHECK(after.yields - before.yields == TASKS * ROUNDS);
     CHECK(after.completed - before.completed == TASKS && !after.live && !after.ready);
-    CHECK(after.dispatches - before.dispatches == TASKS * (ROUNDS + 1));
+    CHECK(after.forced_exits == before.forced_exits);
+    CHECK(after.dispatches - before.dispatches ==
+          TASKS * (ROUNDS + 1) + (after.preemptions - before.preemptions));
     for (unsigned i = 0; i < TASKS; i++) CHECK(progress[i] == ROUNDS);
     unsigned active = 0;
     for (unsigned mask = participants; mask; mask &= mask - 1) active++;

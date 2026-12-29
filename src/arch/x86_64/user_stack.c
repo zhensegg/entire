@@ -1,6 +1,7 @@
 #include "user_stack.h"
 #include "abi/stack.h"
 #include "kernel/uring.h"
+#include "kernel/syscall.h"
 #include "lib/lib.h"
 
 // Sparse two-level index. Zero depth means unreserved. A slot always has
@@ -25,6 +26,51 @@ static struct stack_range* lookup(struct process* p, uintptr_t slot) {
     if (!p->stacks || slot >= STACK_MAX_SLOTS) return NULL;
     struct stack_range* leaf = p->stacks[slot / RANGES];
     return leaf ? &leaf[slot % RANGES] : NULL;
+}
+
+_Static_assert(sizeof(struct interrupt_frame) == SPRING_TICK_FX, "tick register frame");
+
+// Restrict both the entry point and the capture slot to the fixed ELF
+// image. Heap shrink and stack retirement cannot invalidate either one.
+int configure_spring_tick(uintptr_t first, uintptr_t end, uintptr_t handler, uintptr_t slot) {
+    struct task* t = current_task;
+    uintptr_t limit = t->process->heap_start;
+    uintptr_t flags = irq_save();
+    int result = -1;
+    if (first || end || handler || slot) {
+        if (first < USER_IMAGE_BASE || first >= end || end > limit ||
+            handler < USER_IMAGE_BASE || handler >= limit ||
+            (handler >= first && handler < end) ||
+            slot < USER_IMAGE_BASE || slot > limit - SPRING_TICK_SLOT_BYTES ||
+            (slot & 15)) goto out;
+        pte_t entry = vmm_lookup(t->page_dir, handler);
+        if ((entry & (PAGE_PRESENT | PAGE_USER | PAGE_NX)) != (PAGE_PRESENT | PAGE_USER) ||
+            !prepare_user_write((void*)slot, SPRING_TICK_SLOT_BYTES)) goto out;
+    }
+    t->tick = (struct spring_tick){first, end, handler, slot};
+    result = 0;
+out:
+    irq_restore(flags);
+    return result;
+}
+
+// Called with the scheduler lock held, before the native scheduling
+// decision. Do not push anything onto a possibly full Spring stack.
+// The interrupted Ring 3 code and the trampoline share an address space.
+void spring_tick(struct interrupt_frame* frame) {
+    const struct spring_tick* tick = &current_task->tick;
+    if (!tick->handler || frame->rip < tick->first || frame->rip >= tick->end ||
+        frame->rsp < USER_BRK_LIMIT || frame->rsp >= USER_STACK_ARENA) return;
+    uintptr_t slot = (USER_STACK_ARENA - 1 - frame->rsp) / STRIDE;
+    const struct stack_range* range = lookup(current_task->process, slot);
+    if (!range || !range->limit || frame->rsp < slot_top(slot) - range->limit * PAGE_SIZE)
+        return;
+    // Fork can have installed COW since registration.
+    if (!prepare_user_write((void*)tick->slot, sizeof(*frame))) process_exit(139);
+    memcpy((void*)tick->slot, frame, sizeof(*frame));
+    frame->rdi = tick->slot;
+    frame->rip = tick->handler;
+    frame->rflags = 0x202;
 }
 
 // Address-space destruction handles all mapped frames independently.

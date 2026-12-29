@@ -48,6 +48,7 @@ sections. Use `st_init(1)` to run a single worker.
 | --- | --- |
 | `st_init(n)` | Start a pool of 1–32 workers including the initial thread. `ST_AUTO` selects the online CPU count. On partial failure the runtime stops and joins the workers it created. |
 | `st_worker_id()` | Current zero-based worker index or -1 outside a callback. It can change at suspension points. |
+| `st_preempt_disable()`, `st_preempt_enable()` | Nest [short critical sections](preemption.md#critical-sections) that defer timer preemption. |
 | `st_pin()`, `st_unpin()` | Bind the current Spring to its worker until the last matching unpin. Pins nest. An unmatched unpin fails. |
 | `st_spawn(fn, arg)` | Enqueue a callback without running it inline. Returns a nonzero ID or zero on failure. |
 | `st_spawn_sized(fn, arg, bytes)` | Set the stack limit, rounded up to 4 KiB. Accepts 1 through 1,048,576 bytes. |
@@ -57,7 +58,7 @@ sections. Use `st_init(1)` to run a single worker.
 | libc `read` and `write`, `st_read`, `st_write` and their `_timeout` variants | [Transfer data through uring](io.md) while other Springs run. |
 | `st_send`, `st_recv` and their `_timeout` variants | Exchange a word over a [FIFO channel](channels.md). Only the calling Spring parks. |
 | `st_select`, `st_select_timeout` | [Choose one channel operation](channels.md#select) with an optional deadline. |
-| `st_cancel(id)`, `st_cancelled()` | Request or observe [cooperative cancellation](scopes.md#cooperative-cancellation). |
+| `st_cancel(id)`, `st_cancelled()` | Request or observe [cancellation](preemption.md#cancelling-a-loop). |
 | `st_scope(fn, arg)`, `st_scope_fail(code)` | [Run a group](scopes.md) to completion or request cleanup after an error. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
@@ -78,12 +79,13 @@ when every remaining Spring is parked on joins, scopes or untimed channel
 waits. Cancelled operations can return `ST_CANCELLED`.
 
 Keep arguments and referenced objects alive through their last use.
-Returning from a callback completes that Spring. Calling `exit` ends the process. A busy
-loop must yield explicitly. The libc calls [`read`, `write`](io.md) and
+Returning from a callback completes that Spring. Calling `exit` ends the
+process. [Timer preemption](preemption.md) lets other Springs run during
+compute loops. The libc calls [`read`, `write`](io.md) and
 [`uring_wait`](io.md#application-owned-rings) suspend only the calling
 Spring. This includes output via `print` and [ICMP echo](io.md#icmp-echo).
 The libc `sleep` wrapper uses the scheduler timer inside a Spring. Do not
-hold a native mutex across a suspension if another Spring may acquire it.
+hold a native mutex across a suspension.
 
 Joins support multiple waiters. An ID consists of a 32-bit generation and
 a one-based slot number. Repeated joins on a completed ID succeed until
@@ -122,19 +124,20 @@ The pool follows four synchronization rules.
    timer prompts parked workers to recompute their timeouts.
 
 Each drive has a generation. An external join requests a stop when its
-target completes. Workers already dispatching must reach a suspension
-point or return. The leader waits for every worker to acknowledge the
-generation before returning to application code. A callback that never
-yields or a blocking syscall can therefore delay the entire drive.
+target completes. Workers acknowledge the stop on a voluntary suspension,
+a timer preemption or callback return. The leader waits for each worker
+to acknowledge the generation. Native blocking calls and long critical
+sections can delay this step.
 
 ## Context and scheduling
 
-The [assembly switch](../../src/lib/springtrap/context.S) saves RSP, the
+The voluntary [assembly switch](../../src/lib/springtrap/context.S) saves RSP, the
 six SysV callee-saved integer registers and an aligned FXSAVE64 image.
 The return address stays on the suspended stack. A new stack receives a
 synthetic frame with the default x87 control word and MXCSR. The first
 return lands in an assembly stub that calls C with normal ABI alignment.
-The context switch runs entirely in user space. Timers, contention,
+Voluntary switches run entirely in user space. [Timer switches](preemption.md)
+also preserve caller-saved registers and flags. Timers, contention,
 worker parking, allocation, page faults and reclamation can enter the kernel.
 
 FS stays with the native worker. Use `st_local` for Spring-specific state.
@@ -146,9 +149,9 @@ has been freed. An unrelated Spring can still run on the same worker.
 
 The timer queue is a binary min-heap. It uses the 64-bit monotonic PIT
 clock with 10 ms ticks. With runnable work the scheduler samples pending
-timers at least once per 64 dispatches. It always checks before sleeping.
-A deadline makes the Spring eligible to run. The actual delay also
-depends on how often other callbacks yield.
+timers at least once per 64 dispatches and after each expired slice.
+It always checks before sleeping. A deadline makes the Spring eligible
+to run. Native scheduling and other ready work affect the actual delay.
 
 ## Stack mappings and cleanup
 
@@ -156,7 +159,8 @@ The [VM code](../../src/arch/x86_64/user_stack.c) reserves a sparse region
 below the native stack arena with 524,288 possible slots per process.
 Each slot provides up to 1 MiB and a permanent 4 KiB guard. Physical
 memory limits the number of live stacks. The first page contains the
-Spring record at its high end and the initial switch frame below it.
+Spring record including a 688-byte preemption context at its high end
+and the initial switch frame below it.
 The stack budget includes runtime overhead. New mappings are writable,
 user accessible and non-executable.
 
@@ -201,6 +205,7 @@ registers. Application code should use the runtime wrappers.
 | 45 | Stack create | Slot index, page-aligned limit in bytes | Exclusive stack top or zero |
 | 46 | Stack release | Exact top, 0 to release or 1 to keep the top page | 0 or -1 |
 | 47 | Monotonic time | None | 64-bit milliseconds since boot |
+| 48 | [Spring tick](preemption.md#context-and-timing) | First application PC, exclusive end, handler, aligned capture slot. Four zeros unregister. | 0 or -1 |
 
 ## Reproduce the load tests
 
@@ -234,9 +239,10 @@ make BUILD_DIR=build/springs LOCK_ROOT=1 DISK=nvme spring-check
 
 On macOS use `BUILD_DIR=build/springs LOCK_ROOT=1 DISK=nvme ./build_macos.sh spring-check`.
 For a single configuration use `springtests` with `CPUS`.
-The [test program](../../src/user/springtests.c) checks FIFO ordering
-on every round, context preservation, timers, joins, stable stack addresses,
-COW, guard and NX faults, and pending uring buffers. It also runs `exec`
+The [test program](../../src/user/springtests.c) guards its voluntary
+yield loop to check exact FIFO ordering on every round. It checks context
+preservation, timers, joins, stable stack addresses, COW, guard and NX
+faults, and pending uring buffers. It also runs `exec`
 from a Spring and checks memory reclamation after killing a process
 with 128 Springs parked on timers.
 

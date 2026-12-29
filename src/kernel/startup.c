@@ -34,6 +34,7 @@ static void finish_qemu_test(int status) {
 void start_userspace(const char* cmdline) {
     int longmode = has_boot_option(cmdline, "longmode");
     int springio = has_boot_option(cmdline, "springio");
+    int preempt = has_boot_option(cmdline, "preempttests");
     int scopes = has_boot_option(cmdline, "scopetests");
     int mn = has_boot_option(cmdline, "mntests");
     int springs = has_boot_option(cmdline, "springtests");
@@ -101,9 +102,10 @@ void start_userspace(const char* cmdline) {
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (longmode || springio || scopes || mn || springs || threads || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
+    if (longmode || springio || preempt || scopes || mn || springs || threads || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
         file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests")) {
         serial_write(springio ? "entire: Springtrap I/O tests\n" :
+                     preempt ? "entire: Springtrap preemption tests\n" :
                      scopes ? "entire: Springtrap scope tests\n" :
                      mn ? "entire: Springtrap M:N tests\n" :
                      springs ? "entire: Springtrap runtime tests\n" :
@@ -130,6 +132,7 @@ void start_userspace(const char* cmdline) {
                   outage ? elf_load_console("/bin/diskoutage.elf") :
                   slow_disk ? elf_load_console("/bin/slowdisk.elf") : elf_load(
                            springio ? "/bin/springio.elf" :
+                           preempt ? "/bin/preempttests.elf" :
                            scopes ? "/bin/scopetests.elf" :
                            mn ? "/bin/mntests.elf" :
                            springs ? "/bin/springtests.elf" :

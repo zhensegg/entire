@@ -12,9 +12,26 @@ enum state { READY, RUNNING, SLEEPING, WAITING, CHANNEL_WAIT, SCOPE_WAIT, IO_WAI
 
 struct worker;
 
+// Shared layout with the x86-64 interrupt frame and context.S. Keep a
+// full image in each Spring so preemption can never require allocation.
+struct tick_context {
+    uintptr_t frame[22];
+    unsigned char fx[512];
+} __attribute__((aligned(16)));
+
+struct tick_slot {
+    struct tick_context capture;
+    uintptr_t scheduler_sp;
+};
+_Static_assert(offsetof(struct tick_context, fx) == SPRING_TICK_FX, "timer FXSAVE offset");
+_Static_assert(offsetof(struct tick_slot, scheduler_sp) == SPRING_TICK_SP, "timer scheduler offset");
+_Static_assert(SPRING_TICK_SP + sizeof(uintptr_t) == SPRING_TICK_SLOT_BYTES, "tick slot size");
+
 // Stable for the lifetime of the Spring, even when the slot array moves.
 struct spring {
+    struct tick_context saved;
     uintptr_t sp;
+    unsigned interrupted, grace, guarded;
     st_id id;
     st_fn fn;
     void *arg, *local;
@@ -92,7 +109,9 @@ struct worker {
     unsigned index;
     int tid;
     struct spring* current;
-    uintptr_t scheduler_sp;
+    struct tick_slot tick;
+    _Atomic unsigned registered;
+    _Atomic uint64_t preemptions, forced_exits;
     _Atomic uint64_t dispatches, yields, migrations;
     uint64_t watch, raw;
     unsigned cancel_io; // under control, serviced only by the ring owner
@@ -119,7 +138,15 @@ static unsigned epoch;
 static _Thread_local struct worker* self;
 
 extern void st_enter(void);
-extern void st_switch(uintptr_t* save, uintptr_t restore);
+extern int st_switch(uintptr_t* save, uintptr_t restore);
+extern int st_resume(uintptr_t* save, const struct tick_context* restore);
+extern void st_tick(void);
+extern char __spring_text_begin[], __spring_text_end[];
+
+static int register_tick(struct worker* w) {
+    return raw_syscall4(SYS_SPRING_TICK, (uintptr_t)__spring_text_begin,
+                        (uintptr_t)__spring_text_end, (uintptr_t)st_tick, (uintptr_t)&w->tick);
+}
 
 static struct spring* current(void) {
     return self ? self->current : NULL;
@@ -128,7 +155,7 @@ static struct spring* current(void) {
 // Re-read FS on every suspension. Inlining into start() lets GCC hoist
 // the TLS base across a callback that may resume on a different worker.
 static __attribute__((noipa)) void suspend(void) {
-    st_switch(&self->current->sp, self->scheduler_sp);
+    st_switch(&self->current->sp, self->tick.scheduler_sp);
 }
 
 static void start(void) {
@@ -162,10 +189,7 @@ static void init_frame(struct spring* s) {
 // sleeping mutex when the holder has been descheduled.
 static void lock(thread_mutex* m) {
     for (unsigned i = 0; i < 128; i++) {
-        unsigned expected = 0;
-        if (!__atomic_load_n(&m->state, __ATOMIC_RELAXED) &&
-            __atomic_compare_exchange_n(&m->state, &expected, 1, 0,
-                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return;
+        if (!__atomic_load_n(&m->state, __ATOMIC_RELAXED) && thread_mutex_trylock(m)) return;
         asm volatile("pause");
     }
     thread_mutex_lock(m);
@@ -338,6 +362,7 @@ static void stop_pool(unsigned created) {
     if (created > 1) futex_wake(&rt.phase, ~0u);
     for (unsigned i = 1; i < created; i++)
         thread_join(rt.pool[i].tid, NULL);
+    raw_syscall4(SYS_SPRING_TICK, 0, 0, 0, 0);
     self = NULL;
 }
 
@@ -347,6 +372,7 @@ int st_init(unsigned workers) {
     if (!workers || workers > ST_MAX_WORKERS) return -1;
     rt = (struct runtime){.first_free = NO_SLOT, .floor = epoch,
                           .highest = epoch, .n = workers};
+    if (register_tick(&rt.pool[0])) return -1;
     self = &rt.pool[0];
     for (unsigned i = 1; i < workers; i++) {
         struct worker* w = &rt.pool[i];
@@ -354,6 +380,14 @@ int st_init(unsigned workers) {
         w->tid = thread_create(worker_main, w);
         if (w->tid < 0) {
             stop_pool(i);
+            return -1;
+        }
+    }
+    for (unsigned i = 1; i < workers; i++) {
+        struct worker* w = &rt.pool[i];
+        while (!w->registered) futex_wait(&w->registered, 0, FUTEX_FOREVER);
+        if (w->registered != 1) {
+            stop_pool(workers);
             return -1;
         }
     }
@@ -390,6 +424,8 @@ int st_stats(struct st_stats* out) {
         snapshot.active_workers += runs != 0;
         snapshot.dispatches += runs;
         snapshot.yields += w->yields;
+        snapshot.preemptions += w->preemptions;
+        snapshot.forced_exits += w->forced_exits;
         snapshot.migrations += w->migrations;
     }
     thread_mutex_unlock(&rt.control);
@@ -460,6 +496,20 @@ st_id st_current(void) {
 
 int st_worker_id(void) {
     return current() ? (int)self->index : -1;
+}
+
+int st_preempt_disable(void) {
+    struct spring* s = current();
+    if (!s || s->guarded == ~0u) return -1;
+    s->guarded++;
+    return 0;
+}
+
+int st_preempt_enable(void) {
+    struct spring* s = current();
+    if (!s || !s->guarded) return -1;
+    s->guarded--;
+    return 0;
 }
 
 int st_pin(void) {
@@ -1070,9 +1120,9 @@ static void finish(struct spring* s) {
 // half-saved context or even run the same stack concurrently.
 static void returned(struct worker* w, struct spring* s) {
     if (s->state == READY) {
-        w->yields++;
+        if (!s->interrupted) w->yields++;
         lock(&w->lock);
-        append(s->pins ? &w->bound : &w->mobile, s);
+        append(s->pins || s->interrupted ? &w->bound : &w->mobile, s);
         int share = w->mobile.count && w->mobile.count + w->bound.count > 1;
         w->available = w->mobile.count;
         thread_mutex_unlock(&w->lock);
@@ -1144,6 +1194,38 @@ static struct spring* find_work(struct worker* w) {
     return s;
 }
 
+// An interrupted instruction may have live TLS addresses. Keep its
+// continuation on this worker until the next ordinary suspension.
+// Two application ticks avoid slicing short callbacks that merely
+// happened to start just before a tick. No lock is held on dispatch.
+static int dispatch_spring(struct worker* w, struct spring* s) {
+    uintptr_t* save = &w->tick.scheduler_sp;
+    int tick = s->interrupted ? st_resume(save, &s->saved) : st_switch(save, s->sp);
+    unsigned samples = 0;
+    while (tick) {
+        if (!thread_mutex_held() && !s->guarded && ++samples == 2) {
+            w->preemptions++;
+            // Give cooperative cancellation a final slice for cleanup.
+            // A second expiry without any suspension retires the saved
+            // stack through the normal join, scope and recycling path.
+            if (s->cancelled && s->grace) {
+                w->forced_exits++;
+                s->state = FINISHED;
+            } else {
+                s->grace = s->cancelled;
+                s->saved = w->tick.capture;
+                s->interrupted = 1;
+                s->state = READY;
+            }
+            return 1;
+        }
+        tick = st_resume(save, &w->tick.capture);
+    }
+    s->interrupted = 0;
+    s->grace = 0;
+    return 0;
+}
+
 static void schedule(struct worker* w) {
     unsigned budget = TIMER_INTERVAL;
     while (rt.running) {
@@ -1160,7 +1242,8 @@ static void schedule(struct worker* w) {
         s->state = RUNNING;
         w->dispatches++;
         w->current = s;
-        st_switch(&w->scheduler_sp, s->sp);
+        // Poll timers and I/O on the very next dispatch after a long slice.
+        if (dispatch_spring(w, s)) budget = 0;
         w->current = NULL;
         returned(w, s);
     }
@@ -1171,6 +1254,8 @@ static void schedule(struct worker* w) {
 // have returned to their scheduler stacks and acknowledged the stop.
 static int worker_main(void* arg) {
     self = arg;
+    self->registered = register_tick(self) ? 2 : 1;
+    futex_wake(&self->registered, 1);
     unsigned seen = 0;
     for (;;) {
         unsigned phase = rt.phase;
@@ -1187,6 +1272,8 @@ static int worker_main(void* arg) {
 
 static int drive(struct spring* target) {
     if (self != &rt.pool[0] || self->current || rt.running) return -1;
+    // A native lock held by the leader would mask the whole drive.
+    if (thread_mutex_held()) return -1;
     if (stalled()) return ST_DEADLOCK;
     rt.drive_result = 0;
     if (rt.stats.live) {

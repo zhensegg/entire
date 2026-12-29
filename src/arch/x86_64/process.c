@@ -110,6 +110,7 @@ int fork_process(const struct interrupt_frame* frame) {
     p->heap_start = parent->heap_start;
     p->heap_end = parent->heap_end;
     p->task->fs_base = current_task->fs_base;
+    p->task->tick = current_task->tick;
     memcpy(p->name, parent->name, sizeof(p->name));
     *p->task->frame = *frame;
     p->task->frame->rax = 0;
@@ -130,6 +131,7 @@ int exec_process(struct interrupt_frame* frame, const char* path, const char* ar
     current_task->page_dir = image.page_dir;
     activate_address_space(image.page_dir);
     install_image(current_task->process, &image, frame, path);
+    current_task->tick = (struct spring_tick){0};
     current_task->fs_base = 0;
     set_fs_base(0);
     reset_fx();
