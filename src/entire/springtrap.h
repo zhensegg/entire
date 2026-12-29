@@ -19,10 +19,15 @@ struct st_stats {
     unsigned io_waiting, io_peak;
     unsigned workers, active_workers;
     unsigned live, peak, ready, sleeping, waiting, cached, retired;
+    uint64_t channel_sent, channel_received, channel_timeouts;
+    unsigned channel_waiting;
 };
 
 // One pool per process. Init, run and shutdown belong to the initial
-// thread. ST_AUTO selects the number of online CPUs.
+// thread. ST_AUTO selects the number of online CPUs. A drive (st_run
+// or external st_join) returns ST_DEADLOCK if all remaining Springs
+// are blocked on joins and untimed channel operations.
+#define ST_DEADLOCK (-4)
 int st_init(unsigned workers);
 int st_run(void);
 int st_shutdown(void);
@@ -40,6 +45,20 @@ int st_worker_id(void);
 int st_pin(void);
 int st_unpin(void);
 int st_sleep(unsigned milliseconds);
+
+// FIFO channels carry one machine word per message. Capacity zero
+// requires a direct handoff. Only a Spring may send or receive.
+// Calls return 0, ST_CLOSED, ST_TIMEOUT or -1. Zero ms probes once.
+#define ST_CLOSED (-2)
+typedef struct st_channel st_channel;
+st_channel* st_channel_create(size_t capacity);
+int st_send(st_channel* channel, uintptr_t value);
+int st_recv(st_channel* channel, uintptr_t* out);
+int st_send_timeout(st_channel* channel, uintptr_t value, unsigned ms);
+int st_recv_timeout(st_channel* channel, uintptr_t* out, unsigned ms);
+int st_channel_close(st_channel* channel);
+// Destroy a closed channel from the idle leader after its last user.
+int st_channel_destroy(st_channel* channel);
 
 // Suspend the calling Spring until one transfer finishes. Timed calls
 // detach the buffer on timeout. A write may already have reached disk.

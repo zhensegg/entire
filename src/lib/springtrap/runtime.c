@@ -8,7 +8,7 @@
 #define STEAL_LIMIT 32u
 #define NO_SLOT (~0u)
 
-enum state { READY, RUNNING, SLEEPING, WAITING, IO_WAIT, FINISHED };
+enum state { READY, RUNNING, SLEEPING, WAITING, CHANNEL_WAIT, IO_WAIT, FINISHED };
 
 struct worker;
 
@@ -20,6 +20,8 @@ struct spring {
     void *arg, *local;
     struct spring *next, *prev, *waiting_on, *joiners;
     struct worker* last;
+    struct channel_wait* channel;
+    unsigned timer_pos; // One-based heap position, zero when untimed.
     uint64_t deadline;
     struct uring_cqe* cqes;
     int io_result, max_cqes;
@@ -35,6 +37,21 @@ struct slot {
 struct queue {
     struct spring *head, *tail;
     unsigned count;
+};
+
+struct st_channel {
+    struct queue senders, receivers;
+    size_t capacity, head, count;
+    int closed;
+    uintptr_t data[];
+};
+
+// Lives on the caller's suspended stack. Never publish an application
+// output pointer to another worker. Copy out only after resumption.
+struct channel_wait {
+    struct queue* queue;
+    uintptr_t value;
+    int result;
 };
 
 struct lane {
@@ -57,7 +74,7 @@ struct worker {
     struct lane lanes[URING_MAX_RINGS];
 } __attribute__((aligned(64)));
 
-// control protects the slot table, timers, lifecycle, join graph and
+// control protects slots, timers, channels, lifecycle, joins and
 // parking protocol. Lock order: control -> one queue. Local dispatch and
 // yield need only their queue. No callback runs with either lock held.
 struct runtime {
@@ -67,6 +84,7 @@ struct runtime {
     struct slot* slots;
     unsigned capacity, used, first_free, floor, highest;
     unsigned n, cursor;
+    int drive_result;
     _Atomic unsigned running, phase, pending, stopping, idle, timers;
     struct st_stats stats;
 };
@@ -603,39 +621,193 @@ int st_sleep(unsigned ms) {
     return 0;
 }
 
-static void insert_timer(struct spring* s) {
-    unsigned pos = rt.stats.sleeping++;
+// A timed channel wait may complete anywhere in the heap. Track each
+// move so a match or close can withdraw its timer in O(log n).
+static void place_timer(unsigned pos, struct spring* s) {
+    rt.slots[pos].timer = s;
+    s->timer_pos = pos + 1;
+}
+
+static unsigned sift_up(unsigned pos, struct spring* s) {
     while (pos) {
         unsigned parent = (pos - 1) / 2;
         if (rt.slots[parent].timer->deadline <= s->deadline) break;
-        rt.slots[pos].timer = rt.slots[parent].timer;
+        place_timer(pos, rt.slots[parent].timer);
         pos = parent;
     }
-    rt.slots[pos].timer = s;
-    rt.timers = rt.stats.sleeping;
+    place_timer(pos, s);
+    return pos;
+}
+
+static void insert_timer(struct spring* s) {
+    unsigned pos = sift_up(rt.timers, s);
+    rt.timers++;
     // Every parked worker must recalculate an earlier deadline. A lone
     // designated timer waiter might block inside its next callback.
     if (!pos) while (rt.idle) notify_one();
 }
 
-static void expire(uint64_t now) {
-    while (rt.stats.sleeping && rt.slots[0].timer->deadline <= now) {
-        enqueue(self, rt.slots[0].timer);
-        unsigned n = --rt.stats.sleeping;
-        struct spring* last = rt.slots[n].timer;
-        unsigned pos = 0;
-        while (2 * pos + 1 < n) {
-            unsigned child = 2 * pos + 1;
-            if (child + 1 < n && rt.slots[child + 1].timer->deadline <
-                                 rt.slots[child].timer->deadline) child++;
-            if (last->deadline <= rt.slots[child].timer->deadline) break;
-            rt.slots[pos].timer = rt.slots[child].timer;
-            pos = child;
-        }
-        rt.slots[pos].timer = last;
-        rt.slots[n].timer = NULL;
+static void remove_timer(struct spring* s) {
+    unsigned pos = s->timer_pos - 1;
+    s->timer_pos = 0;
+    unsigned n = --rt.timers;
+    struct spring* last = rt.slots[n].timer;
+    rt.slots[n].timer = NULL;
+    if (pos == n || sift_up(pos, last) != pos) return;
+    while (2 * pos + 1 < n) {
+        unsigned child = 2 * pos + 1;
+        if (child + 1 < n && rt.slots[child + 1].timer->deadline <
+                             rt.slots[child].timer->deadline) child++;
+        if (last->deadline <= rt.slots[child].timer->deadline) break;
+        place_timer(pos, rt.slots[child].timer);
+        pos = child;
     }
-    rt.timers = rt.stats.sleeping;
+    place_timer(pos, last);
+}
+
+// Match, close and timeout all claim a waiter under control. Remove both
+// links before enqueue, which can publish the stack to another CPU.
+static void wake_channel(struct spring* s, int result) {
+    struct channel_wait* wait = s->channel;
+    struct queue* q = wait->queue;
+    if (s->prev) s->prev->next = s->next;
+    else q->head = s->next;
+    if (s->next) s->next->prev = s->prev;
+    else q->tail = s->prev;
+    q->count--;
+    if (s->timer_pos) remove_timer(s);
+    rt.stats.channel_waiting--;
+    if (result == ST_TIMEOUT) rt.stats.channel_timeouts++;
+    wait->result = result;
+    s->channel = NULL;
+    enqueue(self, s);
+}
+
+static void expire(uint64_t now) {
+    while (rt.timers && rt.slots[0].timer->deadline <= now) {
+        struct spring* s = rt.slots[0].timer;
+        if (s->state == CHANNEL_WAIT) wake_channel(s, ST_TIMEOUT);
+        else {
+            remove_timer(s);
+            rt.stats.sleeping--;
+            enqueue(self, s);
+        }
+    }
+}
+
+st_channel* st_channel_create(size_t capacity) {
+    if (!self || capacity > ((size_t)-1 - sizeof(st_channel)) / sizeof(uintptr_t))
+        return NULL;
+    st_channel* c = malloc(sizeof(*c) + capacity * sizeof(uintptr_t));
+    if (c) *c = (st_channel){.capacity = capacity};
+    return c;
+}
+
+int st_channel_close(st_channel* c) {
+    if (!self || !c) return -1;
+    lock(&rt.control);
+    int result = c->closed ? ST_CLOSED : 0;
+    c->closed = 1;
+    while (c->senders.head) wake_channel(c->senders.head, ST_CLOSED);
+    while (c->receivers.head) wake_channel(c->receivers.head, ST_CLOSED);
+    thread_mutex_unlock(&rt.control);
+    return result;
+}
+
+int st_channel_destroy(st_channel* c) {
+    if (self != &rt.pool[0] || rt.running || !c || !c->closed) return -1;
+    free(c);
+    return 0;
+}
+
+static void buffer_push(st_channel* c, uintptr_t value) {
+    c->data[(c->head + c->count) % c->capacity] = value;
+    c->count++;
+    rt.stats.channel_sent++;
+}
+
+// NULL out means send. A negative wait means no deadline. In the full
+// buffer case refill before unlocking so a new producer cannot overtake
+// the oldest queued sender.
+static int channel_op(st_channel* c, uintptr_t value, uintptr_t* out, long ms) {
+    struct spring* s = current();
+    if (!s || !c) return -1;
+    int result = 0;
+    lock(&rt.control);
+    if (!out && c->closed) result = ST_CLOSED;
+    else if (!out && c->receivers.head) {
+        struct spring* peer = c->receivers.head;
+        peer->channel->value = value;
+        wake_channel(peer, 0);
+        rt.stats.channel_sent++;
+        rt.stats.channel_received++;
+    } else if (!out && c->count < c->capacity) {
+        buffer_push(c, value);
+    } else if (out && c->count) {
+        value = c->data[c->head];
+        c->head = (c->head + 1) % c->capacity;
+        c->count--;
+        rt.stats.channel_received++;
+        if (c->senders.head) {
+            buffer_push(c, c->senders.head->channel->value);
+            wake_channel(c->senders.head, 0);
+        }
+    } else if (out && c->senders.head) {
+        value = c->senders.head->channel->value;
+        wake_channel(c->senders.head, 0);
+        rt.stats.channel_sent++;
+        rt.stats.channel_received++;
+    } else if (c->closed) result = ST_CLOSED;
+    else if (!ms) result = ST_TIMEOUT;
+    else {
+        struct channel_wait wait = {.queue = out ? &c->receivers : &c->senders,
+                                    .value = value};
+        s->state = CHANNEL_WAIT;
+        s->channel = &wait;
+        append(wait.queue, s);
+        rt.stats.channel_waiting++;
+        if (ms > 0) {
+            s->deadline = now_ms() + ms;
+            insert_timer(s);
+        }
+        suspend(); // returned() unlocks control after the switch
+        if (!wait.result && out) *out = wait.value;
+        return wait.result;
+    }
+    thread_mutex_unlock(&rt.control);
+    if (!result && out) *out = value;
+    return result;
+}
+
+int st_send(st_channel* c, uintptr_t value) {
+    return channel_op(c, value, NULL, -1);
+}
+
+int st_recv(st_channel* c, uintptr_t* out) {
+    return out ? channel_op(c, 0, out, -1) : -1;
+}
+
+int st_send_timeout(st_channel* c, uintptr_t value, unsigned ms) {
+    return channel_op(c, value, NULL, ms);
+}
+
+int st_recv_timeout(st_channel* c, uintptr_t* out, unsigned ms) {
+    return out ? channel_op(c, 0, out, ms) : -1;
+}
+
+static void stop_drive(int result) {
+    rt.drive_result = result;
+    rt.target = NULL;
+    rt.running = 0;
+    while (rt.idle) notify_one();
+}
+
+// All possible channel peers are Springs. With only indefinite channel
+// waits and joins left there is no internal wake source. Return control
+// to the leader, preserving the queues for a close or a new producer.
+static int stalled(void) {
+    return rt.stats.live && !rt.timers &&
+           rt.stats.live == rt.stats.waiting + rt.stats.channel_waiting;
 }
 
 static void finish(struct spring* s) {
@@ -649,11 +821,7 @@ static void finish(struct spring* s) {
     rt.slots[s->index].active = NULL;
     rt.stats.live--;
     rt.stats.completed++;
-    if (!rt.stats.live || s == rt.target) {
-        rt.target = NULL;
-        rt.running = 0;
-        while (rt.idle) notify_one();
-    }
+    if (!rt.stats.live || s == rt.target) stop_drive(0);
     recycle(s, s->cacheable && rt.slots[s->index].generation != ~0u &&
                rt.stats.cached < CACHE_LIMIT);
 }
@@ -676,16 +844,19 @@ static void returned(struct worker* w, struct spring* s) {
         }
         return;
     }
-    // st_join passes control to this scheduler on the same native
-    // thread. Completion cannot publish a waiter until this unlock.
-    if (s->state != WAITING) {
+    // Join and channel waits pass control to this scheduler on the
+    // same native thread. No waiter can be published until this unlock.
+    if (s->state != WAITING && s->state != CHANNEL_WAIT) {
         lock(&rt.control);
         if (s->state == IO_WAIT) {
             if (++rt.stats.io_waiting > rt.stats.io_peak)
                 rt.stats.io_peak = rt.stats.io_waiting;
-        } else if (s->state == SLEEPING) insert_timer(s);
-        else finish(s);
+        } else if (s->state == SLEEPING) {
+            rt.stats.sleeping++;
+            insert_timer(s);
+        } else finish(s);
     }
+    if (rt.running && stalled()) stop_drive(ST_DEADLOCK);
     thread_mutex_unlock(&rt.control);
 }
 
@@ -770,6 +941,8 @@ static int worker_main(void* arg) {
 
 static int drive(struct spring* target) {
     if (self != &rt.pool[0] || self->current || rt.running) return -1;
+    if (stalled()) return ST_DEADLOCK;
+    rt.drive_result = 0;
     if (rt.stats.live) {
         rt.target = target;
         rt.pending = rt.n - 1;
@@ -781,7 +954,7 @@ static int drive(struct spring* target) {
         while ((left = rt.pending)) futex_wait(&rt.pending, left, FUTEX_FOREVER);
     }
     collect();
-    return 0;
+    return rt.drive_result;
 }
 
 int st_run(void) {

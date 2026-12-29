@@ -288,6 +288,220 @@ static void partial_start(void) {
     print("MN_PARTIAL_OK\n");
 }
 
+static st_channel* channel;
+
+static void receive_closed(void* unused) {
+    (void)unused;
+    uintptr_t value = 99;
+    CHECK(st_recv(channel, &value) == ST_CLOSED && value == 99);
+}
+
+static void join_receiver(void* unused) {
+    (void)unused;
+    st_id id = st_spawn(receive_closed, NULL);
+    CHECK(id && !st_join(id));
+}
+
+static void receive_word(void* unused) {
+    (void)unused;
+    uintptr_t value;
+    CHECK(!st_recv(channel, &value) && value == ~(uintptr_t)0);
+}
+
+static void send_word(void* unused) {
+    (void)unused;
+    CHECK(!st_send_timeout(channel, ~(uintptr_t)0, 0));
+}
+
+static void blocked_sender(void* arg) {
+    int result = st_send_timeout(channel, (uintptr_t)arg, 60000);
+    CHECK(result == ((uintptr_t)arg == 5 ? ST_CLOSED : 0));
+}
+
+static void drain_words(void* unused) {
+    (void)unused;
+    uintptr_t word = 42;
+    CHECK(st_recv(channel, NULL) == -1 && st_send(NULL, 1) == -1);
+    CHECK(stats().channel_waiting == 3);
+    CHECK(st_send_timeout(channel, 6, 0) == ST_TIMEOUT);
+    CHECK(!st_recv_timeout(channel, &word, 0) && word == 1);
+    CHECK(!st_recv(channel, &word) && word == 2);
+    CHECK(!st_channel_close(channel) && st_channel_close(channel) == ST_CLOSED);
+    CHECK(st_send(channel, 6) == ST_CLOSED);
+    CHECK(!st_recv(channel, &word) && word == 3);
+    CHECK(!st_recv(channel, &word) && word == 4);
+    CHECK(st_recv_timeout(channel, &word, 0) == ST_CLOSED && word == 4);
+    CHECK(st_channel_destroy(channel) == -1);
+}
+
+static void deadline_receiver(void* arg) {
+    uintptr_t index = (uintptr_t)arg, word = 77;
+    int result = st_recv_timeout(channel, &word, index == 1 ? 20 : 60000);
+    if (index == 1) CHECK(result == ST_TIMEOUT && word == 77);
+    else CHECK(!result && word == index);
+}
+
+static void after_deadline(void* unused) {
+    (void)unused;
+    // The middle receiver has timed out. Both neighbors must still be
+    // linked and their long deadlines must disappear on delivery.
+    CHECK(stats().channel_waiting == 2);
+    CHECK(!st_send(channel, 0) && !st_send(channel, 2));
+    CHECK(st_send_timeout(channel, 8, 20) == ST_TIMEOUT);
+    uintptr_t word = 42;
+    CHECK(st_recv_timeout(channel, &word, 0) == ST_TIMEOUT && word == 42);
+}
+
+static void channel_basics(void) {
+    CHECK(!st_init(1) && !st_channel_create((size_t)-1));
+    channel = st_channel_create(2);
+    CHECK(channel && st_send(channel, 1) == -1 && st_channel_destroy(channel) == -1);
+    for (uintptr_t i = 1; i <= 5; i++) CHECK(st_spawn(blocked_sender, (void*)i));
+    CHECK(st_spawn(drain_words, NULL) && !st_run() && !st_channel_destroy(channel));
+    CHECK(stats().channel_sent == 4 && stats().channel_received == 4);
+
+    channel = st_channel_create(0);
+    CHECK(channel);
+    CHECK(st_spawn(deadline_receiver, NULL));
+    st_id middle = st_spawn(deadline_receiver, (void*)1);
+    CHECK(middle && st_spawn(deadline_receiver, (void*)2));
+    CHECK(!st_join(middle) && stats().channel_waiting == 2 && !stats().sleeping);
+    CHECK(st_spawn(after_deadline, NULL));
+    CHECK(!st_run() && stats().channel_timeouts == 2 && !stats().channel_waiting);
+    CHECK(!st_channel_close(channel) && !st_channel_destroy(channel));
+    CHECK(!st_shutdown());
+    print("MN_CHANNEL_FIFO_OK\n");
+}
+
+static void channel_recovery(void) {
+    channel = st_channel_create(0);
+    CHECK(channel && st_spawn(receive_word, NULL));
+    CHECK(st_run() == ST_DEADLOCK && st_run() == ST_DEADLOCK && st_shutdown() < 0);
+    CHECK(st_spawn(send_word, NULL) && !st_run());
+    st_id id = st_spawn(join_receiver, NULL);
+    CHECK(id && st_join(id) == ST_DEADLOCK);
+    CHECK(stats().waiting == 1 && stats().channel_waiting == 1);
+    CHECK(!st_channel_close(channel) && !st_join(id) && !st_run());
+    CHECK(!stats().live && !st_channel_destroy(channel));
+    print("MN_CHANNEL_RECOVERY_OK\n");
+}
+
+#define PRODUCERS 64
+#define WORDS 128
+static _Atomic unsigned delivered[PRODUCERS * WORDS], remaining;
+
+static void producer(void* arg) {
+    uintptr_t base = (uintptr_t)arg * WORDS;
+    for (unsigned i = 0; i < WORDS; i++) {
+        uintptr_t word = base + i;
+        CHECK(!(i & 1 ? st_send(channel, word) : st_send_timeout(channel, word, 30000)));
+    }
+    if (!--remaining) CHECK(!st_channel_close(channel));
+}
+
+static void consumer(void* arg) {
+    unsigned pinned = (uintptr_t)arg & 1;
+    int owner = st_worker_id();
+    if (pinned) CHECK(!st_pin());
+    for (;;) {
+        uintptr_t word;
+        int result = st_recv_timeout(channel, &word, 30000);
+        if (result == ST_CLOSED) break;
+        CHECK(!result && word < PRODUCERS * WORDS && !delivered[word]++);
+        if (!(word % 31)) CHECK(!st_yield());
+    }
+    if (pinned) CHECK(st_worker_id() == owner && !st_unpin());
+}
+
+static void channel_load(unsigned capacity) {
+    struct st_stats before = stats();
+    channel = st_channel_create(capacity);
+    CHECK(channel);
+    remaining = PRODUCERS;
+    for (uintptr_t i = 0; i < PRODUCERS; i++) CHECK(st_spawn(consumer, (void*)i));
+    for (uintptr_t i = 0; i < PRODUCERS; i++) CHECK(st_spawn(producer, (void*)i));
+    CHECK(!st_run() && !st_channel_destroy(channel));
+    struct st_stats after = stats();
+    CHECK(after.channel_sent - before.channel_sent == PRODUCERS * WORDS);
+    CHECK(after.channel_received - before.channel_received == PRODUCERS * WORDS);
+    CHECK(!after.channel_waiting && !after.live && !after.ready);
+    CHECK(after.channel_timeouts == before.channel_timeouts);
+    for (unsigned i = 0; i < PRODUCERS * WORDS; i++) CHECK(delivered[i]-- == 1);
+}
+
+#define RACERS 96
+static _Atomic unsigned expired, matched, closed, accepted;
+
+static void race_receiver(void* arg) {
+    uintptr_t index = (uintptr_t)arg, value = 0;
+    int result = st_recv_timeout(channel, &value, 10 + (index * 37 % 8) * 10);
+    if (!result) {
+        CHECK(value == 123);
+        matched++;
+    } else {
+        CHECK(!value);
+        if (result == ST_TIMEOUT) expired++;
+        else {
+            CHECK(result == ST_CLOSED);
+            closed++;
+        }
+    }
+}
+
+static void race_sender(void* unused) {
+    (void)unused;
+    CHECK(!st_sleep(20));
+    for (unsigned i = 0; i < RACERS / 2; i++) {
+        int result = st_send_timeout(channel, 123, 10);
+        if (result == ST_CLOSED) break;
+        if (!result) accepted++;
+        else CHECK(result == ST_TIMEOUT);
+        CHECK(!st_yield());
+    }
+}
+
+static void race_close(void* unused) {
+    (void)unused;
+    CHECK(!st_sleep(40) && !st_channel_close(channel));
+}
+
+// Match, timeout and close may win in any order. An accepted word must
+// have exactly one receiver, and every receiver must finish exactly once.
+static void channel_race(void) {
+    for (unsigned round = 0; round < 4; round++) {
+        channel = st_channel_create(0);
+        CHECK(channel);
+        expired = matched = closed = accepted = 0;
+        for (uintptr_t i = 0; i < RACERS; i++) CHECK(st_spawn(race_receiver, (void*)i));
+        CHECK(st_spawn(race_sender, NULL) && st_spawn(race_close, NULL));
+        CHECK(!st_run() && !st_channel_destroy(channel));
+        CHECK(matched == accepted && matched + expired + closed == RACERS);
+        CHECK(!stats().channel_waiting && !stats().sleeping && !stats().live);
+    }
+    print("MN_CHANNEL_RACE_OK\n");
+}
+
+static void read_to_channel(void* unused) {
+    (void)unused;
+    char byte;
+    CHECK(st_read_timeout(pipes[0], &byte, 1, 30) == ST_TIMEOUT);
+    CHECK(!st_send(channel, 123));
+}
+
+static void from_channel(void* unused) {
+    (void)unused;
+    uintptr_t word;
+    CHECK(!st_recv(channel, &word) && word == 123);
+}
+
+static void channel_io(void) {
+    channel = st_channel_create(0);
+    CHECK(channel && !pipe(pipes));
+    CHECK(st_spawn(from_channel, NULL) && st_spawn(read_to_channel, NULL));
+    CHECK(!st_run() && !st_channel_close(channel) && !st_channel_destroy(channel));
+    CHECK(!close(pipes[0]) && !close(pipes[1]));
+}
+
 #define TASKS 1024
 #define ROUNDS 1024
 static _Atomic unsigned progress[TASKS], participants;
@@ -331,10 +545,17 @@ int main(void) {
     cpus = thread_cpu_count();
     pins();
     migration();
+    channel_basics();
     CHECK(!st_init(ST_AUTO));
     topology();
     joins();
     phases();
+    channel_recovery();
+    channel_race();
+    channel_io();
+    channel_load(0);
+    channel_load(7);
+    print("MN_CHANNEL_LOAD_OK\n");
     load();
     CHECK(!st_shutdown());
     terminate();

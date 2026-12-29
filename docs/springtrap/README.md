@@ -3,7 +3,7 @@
 Springtrap provides two layers of concurrency for Entire x86-64.
 
 - [Springs](springs.md) are cooperative tasks with growable stacks, local
-  storage, timers and joins. The [M:N scheduler](springs.md#work-stealing)
+  storage, timers, joins and [channels](channels.md). The [M:N scheduler](springs.md#work-stealing)
   distributes them over a pool of up to 32 native workers.
 - Native workers are preemptible kernel tasks with static ELF TLS, private
   futexes and a mutex in libc. Their API is documented below.

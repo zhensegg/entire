@@ -55,6 +55,7 @@ sections. Use `st_init(1)` to run a single worker.
 | `st_yield()` | Move the current Spring to the tail and switch to the scheduler. |
 | `sleep(ms)` or `st_sleep(ms)` | Park the current Spring. Zero is equivalent to yield. |
 | libc `read` and `write`, `st_read`, `st_write` and their `_timeout` variants | [Transfer data through uring](io.md) while other Springs run. |
+| `st_send`, `st_recv` and their `_timeout` variants | Exchange a word over a [FIFO channel](channels.md). Only the calling Spring parks. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
 | `st_set_local(ptr)`, `st_local()` | Store or read one caller-owned pointer per Spring. Starts at NULL. C thread-local variables remain shared by Springs on the same thread. |
@@ -67,9 +68,13 @@ quiescent. Within a drive, a nested spawn can start on a different worker
 before its caller receives the ID. Publish inputs before spawning. Avoid
 `thread_exit` and direct joins of runtime-owned native threads.
 
-Status calls return 0 on success and -1 on failure. Keep the arguments
-and any referenced objects alive through their last use. Returning from a
-callback completes that Spring. Calling `exit` ends the process. A busy
+Status calls normally return 0 on success and -1 on failure.
+[Channel operations](channels.md#delivery-and-lifetime) also report close
+and timeout. A drive returns [`ST_DEADLOCK`](channels.md#scheduling-and-recovery)
+when every remaining Spring is parked on joins or untimed channel waits.
+
+Keep arguments and referenced objects alive through their last use.
+Returning from a callback completes that Spring. Calling `exit` ends the process. A busy
 loop must yield explicitly. The libc calls [`read`, `write`](io.md) and
 [`uring_wait`](io.md#application-owned-rings) suspend only the calling
 Spring. This includes output via `print` and [ICMP echo](io.md#icmp-echo).
@@ -101,7 +106,8 @@ The pool follows four synchronization rules.
 2. Take the control mutex before a queue mutex when both are needed.
    Release the victim queue before locking the destination. Local yields
    and dispatches use the local queue directly. Control serializes steals,
-   slot allocation, retirement, timer updates and join graph changes.
+   slot allocation, retirement, timer updates, channel operations and join
+   graph changes.
 3. Check join cycles and link the waiter under control. The scheduler on
    the same native thread releases the mutex after the context save.
    Completion can then wake all registered waiters safely.
@@ -206,7 +212,8 @@ The [M:N tests](../../src/user/mntests.c) run every guest size from 1 to
 APIC ID. A separate two-worker test forces a stack to migrate with live
 x87 and SSE control state, even on a single CPU. Other cases cover cyclic
 joins, shared targets, repeated external joins, pinned callbacks, remote
-stack buffers, group kill and pool restart. The main load starts 1,024
+stack buffers, [channel delivery and recovery](channels.md#validation),
+group kill and pool restart. The main load starts 1,024
 Springs on one queue and checks 1,024 yields per Spring, including each
 task's exact sequence number and the total dispatch count. The guest
 reports how many distinct workers participated in this load and the
