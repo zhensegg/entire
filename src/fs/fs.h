@@ -76,6 +76,12 @@ int fs_init_context(struct fs_context* files, const struct fs_context* parent);
 void fs_close_context(struct fs_context* files);
 
 int fs_open(const char* path);
+int fs_open_owned(const char* path, uint64_t owner);
+int fs_pipe_owned(int fd[2], uint64_t owner);
+int fs_dup2_owned(int oldfd, int newfd, uint64_t owner);
+int fs_share_fd(int fd, uint64_t owner);
+unsigned fs_reap_spring(uint64_t owner);
+void fs_forget_springs(struct fs_context* files);
 int fs_read(int fd, char* buf, size_t size);
 int fs_write(int fd, const char* data, size_t size);
 int fs_seek(int fd, unsigned int offset);

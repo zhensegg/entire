@@ -128,9 +128,10 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return launch_process(path, "", 0);
         case 5:
             return wait_for_task(a);
+        case SYS_SPRING_OPEN:
         case 6:
             if (!copy_string(path, sizeof(path), a)) return -1;
-            return fs_open(path);
+            return fs_open_owned(path, frame->rax == SYS_SPRING_OPEN ? b : 0);
         case 7:
             if (c > __INT_MAX__ || !user_buffer(b, c, 0)) return -1;
             return fs_write(a, (const char*)b, c);
@@ -167,9 +168,10 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             rtc_getTime(&t[3], &t[4], &t[5]);
             return 0;
         }
+        case SYS_SPRING_PIPE:
         case 17:
             if (!user_buffer(a, 2 * sizeof(int), 1)) return -1;
-            return fs_pipe((int*)a);
+            return fs_pipe_owned((int*)a, frame->rax == SYS_SPRING_PIPE ? b : 0);
         case 18:
         case 34:
             return fork_process(frame);
@@ -180,8 +182,9 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return exec_process(frame, path, args);
         case 20:
             return heap_break(a);
+        case SYS_SPRING_DUP2:
         case 21:
-            return fs_dup2(a, b);
+            return fs_dup2_owned(a, b, frame->rax == SYS_SPRING_DUP2 ? c : 0);
         case 22:
             sleep(a);
             return 0;
@@ -266,19 +269,32 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return user_stack_create(a, b);
         case SYS_STACK_RELEASE:
             return user_stack_release(a, b, frame->rsp);
+        case SYS_SPRING_SHARE_FD:
+            return fs_share_fd(a, b);
+        case SYS_SPRING_REAP: {
+            if (!a) return -1;
+            unsigned requests = uring_reap_spring(a);
+            return ((uint64_t)requests << 32) | fs_reap_spring(a);
+        }
+        case SYS_SPRING_BUFFER_BUSY:
+            if (a < USER_IMAGE_BASE || a >= USER_BRK_LIMIT || b > USER_BRK_LIMIT - a)
+                return -1;
+            return uring_uses_range(a, a + b);
         case SYS_SPRING_TICK:
             return configure_spring_tick(a, b, c, d);
         case SYS_MONOTONIC_MS:
             return get_ticks64() * 1000 / PIT_TICKS_PER_SECOND;
         case SYS_URING_CREATE:
             return sys_uring_create(a);
+        case SYS_URING_SUBMIT_SPRING:
         case SYS_URING_SUBMIT:
         case SYS_URING_SUBMIT_TIMED: {
             struct uring_sqe sqe;
             if (!user_buffer(b, sizeof(sqe), 0)) return -1;
             memcpy(&sqe, (const void*)b, sizeof(sqe));
             return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg,
-                                    frame->rax == SYS_URING_SUBMIT_TIMED ? c : 0);
+                                    frame->rax == SYS_URING_SUBMIT_TIMED ? c : 0,
+                                    frame->rax == SYS_URING_SUBMIT_SPRING ? c : 0);
         }
         case SYS_URING_WAIT:
         case SYS_URING_TRY_WAIT:

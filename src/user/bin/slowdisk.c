@@ -187,18 +187,54 @@ static void cancel_read(void* arg) {
     CHECK(!st_sleep(100) && !st_cancel(pending_read) && !st_join(pending_read));
 }
 
+static char* abandoned;
+static int application_ring;
+static _Atomic unsigned submitted;
+
+static void spin_read(void* arg) {
+    abandoned = malloc(sizeof(data));
+    struct uring_sqe sqe = {.op = URING_OP_READ, .fd = *(int*)arg,
+                            .buf = abandoned, .len = sizeof(data), .uarg = 71};
+    CHECK(abandoned && !uring_submit(application_ring, &sqe));
+    submitted = 1;
+    for (;;) asm volatile("pause");
+}
+
+static void force_read(void* unused) {
+    (void)unused;
+    while (!submitted) CHECK(!st_yield());
+    cancel_read(NULL);
+}
+
 static void timed_read(void) {
     int fds[] = {open(paths[0]), open(paths[1])};
     CHECK(fds[0] >= 0 && fds[1] >= 0 && !st_init(1));
     char key;
     print("SPRING_DISK_ARM\n");
     CHECK(read(0, &key, 1) == 1 && key == 's');
+    // Give the disk worker a running read before forcing a compute loop
+    // off the CPU. Its borrowed ring must keep exactly one cancelled CQE.
+    application_ring = uring_create(1);
+    CHECK(application_ring >= 0);
+    pending_read = st_spawn(spin_read, &fds[0]);
+    CHECK(pending_read && st_spawn(force_read, NULL) && !st_run());
+    struct st_stats stats;
+    CHECK(!st_stats(&stats) && stats.forced_exits == 1 && stats.reaped_blocks == 1);
+    expect(application_ring, 71, ST_CANCELLED, 0);
+    CHECK(!uring_free(application_ring));
+    char* reused = malloc(sizeof(data));
+    CHECK(reused == abandoned);
+    memset(reused, 0x66, sizeof(data));
+
     pending_read = st_spawn(blocked_read, &fds[0]);
     CHECK(pending_read && st_spawn(cancel_read, NULL) && !st_run());
     // The device is still stalled. Reuse the ring for a timed request,
     // then a successful read, and check both detached buffers.
     CHECK(st_spawn(detach, fds) && !st_run() && !st_shutdown());
     for (unsigned i = 0; i < sizeof(cancelled); i++) CHECK(cancelled[i] == 0x33);
+    for (unsigned i = 0; i < sizeof(data); i++) CHECK(reused[i] == 0x66);
+    free(reused);
+    print("SPRING_DISK_REAP_OK\n");
     print("SPRING_DISK_CANCEL_OK\n");
     CHECK(!close(fds[0]) && !close(fds[1]));
     print("SPRING_DISK_RECOVERED\n");

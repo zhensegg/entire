@@ -45,12 +45,53 @@ the flag set and no intervening voluntary suspension ends the Spring on
 the scheduler stack. Joiners and scopes observe completion through the
 normal retirement path. A voluntary suspension resets the grace period.
 
-**Forced termination skips the remaining C code.** There is no stack
-unwinding, automatic release of application resources or rollback of
-partially updated data. Keep ownership of resources used by cancellable
-compute loops in a supervising Spring. Use a scope or join before the
-owner frees them. In particular, keep application-owned uring requests
-and their buffers alive through completion or ring teardown.
+## Resource ownership
+
+**A forced exit runs cleanup on the scheduler stack before joiners or
+the enclosing scope can observe completion.** Ordinary returns, including
+cooperative cancellation, leave lifetime decisions to the application.
+This lets a callback return a live allocation or file to its caller.
+
+1. The worker destroys private rings created by the Spring with libc
+   `uring_create`. Each such ring keeps its creator on the owning worker.
+2. On borrowed rings in the process, the kernel detaches pending
+   `uring_submit` operations by the full Spring ID, even after migration.
+   The ring owner must collect one `URING_CANCELLED` completion per
+   detached request. Ready results and other submissions with the same
+   `uarg` survive. A disk driver can finish a transfer using its kernel
+   buffer. It cannot access the detached user buffer again.
+3. The kernel closes descriptors still tagged to the Spring by `open`,
+   `pipe` and `dup2`. Each slot has its own tag. Replacing a descriptor
+   replaces its tag atomically. A self-duplication preserves it.
+4. The allocator unlinks outstanding `malloc` blocks under its mutex.
+   Memory returns to the process allocator for reuse. The heap break
+   can stay at its high-water mark. If a foreign request still overlaps
+   a block, allocation rechecks the block after the request detaches.
+   The existing stack lifetime check also protects pending I/O.
+
+Use `st_share_memory(ptr)`, `st_share_fd(fd)` or `st_share_ring(ring)`
+**before** handing an owned resource to a longer-lived user. Each returns
+zero for a successful handoff or -1 outside the owner or for an invalid
+resource. Pass the original allocation pointer. The receiver takes over
+cleanup. A shared ring remains bound to its native worker. Sharing it
+leaves existing requests associated with their submitters.
+
+For an atomic handoff, protect the short interval from release of ownership
+through publication with a preemption guard and use synchronization across
+CPUs. Keep a supervisor responsible for a shared object if delivery can
+block or fail. Channels have an independent lifetime and require explicit
+close and destruction. Never publish a pointer into an expiring stack.
+
+There is no C stack unwinding or rollback of shared state or writes already
+sent to a device. Raw syscalls bypass libc bookkeeping. Ownership tags
+coordinate cleanup within a process whose threads share an address space.
+A single-worker fork copies heap and descriptor ownership. The child
+starts without rings. A fresh ELF image inherits untagged descriptors.
+
+`st_stats` reports reclaimed blocks (including deferred blocks) in
+`reaped_blocks`, closed descriptors in `reaped_fds`, destroyed private
+rings in `reaped_rings` and detached requests on surviving rings in
+`cancelled_requests`.
 
 ## Critical sections
 
@@ -117,4 +158,9 @@ COW, a 4 KiB stack, live x87 and SSE values, integer registers, carry
 and direction flags, critical sections, paused drives, scope cancellation,
 a pipe deadline and timer progress. A native barrier occupies every
 worker before a controller can run. Four waves of infinite loops must
-all terminate, leaving no runnable, waiting or retired Springs.
+all terminate, leaving no runnable, waiting or retired Springs. Each
+loop leaves live heap and stack reads, a pipe, an open file and a sparse
+descriptor. The suite checks all 64 ring slots, heap growth after warmup,
+descriptor reuse, handoffs, duplicate request tags and COW after fork.
+`make DISK=nvme LOCK_ROOT=1 slowdisk` also forces cancellation during
+a throttled read and verifies the reused buffer after disk recovery.

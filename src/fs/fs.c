@@ -43,7 +43,14 @@ struct fd_node {
         struct fd_node* children[FD_FANOUT];
         struct fs_file* files[FD_FANOUT];
     };
+    // Only leaves carry tags. Ownership follows a descriptor installation,
+    // independently of the open file, which can have several aliases.
+    uint64_t owners[];
 };
+
+static size_t node_bytes(int shift) {
+    return sizeof(struct fd_node) + (shift ? 0 : FD_FANOUT * sizeof(uint64_t));
+}
 
 static int lowest_free_fd(const struct fs_context* files) {
     const struct fd_node* node = files->fd_root;
@@ -60,24 +67,29 @@ static int lowest_free_fd(const struct fs_context* files) {
     return fd;
 }
 
-static struct fs_file* file_for_fd(int fd) {
+static struct fd_node* leaf_for_fd(int fd) {
     if (fd < 0) return NULL;
     struct fd_node* node = current_task->files->fd_root;
     for (int shift = FD_ROOT_SHIFT; node && shift; shift -= FD_BITS)
         node = node->children[((unsigned int)fd >> shift) & FD_MASK];
+    return node;
+}
+
+static struct fs_file* file_for_fd(int fd) {
+    struct fd_node* node = leaf_for_fd(fd);
     return node ? node->files[fd & FD_MASK] : NULL;
 }
 
 // Replace one slot and return its old reference. NULL removes a slot.
 // On allocation failure, unwind any empty nodes created for this path.
 static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
-                        struct fs_file* file, struct fs_file** old) {
+                        struct fs_file* file, struct fs_file** old, uint64_t owner) {
     struct fd_node* node = *link;
     if (!node) {
         if (!file) return -1;
-        node = kmalloc(sizeof(*node));
+        node = kmalloc(node_bytes(shift));
         if (!node) return -1;
-        *node = (struct fd_node){0};
+        memset(node, 0, node_bytes(shift));
         *link = node;
     }
 
@@ -87,13 +99,14 @@ static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
     if (shift) {
         struct fd_node** child = &node->children[slot];
         int existed = *child != NULL;
-        result = replace_slot(child, fd, shift - FD_BITS, file, old);
+        result = replace_slot(child, fd, shift - FD_BITS, file, old, owner);
         node->used += (*child != NULL) - existed;
         if (*child && (*child)->full == ~0u) node->full |= bit;
         else node->full &= ~bit;
     } else {
         *old = node->files[slot];
         node->files[slot] = file;
+        node->owners[slot] = owner;
         node->used += (file != NULL) - (*old != NULL);
         if (file) node->full |= bit;
         else node->full &= ~bit;
@@ -105,9 +118,9 @@ static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
     return result;
 }
 
-static int install_fd(struct fs_context* files, int fd, struct fs_file* file) {
+static int install_fd(struct fs_context* files, int fd, struct fs_file* file, uint64_t owner) {
     struct fs_file* old = NULL;
-    if (fd < 0 || replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, file, &old) < 0) return -1;
+    if (fd < 0 || replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, file, &old, owner) < 0) return -1;
     if (file->socket_key) files->socket_fds[file->socket_key - 1]++;
     if (old) {
         if (old->socket_key) files->socket_fds[old->socket_key - 1]--;
@@ -118,7 +131,7 @@ static int install_fd(struct fs_context* files, int fd, struct fs_file* file) {
 
 static struct fs_file* take_fd(struct fs_context* files, int fd) {
     struct fs_file* old = NULL;
-    if (fd >= 0) replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, NULL, &old);
+    if (fd >= 0) replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, NULL, &old, 0);
     if (old && old->socket_key) files->socket_fds[old->socket_key - 1]--;
     return old;
 }
@@ -293,6 +306,10 @@ int fs_init(void) {
 }
 
 int fs_pipe(int fd_array[2]) {
+    return fs_pipe_owned(fd_array, 0);
+}
+
+int fs_pipe_owned(int fd_array[2], uint64_t owner) {
     extern struct fs_driver pipe_fs_driver;
     
     pipe_t* p = (pipe_t*)kmalloc(sizeof(pipe_t));
@@ -310,12 +327,12 @@ int fs_pipe(int fd_array[2]) {
 
     unsigned int flags = irq_save();
     int read_fd = lowest_free_fd(current_task->files);
-    if (install_fd(current_task->files, read_fd, reader) < 0) {
+    if (install_fd(current_task->files, read_fd, reader, owner) < 0) {
         irq_restore(flags);
         goto fail;
     }
     int write_fd = lowest_free_fd(current_task->files);
-    if (install_fd(current_task->files, write_fd, writer) < 0) {
+    if (install_fd(current_task->files, write_fd, writer, owner) < 0) {
         take_fd(current_task->files, read_fd);
         irq_restore(flags);
         goto fail;
@@ -416,6 +433,10 @@ static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
 }
 
 int fs_open(const char* path) {
+    return fs_open_owned(path, 0);
+}
+
+int fs_open_owned(const char* path, uint64_t owner) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
     
@@ -433,7 +454,7 @@ int fs_open(const char* path) {
 
     unsigned int irq_flags = irq_save();
     int fd = lowest_free_fd(current_task->files);
-    if (install_fd(current_task->files, fd, file) < 0) {
+    if (install_fd(current_task->files, fd, file, owner) < 0) {
         irq_restore(irq_flags);
         kfree(file);
         return -1;
@@ -571,9 +592,9 @@ static void free_fd_tree(struct fd_node* node, int shift) {
 }
 
 static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
-    struct fd_node* copy = kmalloc(sizeof(*copy));
+    struct fd_node* copy = kmalloc(node_bytes(shift));
     if (!copy) return NULL;
-    *copy = *source;
+    memcpy(copy, source, node_bytes(shift));
     if (shift) {
         memset(copy->children, 0, sizeof(copy->children));
         for (unsigned int i = 0; i < FD_FANOUT; i++) {
@@ -620,6 +641,68 @@ void fs_close_context(struct fs_context* files) {
     free_fd_tree(root, FD_ROOT_SHIFT);
 }
 
+int fs_share_fd(int fd, uint64_t owner) {
+    if (!owner) return -1;
+    uintptr_t flags = irq_save();
+    struct fd_node* leaf = leaf_for_fd(fd);
+    int match = leaf && leaf->owners[fd & FD_MASK] == owner;
+    if (match) leaf->owners[fd & FD_MASK] = 0;
+    irq_restore(flags);
+    return match ? 0 : -1;
+}
+
+// Resume a sparse traversal by descriptor number. No node pointers
+// survive dropping the IRQ lock, or removal of the last fd in a leaf.
+static struct fd_node* next_leaf(struct fd_node* node, int shift, unsigned* cursor) {
+    if (!node || !shift) return node;
+    unsigned first = (*cursor >> shift) & FD_MASK;
+    unsigned base = *cursor & ~((1u << shift) - 1u) & ~(FD_MASK << shift);
+    for (unsigned i = first; i < FD_FANOUT; i++) {
+        if (!node->children[i]) continue;
+        if (i != first) *cursor = base | (i << shift);
+        struct fd_node* leaf = next_leaf(node->children[i], shift - FD_BITS, cursor);
+        if (leaf) return leaf;
+    }
+    return NULL;
+}
+
+// Process at most one leaf per critical section. No live Spring can
+// install a new descriptor for this owner once its stack is retired.
+static unsigned sweep_fds(struct fs_context* files, uint64_t owner) {
+    unsigned count = 0;
+    for (unsigned base = 0; base <= __INT_MAX__; base += FD_FANOUT) {
+        uintptr_t flags = irq_save();
+        struct fd_node* leaf = next_leaf(files->fd_root, FD_ROOT_SHIFT, &base);
+        if (!leaf) {
+            irq_restore(flags);
+            break;
+        }
+        unsigned close_mask = 0;
+        for (unsigned bits = leaf->full; bits; bits &= bits - 1) {
+            unsigned i = __builtin_ctz(bits);
+            if (!owner) leaf->owners[i] = 0;
+            else if (leaf->owners[i] == owner) close_mask |= 1u << i;
+        }
+        while (close_mask) {
+            int fd = base + __builtin_ctz(close_mask);
+            put_file(take_fd(files, fd));
+            close_mask &= close_mask - 1;
+            count++;
+        }
+        irq_restore(flags);
+    }
+    return count;
+}
+
+unsigned fs_reap_spring(uint64_t owner) {
+    return owner ? sweep_fds(current_task->files, owner) : 0;
+}
+
+// Exec preserves descriptors but starts a new Spring ID namespace.
+void fs_forget_springs(struct fs_context* files) {
+    sweep_fds(files, 0);
+}
+
 int fs_close(int fd) {
     unsigned int flags = irq_save();
     struct fs_file* file = take_fd(current_task->files, fd);
@@ -633,6 +716,10 @@ int fs_close(int fd) {
 }
 
 int fs_dup2(int oldfd, int newfd) {
+    return fs_dup2_owned(oldfd, newfd, 0);
+}
+
+int fs_dup2_owned(int oldfd, int newfd, uint64_t owner) {
     unsigned int flags = irq_save();
     struct fs_file* file = file_for_fd(oldfd);
     if (!file || newfd < 0) {
@@ -641,7 +728,7 @@ int fs_dup2(int oldfd, int newfd) {
     }
     if (oldfd != newfd) {
         file->refcount++;
-        if (install_fd(current_task->files, newfd, file) < 0) {
+        if (install_fd(current_task->files, newfd, file, owner) < 0) {
             put_file(file);
             newfd = -1;
         }

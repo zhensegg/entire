@@ -24,6 +24,7 @@ struct st_stats {
     unsigned scope_waiting;
     uint64_t cancellations, selections;
     uint64_t preemptions, forced_exits;
+    uint64_t reaped_blocks, reaped_fds, reaped_rings, cancelled_requests;
 };
 
 // One pool per process. Init, run and shutdown belong to the initial
@@ -50,6 +51,12 @@ int st_preempt_enable(void);
 #define ST_CANCELLED URING_CANCELLED
 int st_cancel(st_id id);
 int st_cancelled(void);
+
+// Release ownership before publishing a resource to a longer-lived user.
+// A shared ring remains worker-local. Existing submissions keep their owner.
+int st_share_memory(void* ptr);
+int st_share_fd(int fd);
+int st_share_ring(int ring);
 
 // Run a child and its transitive spawns as one scope. Returns only
 // after every member has exited. The first nonzero failure wins.

@@ -111,7 +111,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
-| `./build_macos.sh preempt-check` | Saturates every worker on 1–32 CPUs with infinite loops, then checks cancellation, context restoration, timer and I/O progress. |
+| `./build_macos.sh preempt-check` | Saturates every worker on 1–32 CPUs with infinite loops, then checks [resource cleanup](docs/springtrap/preemption.md#resource-ownership) on forced cancellation, context restoration, timer and I/O progress. |
 | `./build_macos.sh scope-check` | Runs channel selection, nested cancellation, group cleanup and shared-ring tests on 1–32 CPUs. |
 | `./build_macos.sh mn-check` | Runs the M:N scheduler on every CPU count from 1 through 32, checking APIC placement, work stealing, migration, joins, channel delivery, timeout races and shutdown. |
 | `./build_macos.sh spring-check` | Tests the single-worker scheduler with up to 100,000 Springs on one native thread, guarded stack growth, joins and timers. |

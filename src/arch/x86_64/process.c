@@ -85,6 +85,7 @@ int launch_process(const char* path, const char* args, int console) {
     if (!load_image(&image, path, args)) return -1;
     struct process* p = new_process(image.page_dir);
     if (!p) return -1;
+    fs_forget_springs(&p->files);
     install_image(p, &image, p->task->frame, path);
     return publish(p, console);
 }
@@ -123,6 +124,7 @@ int exec_process(struct interrupt_frame* frame, const char* path, const char* ar
     struct image image;
     if (!load_image(&image, path, args)) return -1;
 
+    fs_forget_springs(current_task->files);
     // Publish the new image and its return frame in one scheduler-visible step.
     uintptr_t flags = irq_save();
     uring_release_task(current_task);

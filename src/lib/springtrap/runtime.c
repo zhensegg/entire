@@ -1,5 +1,6 @@
 #include "entire/springtrap.h"
 #include "lib/lib.h"
+#include "lib/heap_owner.h"
 #include "lib/syscall_raw.h"
 #include "lib/thread.h"
 
@@ -31,7 +32,10 @@ _Static_assert(SPRING_TICK_SP + sizeof(uintptr_t) == SPRING_TICK_SLOT_BYTES, "ti
 struct spring {
     struct tick_context saved;
     uintptr_t sp;
-    unsigned interrupted, grace, guarded;
+    unsigned interrupted, grace, guarded, forced;
+    struct heap_owner heap;
+    unsigned heap_used;
+    uint64_t rings;
     st_id id;
     st_fn fn;
     void *arg, *local;
@@ -112,6 +116,8 @@ struct worker {
     struct tick_slot tick;
     _Atomic unsigned registered;
     _Atomic uint64_t preemptions, forced_exits;
+    _Atomic uint64_t reaped_blocks, reaped_fds, reaped_rings, cancelled_requests;
+    struct spring* private_rings[URING_MAX_RINGS];
     _Atomic uint64_t dispatches, yields, migrations;
     uint64_t watch, raw;
     unsigned cancel_io; // under control, serviced only by the ring owner
@@ -297,11 +303,11 @@ static void notify_one(void) {
 
 static void enqueue(struct worker* w, struct spring* s) {
     s->parked = READY;
-    unsigned pinned = s->pins;
+    unsigned pinned = s->pins || s->rings;
     if (pinned) w = s->last;
     s->state = READY;
     lock(&w->lock);
-    append(s->pins ? &w->bound : &w->mobile, s);
+    append(pinned ? &w->bound : &w->mobile, s);
     w->available = w->mobile.count;
     thread_mutex_unlock(&w->lock);
     if (pinned) notify(w);
@@ -311,7 +317,7 @@ static void enqueue(struct worker* w, struct spring* s) {
 static int expand(void) {
     if (rt.capacity >= STACK_MAX_SLOTS) return -1;
     unsigned capacity = rt.capacity ? rt.capacity * 2 : 64;
-    struct slot* slots = malloc(capacity * sizeof(*slots));
+    struct slot* slots = heap_alloc_shared(capacity * sizeof(*slots));
     if (!slots) return -1;
     if (rt.slots) memcpy(slots, rt.slots, rt.capacity * sizeof(*slots));
     memset(slots + rt.capacity, 0, (capacity - rt.capacity) * sizeof(*slots));
@@ -426,6 +432,10 @@ int st_stats(struct st_stats* out) {
         snapshot.yields += w->yields;
         snapshot.preemptions += w->preemptions;
         snapshot.forced_exits += w->forced_exits;
+        snapshot.reaped_blocks += w->reaped_blocks;
+        snapshot.reaped_fds += w->reaped_fds;
+        snapshot.reaped_rings += w->reaped_rings;
+        snapshot.cancelled_requests += w->cancelled_requests;
         snapshot.migrations += w->migrations;
     }
     thread_mutex_unlock(&rt.control);
@@ -494,6 +504,23 @@ st_id st_current(void) {
     return current() ? current()->id : 0;
 }
 
+struct heap_owner* st_current_heap(void) {
+    struct spring* s = current();
+    if (!s) return NULL;
+    s->heap_used = 1;
+    return &s->heap;
+}
+
+int st_share_memory(void* ptr) {
+    struct spring* s = current();
+    return s ? heap_share(&s->heap, ptr) : -1;
+}
+
+int st_share_fd(int fd) {
+    struct spring* s = current();
+    return s ? (int)raw_syscall2(SYS_SPRING_SHARE_FD, fd, s->id) : -1;
+}
+
 int st_worker_id(void) {
     return current() ? (int)self->index : -1;
 }
@@ -550,7 +577,31 @@ static uint64_t now_ms(void) {
 // multiplexes one request per suspended Spring. The slot stays live until
 // completion, so the kernel needs only an index, never a Spring pointer.
 int st_uring_reserved(int ring) {
-    return self && (unsigned)ring < URING_MAX_RINGS && (self->watch & (1ull << ring));
+    if (!self || (unsigned)ring >= URING_MAX_RINGS) return 0;
+    struct spring* owner = self->private_rings[ring];
+    return (self->watch & (1ull << ring)) || (owner && owner != current());
+}
+
+// A private ring pins its creator independently of explicit st_pin calls.
+// Only this worker can release or reuse the ring until the association ends.
+void st_ring_acquired(int ring) {
+    struct spring* s = current();
+    if (!s) return;
+    self->private_rings[ring] = s;
+    s->rings |= 1ull << ring;
+}
+
+void st_ring_released(int ring) {
+    if (!self || !self->private_rings[ring]) return;
+    self->private_rings[ring]->rings &= ~(1ull << ring);
+    self->private_rings[ring] = NULL;
+}
+
+int st_share_ring(int ring) {
+    if (!current() || (unsigned)ring >= URING_MAX_RINGS ||
+        self->private_rings[ring] != current()) return -1;
+    st_ring_released(ring);
+    return 0;
 }
 
 static int await_io(struct spring* s, unsigned ring) {
@@ -592,7 +643,7 @@ static int transfer(int op, int fd, void* buffer, unsigned size, unsigned ms) {
     uint64_t available = self->watch & ~self->raw;
     while (available && self->lanes[__builtin_ctzll(available)].count == URING_MAX_SQES)
         available &= available - 1;
-    int ring = available ? __builtin_ctzll(available) : uring_create(URING_MAX_SQES);
+    int ring = available ? __builtin_ctzll(available) : (int)raw_syscall1(SYS_URING_CREATE, URING_MAX_SQES);
     if (ring < 0) return -1;
     struct uring_sqe sqe = {.op = op, .fd = fd, .buf = buffer, .len = size, .uarg = s->index};
     if (raw_syscall3(SYS_URING_SUBMIT_TIMED, ring, (uintptr_t)&sqe, ms)) {
@@ -640,7 +691,8 @@ static void resume_io(struct lane* lane, struct spring** link, int result, int t
 // Single-worker fork copies suspended stacks but no kernel rings. Fail
 // inherited waits before the child can reuse any of the parent's IDs.
 void st_after_fork(void) {
-    if (!self || !self->watch) return;
+    if (!self) return;
+    for (int i = 0; i < URING_MAX_RINGS; i++) st_ring_released(i);
     lock(&rt.control);
     while (self->watch) {
         struct lane* lane = &self->lanes[__builtin_ctzll(self->watch)];
@@ -810,7 +862,7 @@ static void expire(uint64_t now) {
 st_channel* st_channel_create(size_t capacity) {
     if (!self || capacity > ((size_t)-1 - sizeof(st_channel)) / sizeof(uintptr_t))
         return NULL;
-    st_channel* c = malloc(sizeof(*c) + capacity * sizeof(uintptr_t));
+    st_channel* c = heap_alloc_shared(sizeof(*c) + capacity * sizeof(uintptr_t));
     if (c) *c = (st_channel){.capacity = capacity};
     return c;
 }
@@ -880,7 +932,7 @@ static int choose(struct st_case* cases, unsigned count, unsigned* selected, lon
             return -1;
 
     struct arm local[4];
-    struct arm* arms = count > 4 && ms ? malloc(count * sizeof(*arms)) : local;
+    struct arm* arms = count > 4 && ms ? heap_alloc_shared(count * sizeof(*arms)) : local;
     if (!arms) return -1;
     struct channel_wait wait = {.arms = arms, .count = count};
     int result = ST_CANCELLED;
@@ -1122,7 +1174,7 @@ static void returned(struct worker* w, struct spring* s) {
     if (s->state == READY) {
         if (!s->interrupted) w->yields++;
         lock(&w->lock);
-        append(s->pins || s->interrupted ? &w->bound : &w->mobile, s);
+        append(s->pins || s->rings || s->interrupted ? &w->bound : &w->mobile, s);
         int share = w->mobile.count && w->mobile.count + w->bound.count > 1;
         w->available = w->mobile.count;
         thread_mutex_unlock(&w->lock);
@@ -1209,7 +1261,7 @@ static int dispatch_spring(struct worker* w, struct spring* s) {
             // A second expiry without any suspension retires the saved
             // stack through the normal join, scope and recycling path.
             if (s->cancelled && s->grace) {
-                w->forced_exits++;
+                s->forced = 1;
                 s->state = FINISHED;
             } else {
                 s->grace = s->cancelled;
@@ -1224,6 +1276,24 @@ static int dispatch_spring(struct worker* w, struct spring* s) {
     s->interrupted = 0;
     s->grace = 0;
     return 0;
+}
+
+// Scheduler stack, before finish publishes completion to joins and scopes.
+// No queue/control lock is held while detaching I/O or taking the heap lock.
+// Normal returns may pass live objects back to the caller.
+static void retire_resources(struct worker* w, struct spring* s) {
+    while (s->rings) {
+        int ring = __builtin_ctzll(s->rings);
+        if (s->forced && !raw_syscall1(SYS_URING_FREE, ring)) w->reaped_rings++;
+        st_ring_released(ring);
+    }
+    if (s->forced) {
+        uint64_t result = raw_syscall1(SYS_SPRING_REAP, s->id);
+        w->reaped_fds += (unsigned)result;
+        w->cancelled_requests += result >> 32;
+    }
+    if (s->heap_used) w->reaped_blocks += heap_retire(&s->heap, s->forced);
+    if (s->forced) w->forced_exits++;
 }
 
 static void schedule(struct worker* w) {
@@ -1245,6 +1315,7 @@ static void schedule(struct worker* w) {
         // Poll timers and I/O on the very next dispatch after a long slice.
         if (dispatch_spring(w, s)) budget = 0;
         w->current = NULL;
+        if (s->state == FINISHED) retire_resources(w, s);
         returned(w, s);
     }
 }

@@ -17,7 +17,7 @@ struct uring_req {
     int running;
     unsigned progress;
     int stream;
-    uint64_t deadline;
+    uint64_t deadline, spring;
 };
 
 struct uring {
@@ -106,7 +106,7 @@ int sys_uring_create(unsigned int entries) {
     return -1;
 }
 
-int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg, unsigned timeout_ms) {
+int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int len, unsigned int uarg, unsigned timeout_ms, uint64_t spring) {
     struct uring* ring = owned_ring(ring_id);
     if (!ring || ring->count >= ring->capacity) return -1;
     int stream = op & URING_F_STREAM;
@@ -128,6 +128,7 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     req->running = 0;
     req->progress = 0;
     req->stream = stream;
+    req->spring = spring;
     req->deadline = timeout_ms ? get_ticks64() +
         ((uint64_t)timeout_ms * PIT_TICKS_PER_SECOND + 999) / 1000 : 0;
     irq_restore(flags);
@@ -191,6 +192,29 @@ static void detach_request(struct uring* ring, struct uring_req* req, int result
     }
     req->result = result;
     completion(ring);
+}
+
+// A Spring may have submitted on an application ring and then moved
+// to another worker. Keep the ring and unrelated requests intact.
+// The original owner drains the CQE, including duplicate user tags.
+unsigned uring_reap_spring(uint64_t spring) {
+    if (!spring) return 0;
+    unsigned cancelled = 0;
+    for (unsigned i = 0; i < URING_MAX_RINGS; i++) {
+        uintptr_t flags = irq_save();
+        struct uring* ring = &rings[i];
+        if (ring->owner && ring->owner->process == current_task->process) {
+            for (unsigned j = 0; j < ring->count; j++) {
+                struct uring_req* req = &ring->queue[j];
+                if (req->file && req->spring == spring) {
+                    detach_request(ring, req, URING_CANCELLED);
+                    cancelled++;
+                }
+            }
+        }
+        irq_restore(flags);
+    }
+    return cancelled;
 }
 
 static int expire_request(struct uring* ring, struct uring_req* req) {

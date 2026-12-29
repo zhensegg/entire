@@ -243,8 +243,8 @@ def main():
             "springio": [f"IO_WORKERS_{args.cpus}_OK", "IO_ONE_OK", "IO_RAW_OK", "IO_LIBC_OK",
                          "IO_SLEEP_OK", "IO_PING_OK", "IO_TIMEOUT_OK", "IO_FORK_OK", "IO_FILES_OK", "IO_LOAD_OK", "IO_EXIT_OK"],
             "preempttests": ["PREEMPT_ABI_OK", "PREEMPT_CONTEXT_OK", "PREEMPT_GUARD_OK",
-                             "PREEMPT_PAUSE_OK", "PREEMPT_IO_OK",
-                             "PREEMPT_SCOPE_OK", "PREEMPT_FORK_OK", "PREEMPT_LOAD_OK"],
+                             "PREEMPT_PAUSE_OK", "PREEMPT_IO_OK", "PREEMPT_OWNERSHIP_OK",
+                             "PREEMPT_BUFFER_OK", "PREEMPT_SCOPE_OK", "PREEMPT_FORK_OK", "PREEMPT_LOAD_OK"],
             "scopetests": ["SELECT_OK", "CANCEL_TAG_OK", "CANCEL_IO_OK", "CANCEL_JOIN_OK",
                            "SCOPE_TREE_OK", "SCOPE_FAIL_OK", "SELECT_RACE_OK", "SCOPE_LOAD_OK"],
             "mntests": [f"MN_CPUS_{args.cpus}_OK", "MN_MIGRATE_OK", "MN_PINS_OK",
@@ -298,7 +298,7 @@ def main():
                     (b"SPRING_DISK_DETACHED", resume, 0),
                 ], {selected.encode(): 1, cpus.encode(): 1, timeout_marker: 2,
                     b"DISK_WAITER_SIGNAL_OK": 2, b"DISK_RECOVERY_OK": 1,
-                    b"SPRING_DISK_CANCEL_OK": 1, b"SPRING_DISK_RECOVERED": 1})
+                    b"SPRING_DISK_REAP_OK": 1, b"SPRING_DISK_CANCEL_OK": 1, b"SPRING_DISK_RECOVERED": 1})
                 check_disk(recovered=True)
             elif remount:
                 boot(headless, "diskremount" + suffix, marker, remount, args.timeout,

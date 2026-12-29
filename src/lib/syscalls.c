@@ -1,5 +1,12 @@
 #include "syscalls.h"
 #include "syscall_raw.h"
+#include "abi/stack.h"
+
+extern uint64_t st_current(void) __attribute__((weak));
+
+static uint64_t spring_id(void) {
+    return st_current ? st_current() : 0;
+}
 
 // Keep native programs independent of the runtime. Only a running Spring
 // handles the call, including errors such as a full ring pool.
@@ -65,7 +72,8 @@ int wait(int pid) {
 }
 
 int pipe(int fd[2]) {
-    return raw_syscall1(17, (uintptr_t)fd);
+    uint64_t id = spring_id();
+    return raw_syscall2(id ? SYS_SPRING_PIPE : 17, (uintptr_t)fd, id);
 }
 
 // st_sleep declines calls outside a Spring, including on an idle worker.
@@ -77,11 +85,13 @@ void sleep(unsigned int ms) {
 }
 
 int dup2(int oldfd, int newfd) {
-    return raw_syscall2(21, oldfd, newfd);
+    uint64_t id = spring_id();
+    return raw_syscall3(id ? SYS_SPRING_DUP2 : 21, oldfd, newfd, id);
 }
 
 int open(const char* path) {
-    return raw_syscall1(6, (uintptr_t)path);
+    uint64_t id = spring_id();
+    return raw_syscall2(id ? SYS_SPRING_OPEN : 6, (uintptr_t)path, id);
 }
 
 int create_file(const char* path) {
@@ -165,13 +175,19 @@ int geteuid(void) {
 extern int st_uring_wait(int, struct uring_cqe*, int, unsigned) __attribute__((weak));
 extern int st_uring_reserved(int) __attribute__((weak));
 
+extern void st_ring_acquired(int ring) __attribute__((weak));
+extern void st_ring_released(int ring) __attribute__((weak));
+
 int uring_create(unsigned int entries) {
-    return raw_syscall1(SYS_URING_CREATE, entries);
+    int ring = raw_syscall1(SYS_URING_CREATE, entries);
+    if (ring >= 0 && st_ring_acquired) st_ring_acquired(ring);
+    return ring;
 }
 
 int uring_submit(int ring, const struct uring_sqe* sqe) {
     if (st_uring_reserved && st_uring_reserved(ring)) return -1;
-    return raw_syscall2(SYS_URING_SUBMIT, ring, (uintptr_t)sqe);
+    uint64_t id = spring_id();
+    return raw_syscall3(id ? SYS_URING_SUBMIT_SPRING : SYS_URING_SUBMIT, ring, (uintptr_t)sqe, id);
 }
 
 int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_ms) {
@@ -181,7 +197,9 @@ int uring_wait(int ring, struct uring_cqe* cqes, int max, unsigned int timeout_m
 
 int uring_free(int ring) {
     if (st_uring_reserved && st_uring_reserved(ring)) return -1;
-    return raw_syscall1(SYS_URING_FREE, ring);
+    int result = raw_syscall1(SYS_URING_FREE, ring);
+    if (!result && st_ring_released) st_ring_released(ring);
+    return result;
 }
 
 int get_system_info(struct system_info* info) {

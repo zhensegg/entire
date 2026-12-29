@@ -146,10 +146,12 @@ blocking wait also leaves requests outstanding and returns `ST_CANCELLED`.
 Zero-timeout polls remain available after cancellation. Keep
 their buffers alive until a subsequent completion or `uring_free`. This
 differs from the operation deadlines of the timed transfer helpers.
-The runtime keeps a waiting Spring on its native thread through the
-wait. Use `st_pin()` before creating a manual ring and `st_unpin()` after
-freeing it if any other call could yield in between. The kernel enforces
-thread ownership. Use independent rings for independent consumers.
+A ring created inside a Spring through libc is private and pins that
+Spring until `uring_free`, `st_share_ring` or callback return. After
+handoff, use `st_pin()` when borrowing a worker's ring across suspensions.
+The kernel enforces thread ownership. A [forced exit](preemption.md#resource-ownership)
+destroys private rings and cancels that Spring's pending submissions
+on borrowed rings. Drain their completion records on the owning worker.
 
 ## Scheduling and lifetime
 

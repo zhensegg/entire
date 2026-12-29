@@ -94,7 +94,8 @@ arguments. New spawns from a cancelled Spring return zero.
 
 Check `st_cancelled()` to clean up and return. A compute loop that
 never suspends can be [forcibly retired](preemption.md#cancelling-a-loop)
-after a grace slice. Forced retirement skips remaining application cleanup.
+after a grace slice. The scheduler [reclaims private resources](preemption.md#resource-ownership)
+before reporting completion. Remaining application code is skipped.
 A native blocking call, a long guard or a callback that keeps yielding
 but ignores cancellation can still delay a scope indefinitely.
 

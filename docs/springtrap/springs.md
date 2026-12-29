@@ -59,6 +59,7 @@ sections. Use `st_init(1)` to run a single worker.
 | `st_send`, `st_recv` and their `_timeout` variants | Exchange a word over a [FIFO channel](channels.md). Only the calling Spring parks. |
 | `st_select`, `st_select_timeout` | [Choose one channel operation](channels.md#select) with an optional deadline. |
 | `st_cancel(id)`, `st_cancelled()` | Request or observe [cancellation](preemption.md#cancelling-a-loop). |
+| `st_share_memory(ptr)`, `st_share_fd(fd)`, `st_share_ring(ring)` | Transfer [cleanup responsibility](preemption.md#resource-ownership) before publishing a resource. |
 | `st_scope(fn, arg)`, `st_scope_fail(code)` | [Run a group](scopes.md) to completion or request cleanup after an error. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
@@ -143,9 +144,9 @@ worker parking, allocation, page faults and reclamation can enter the kernel.
 FS stays with the native worker. Use `st_local` for Spring-specific state.
 The compiler can cache a TLS address across a function call. Pin for the
 entire scope accessing C thread-local data across suspension, including
-calls that may yield indirectly. For a thread-owned uring, pin before
-creation and keep the pin until all operations have drained and the ring
-has been freed. An unrelated Spring can still run on the same worker.
+calls that may yield indirectly. A private libc ring automatically pins
+its creator until release or handoff. Pin explicitly while borrowing a
+thread-owned ring across suspensions.
 
 The timer queue is a binary min-heap. It uses the 64-bit monotonic PIT
 clock with 10 ms ticks. With runnable work the scheduler samples pending
@@ -206,6 +207,12 @@ registers. Application code should use the runtime wrappers.
 | 46 | Stack release | Exact top, 0 to release or 1 to keep the top page | 0 or -1 |
 | 47 | Monotonic time | None | 64-bit milliseconds since boot |
 | 48 | [Spring tick](preemption.md#context-and-timing) | First application PC, exclusive end, handler, aligned capture slot. Four zeros unregister. | 0 or -1 |
+| 49 | Owned open | Path, Spring ID | FD or negative error |
+| 50 | Owned pipe | Output FD pair, Spring ID | 0 or -1 |
+| 51 | Owned dup2 | Source FD, target FD, Spring ID | Target FD or -1 |
+| 52 | Share FD | FD, owning Spring ID | 0 or -1 |
+| 53 | Reap | Nonzero Spring ID in the current process | Detached requests in high 32 bits, closed FDs in low 32 bits |
+| 54 | Buffer busy | Heap address, byte length | 1 for pending I/O, 0 if clear, -1 for invalid bounds |
 
 ## Reproduce the load tests
 

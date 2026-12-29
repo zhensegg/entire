@@ -159,6 +159,128 @@ static void paused(void) {
     print("PREEMPT_PAUSE_OK\n");
 }
 
+static int borrowed, shared_ring, shared_fd, replaced, private_fd;
+static char *shared_block, *released, *pending;
+static _Atomic unsigned armed;
+
+static void submit_byte(int ring, int fd, char* buf) {
+    struct uring_sqe sqe = {.op = URING_OP_READ, .fd = fd, .buf = buf, .len = 1, .uarg = 42};
+    CHECK(!uring_submit(ring, &sqe));
+}
+
+static void resources(void* arg) {
+    (void)arg;
+    private_fd = open("/dev/null");
+    replaced = open("/dev/null");
+    shared_fd = open("/dev/null");
+    CHECK(private_fd >= 0 && replaced >= 0 && shared_fd >= 0);
+    CHECK(!st_share_fd(shared_fd) && st_share_fd(shared_fd) < 0 && st_share_fd(ends[0]) < 0);
+    CHECK(dup2(ends[0], ends[0]) == ends[0]);
+    shared_ring = uring_create(1);
+    CHECK(shared_ring >= 0 && !st_share_ring(shared_ring) && st_share_ring(shared_ring) < 0);
+    shared_block = malloc(128);
+    released = malloc(4096);
+    pending = malloc(8192);
+    CHECK(shared_block && released && pending);
+    CHECK(!st_share_memory(shared_block) && st_share_memory(shared_block) < 0);
+    *shared_block = 's';
+    submit_byte(borrowed, ends[0], pending);
+    armed = 1;
+    forever(NULL);
+}
+
+static void until_armed(void* arg) {
+    (void)arg;
+    while (!armed) CHECK(!st_yield());
+}
+
+// Pause the drive after submission. Another user replaces the FD and
+// frees a block. Neither the new occupants nor a same-tag SQE may be lost.
+static void ownership(void) {
+    struct st_stats before = stats();
+    CHECK(!pipe(ends) && (borrowed = uring_create(2)) >= 0);
+    char byte = 0;
+    submit_byte(borrowed, ends[0], &byte);
+    victim = st_spawn(resources, NULL);
+    st_id ready = st_spawn(until_armed, NULL);
+    CHECK(victim && ready && !st_join(ready));
+    CHECK(dup2(ends[1], replaced) == replaced);
+    free(released);
+    char* replacement = malloc(4096);
+    CHECK(replacement == released);
+    *replacement = 'r';
+    CHECK(!st_cancel(victim) && !st_join(victim));
+    struct st_stats after = stats();
+    CHECK(after.reaped_fds == before.reaped_fds + 1 && close(private_fd) < 0);
+    CHECK(after.reaped_blocks == before.reaped_blocks + 1);
+    CHECK(after.cancelled_requests == before.cancelled_requests + 1);
+    CHECK(!uring_free(shared_ring) && !close(shared_fd));
+    char* next = malloc(8192);
+    CHECK(next == pending && *replacement == 'r' && *shared_block == 's');
+    *next = 'n';
+    struct uring_cqe cqe;
+    CHECK(uring_wait(borrowed, &cqe, 1, 0) == 1 && cqe.res == ST_CANCELLED && cqe.uarg == 42);
+    CHECK(write(replaced, "!", 1) == 1);
+    CHECK(uring_wait(borrowed, &cqe, 1, 1000) == 1 && cqe.res == 1 && byte == '!');
+    CHECK(*next == 'n' && !uring_wait(borrowed, &cqe, 1, 0));
+    CHECK(!uring_free(borrowed) && !close(replaced) && !close(ends[0]) && !close(ends[1]));
+    free(replacement);
+    free(shared_block);
+    free(next);
+    print("PREEMPT_OWNERSHIP_OK\n");
+}
+
+static char* held;
+static int private_ring;
+
+static void acquire(void* arg) {
+    (void)arg;
+    held = malloc(32768);
+    private_ring = uring_create(1);
+    private_fd = open("/dev/null");
+    CHECK(held && private_ring >= 0 && private_fd >= 0);
+    armed = 1;
+    forever(NULL);
+}
+
+static void foreign_buffer(void) {
+    armed = 0;
+    victim = st_spawn(acquire, NULL);
+    st_id ready = st_spawn(until_armed, NULL);
+    CHECK(victim && ready && !st_join(ready));
+    CHECK(uring_free(private_ring) < 0);
+    int pid = fork();
+    CHECK(pid >= 0);
+    if (!pid) {
+        // Ring IDs are reusable in the child. Inherited FD tags and heap
+        // links must remain usable independently in each COW address space.
+        int fresh = uring_create(1);
+        CHECK(fresh >= 0 && !st_cancel(victim) && !st_run());
+        CHECK(!uring_free(fresh) && stats().reaped_rings == 0);
+        CHECK(close(private_fd) < 0 && malloc(32768) == held);
+        CHECK(!st_shutdown());
+        exit(29);
+    }
+    CHECK(wait(pid) == 29);
+    // Deliberately leave a foreign SQE pointing inside the victim's block.
+    // The allocator must delay reuse even after the victim is gone.
+    int ring = uring_create(1);
+    CHECK(ring >= 0 && !pipe(ends));
+    submit_byte(ring, ends[0], held + 123);
+    CHECK(!st_cancel(victim) && !st_run() && close(private_fd) < 0);
+    char* other = malloc(32768);
+    CHECK(other && other != held);
+    CHECK(write(ends[1], "x", 1) == 1);
+    struct uring_cqe cqe;
+    CHECK(uring_wait(ring, &cqe, 1, 1000) == 1 && cqe.res == 1);
+    char* again = malloc(32768);
+    CHECK(again == held && again[123] == 'x');
+    free(again);
+    free(other);
+    CHECK(!uring_free(ring) && !close(ends[0]) && !close(ends[1]));
+    print("PREEMPT_BUFFER_OK\n");
+}
+
 static void branch(void* arg) {
     (void)arg;
     CHECK(st_spawn(forever, NULL));
@@ -202,6 +324,13 @@ static void cow(void) {
 static unsigned cpus;
 static _Atomic unsigned arrived, started, seen;
 static st_id spinners[ST_MAX_WORKERS];
+static int owned[ST_MAX_WORKERS][4];
+
+static void exhaust_rings(void) {
+    int ids[URING_MAX_RINGS];
+    for (unsigned i = 0; i < URING_MAX_RINGS; i++) CHECK((ids[i] = uring_create(1)) >= 0);
+    for (unsigned i = 0; i < URING_MAX_RINGS; i++) CHECK(!uring_free(ids[i]));
+}
 
 // No controller exists until each worker has entered the barrier. Once
 // released every worker runs an infinite, pinned loop with no calls.
@@ -228,6 +357,18 @@ static void occupy(void* arg) {
             CHECK(!r || r == FUTEX_CHANGED);
         }
     }
+    int* fd = owned[worker];
+    CHECK(!pipe(fd));
+    CHECK((fd[2] = open("/dev/null")) >= 0);
+    fd[3] = __INT_MAX__ - 1024 * worker;
+    CHECK(dup2(fd[2], fd[3]) == fd[3]);
+    char byte;
+    char* buffer = malloc(16384);
+    int ring = uring_create(2);
+    CHECK(buffer && ring >= 0);
+    memset(buffer, 0xaa, 16384);
+    submit_byte(ring, fd[0], buffer + 127);
+    submit_byte(ring, fd[0], &byte);
     started++;
     forever(NULL);
 }
@@ -235,6 +376,7 @@ static void occupy(void* arg) {
 static void load(void) {
     cpus = thread_cpu_count();
     CHECK(!st_init(ST_AUTO) && stats().workers == cpus);
+    uintptr_t high_water = 0;
     for (unsigned round = 0; round < 4; round++) {
         struct st_stats before = stats();
         started = arrived = seen = 0;
@@ -246,6 +388,14 @@ static void load(void) {
         CHECK(after.cancellations - before.cancellations == cpus);
         CHECK(!after.live && !after.ready && !after.waiting && !after.retired);
         CHECK(after.spawned == after.completed);
+        CHECK(after.reaped_blocks - before.reaped_blocks == cpus);
+        CHECK(after.reaped_fds - before.reaped_fds == 4 * cpus);
+        CHECK(after.reaped_rings - before.reaped_rings == cpus);
+        for (unsigned i = 0; i < cpus; i++)
+            for (unsigned j = 0; j < 4; j++) CHECK(close(owned[i][j]) < 0);
+        exhaust_rings();
+        if (!round) high_water = raw_syscall1(20, 0);
+        CHECK(raw_syscall1(20, 0) == high_water);
     }
     CHECK(!st_shutdown());
     print("PREEMPT_LOAD_OK\n");
@@ -258,6 +408,8 @@ int main(void) {
     guards();
     paused();
     single();
+    ownership();
+    foreign_buffer();
     scope();
     cow();
     CHECK(!st_shutdown());
