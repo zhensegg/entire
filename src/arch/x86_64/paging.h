@@ -45,6 +45,7 @@ pte_t vmm_lookup(pte_t* root, uintptr_t address);
 int set_stack_guard(void* page, int guarded);
 void vmm_free_user_page(pte_t* root, uintptr_t address);
 void activate_address_space(pte_t* root);
+pte_t* create_address_space_owned(struct service_quota* owner);
 pte_t* create_address_space(void);
 pte_t* clone_address_space(pte_t* parent, uintptr_t user_sp, const _Atomic unsigned int* pending);
 int vmm_resolve_cow(pte_t* root, uintptr_t address);

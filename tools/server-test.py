@@ -43,7 +43,7 @@ def test(vm, log, address, count, cpus):
             time.sleep(0.02)
         raise RuntimeError(f"service did not report {marker!r}")
 
-    for marker in (b"SERVER_DROP_CQE", b"SERVER_FORCE_CLOSE"):
+    for marker in (b"SERVER_FD_LIMIT", b"SERVER_DROP_CQE", b"SERVER_FORCE_CLOSE"):
         wait_for(marker)
         with socket.create_connection(address, timeout=15) as client:
             if client.recv(1):
@@ -76,13 +76,30 @@ def test(vm, log, address, count, cpus):
 def check_boot_options(command, disk):
     position = command.index("-append") + 1
     for option in ("service=", "service=../healthd", "service=one service=two",
-                   "service=" + "z" * 32):
+                   "service=" + "z" * 32, "service.cpu=50", "service=x service.cpu=0",
+                   "service=x service.cpu=3201", "service=x service.memory=4294967296",
+                   "service=x service.fds=2", "service=x service.fds=8 service.fds=9",
+                   "service=x service.memory=-1", "service=x service.fd=4"):
         probe = command + ["-serial", "stdio"]
         probe[position] = f"disk={disk} {option}"
         result = subprocess.run(probe, capture_output=True, timeout=30)
-        if result.returncode != 35 or b"entire: invalid service name" not in result.stdout:
+        if result.returncode != 35 or b"entire: invalid service configuration" not in result.stdout:
             raise RuntimeError(f"invalid selector accepted: {option}")
     print("SERVER_BOOT_OPTIONS_OK", flush=True)
+
+
+def check_quotas(command, disk, cpus):
+    percent = 50 if cpus == 1 else 150
+    probe = command + ["-serial", "stdio"]
+    probe[command.index("-append") + 1] = (
+        f"disk={disk} service.cpu={percent} service=quotatests quotatests "
+        "service.memory=4 service.fds=12")
+    result = subprocess.run(probe, capture_output=True, timeout=60)
+    if result.returncode != 33 or not all(
+            f"QUOTA_{resource}_OK".encode() in result.stdout for resource in ("CPU", "MEMORY", "FDS")):
+        print(result.stdout.decode(errors="replace")[-2048:])
+        raise RuntimeError(f"quota test failed ({result.returncode}): {result.stderr!r}")
+    print(f"SERVER_QUOTAS_OK cpu={percent} memory=4 fds=12", flush=True)
 
 
 def main():
@@ -106,9 +123,22 @@ def main():
                f"user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080",
                *disk_options(args.image.replace(",", ",,"), args.disk)]
     if args.run:
+        for key, minimum, maximum in (("cpu", 1, args.cpus * 100), ("memory", 1, 2**32 - 1),
+                                      ("fds", 3, 2**31 - 1)):
+            name = "SERVICE_" + key.upper()
+            value = os.getenv(name)
+            if value is None:
+                continue
+            if (not value.isascii() or not value.isdecimal() or len(value) > 10 or
+                    not minimum <= int(value) <= maximum):
+                parser.error(f"{name} must be an integer in {minimum}..{maximum}")
+            command[command.index("-append") + 1] += f" service.{key}={value}"
         print("GET http://127.0.0.1:8080/health", flush=True)
         os.execvp(command[0], command + ["-serial", "stdio"])
     check_boot_options(command, args.disk)
+    check_quotas(command, args.disk, args.cpus)
+    command[command.index("-append") + 1] += (
+        f" service.cpu={100 * args.cpus} service.memory=64 service.fds=64")
     with TemporaryDirectory(prefix="entire-service-") as workdir:
         log = Path(workdir) / "serial"
         with subprocess.Popen(command + ["-serial", f"file:{log}"]) as vm:

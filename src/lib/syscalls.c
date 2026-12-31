@@ -4,6 +4,10 @@
 
 extern uint64_t st_current(void) __attribute__((weak));
 
+int get_service_usage(struct service_usage* usage) {
+    return raw_syscall1(SYS_SERVICE_USAGE, (uintptr_t)usage);
+}
+
 static uint64_t spring_id(void) {
     return st_current ? st_current() : 0;
 }

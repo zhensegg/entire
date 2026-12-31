@@ -194,6 +194,11 @@ struct interrupt_frame* interrupt_dispatch(struct interrupt_frame* frame) {
         }
         irq_handler_c(vector - 32, frame);
     }
+    if ((vector == 32 || vector == AP_TICK_VECTOR) && current_task->quota) {
+        struct service_usage* u = &current_task->quota->usage;
+        u->cpu_ticks++;
+        u->cpu_mask |= 1u << current_task->cpu;
+    }
     if (user && current_task->signal)
         process_exit(128 + current_task->signal);
     // Reject invalid user return addresses before IRETQ faults in Ring 0.

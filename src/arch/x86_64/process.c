@@ -22,8 +22,9 @@ static void install_image(struct process* p, const struct image* image,
 }
 
 static struct process* new_process(pte_t* root) {
-    struct process* p = kmalloc(sizeof(*p));
-    struct task* task = p ? allocate_task(NULL, NULL, root) : NULL;
+    struct service_quota* quota = pmm_owner(root);
+    struct process* p = kmalloc_owned(sizeof(*p), quota);
+    struct task* task = p ? allocate_user_task(root, quota) : NULL;
     if (!task) {
         kfree(p);
         destroy_address_space(root);
@@ -31,7 +32,7 @@ static struct process* new_process(pte_t* root) {
     }
     *p = (struct process){.task = task, .parent = current_task};
     task->files = &p->files;
-    if (fs_init_context(task->files, current_task->files) < 0) {
+    if (fs_init_context(task->files, current_task->files, task->quota) < 0) {
         release_task(task);
         kfree(p);
         return NULL;
@@ -72,7 +73,7 @@ static int publish(struct process* p, int console) {
     // Bounded round robin, including non-power-of-two CPU counts. Keep
     // kernel workers on the BSP and start siblings on the next CPU.
     if (current_task->process) {
-        unsigned count = cpu_count();
+        unsigned count = quota_cpus(p->task->quota);
         current_task->child_offset = (current_task->child_offset + 1) % count;
         p->task->cpu = (current_task->cpu + current_task->child_offset) % count;
     }
@@ -81,9 +82,9 @@ static int publish(struct process* p, int console) {
     return pid;
 }
 
-static int launch(const char* path, const char* args, int console, int service) {
+static int launch(const char* path, const char* args, int console, struct service_quota* service) {
     struct image image;
-    if (!load_image(&image, path, args)) return -1;
+    if (!load_image(&image, path, args, service ? service : current_task->quota)) return -1;
     if (service && (image.stat.uid || (image.stat.mode & 0177777u) != 0100755u)) {
         destroy_address_space(image.page_dir);
         return -1;
@@ -104,11 +105,11 @@ static int launch(const char* path, const char* args, int console, int service) 
 }
 
 int launch_process(const char* path, const char* args, int console) {
-    return launch(path, args, console, 0);
+    return launch(path, args, console, NULL);
 }
 
-int launch_service(const char* path, const char* args) {
-    return launch(path, args, 1, 1);
+int launch_service(const char* path, const char* args, struct service_quota* quota) {
+    return launch(path, args, 1, quota);
 }
 
 int fork_process(const struct interrupt_frame* frame) {
@@ -143,7 +144,7 @@ int fork_process(const struct interrupt_frame* frame) {
 
 int exec_process(struct interrupt_frame* frame, const char* path, const char* args) {
     struct image image;
-    if (!load_image(&image, path, args)) return -1;
+    if (!load_image(&image, path, args, current_task->quota)) return -1;
 
     fs_forget_springs(current_task->files);
     // Publish the new image and its return frame in one scheduler-visible step.

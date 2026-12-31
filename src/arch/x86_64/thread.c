@@ -50,7 +50,7 @@ static int grow_pool(struct process* p) {
     if (top < USER_STACK_ARENA + NATIVE_STACK_BYTES + PAGE_SIZE) return -1;
     uintptr_t bottom = top - NATIVE_STACK_BYTES;
     for (uintptr_t addr = bottom; addr < top; addr += PAGE_SIZE) {
-        void* page = pmm_alloc_page();
+        void* page = pmm_alloc_owned(1, current_task->quota);
         if (!page || vmm_map_page_ex(current_task->page_dir, addr, pmm_physical(page),
                                      PAGE_USER | PAGE_WRITE | PAGE_NX) < 0) {
             if (page) pmm_free_page(page);
@@ -66,9 +66,9 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     struct task* self = current_task;
     struct process* p = self->process;
     if (!executable(entry) || !executable(fn)) return -1;
-    struct native_thread* t = kmalloc(sizeof(*t));
+    struct native_thread* t = kmalloc_owned(sizeof(*t), self->quota);
     if (!t) return -1;
-    struct task* task = allocate_task(NULL, NULL, NULL);
+    struct task* task = allocate_user_task(NULL, self->quota);
     uintptr_t flags = irq_save();
     if (!task || self->signal || p->exiting || p->next_tid == __INT_MAX__) goto fail;
 
@@ -93,7 +93,7 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     task->console_session = self->console_session;
     // A dense pool of N-1 workers plus its leader spans N CPUs even
     // after previous pools or forks changed the process creation cursor.
-    task->cpu = (p->task->cpu + slot + 1) % cpu_count();
+    task->cpu = (p->task->cpu + slot + 1) % quota_cpus(task->quota);
     *task->frame = (struct interrupt_frame){
         .cs = USER_CS, .ss = USER_SS, .rip = entry, .rsp = stack_top_for(slot) - 8,
         .rflags = 0x202, .rdi = fn, .rsi = arg

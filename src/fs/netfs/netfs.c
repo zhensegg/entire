@@ -220,7 +220,7 @@ static int netfs_bind(char* path, void** state, struct fs_driver** operations) {
     if (!netfs_enabled) return -1;
     if (!strcmp(path, "eth0/status") || !strcmp(path, "arp")) return 0;
     if (!strcmp(path, "icmp/ctl")) {
-        struct ping_control* ctl = kmalloc(sizeof(*ctl));
+        struct ping_control* ctl = kmalloc_owned(sizeof(*ctl), current_task->quota);
         if (!ctl) return -1;
         *ctl = (struct ping_control){0};
         *state = ctl;

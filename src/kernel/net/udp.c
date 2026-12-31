@@ -124,7 +124,7 @@ static void enqueue(struct udp_conn* c, const unsigned char* data, unsigned int 
         // Limit unread network data to 4 MiB or 1/16 of RAM, whichever is smaller.
         if (c->rx_pages >= UDP_RX_SOCKET_PAGES || rx_pages_total >= UDP_RX_TOTAL_PAGES ||
             rx_pages_total >= memory_get_total() / (16 * PAGE_SIZE)) return;
-        page = pmm_alloc_page();
+        page = pmm_alloc_owned(1, c->binding.quota);
         if (!page) return;
         if (c->rx_last) c->rx_last->next = page;
         else c->rx_first = page;
@@ -151,9 +151,9 @@ int udp_open(int* id, unsigned int local_port) {
         conns = slots;
         capacity = count;
     }
-    struct udp_conn* c = kmalloc(sizeof(*c));
+    struct udp_conn* c = kmalloc_owned(sizeof(*c), current_task->quota);
     if (!c) return -1;
-    *c = (struct udp_conn){ .binding.id = first_free };
+    *c = (struct udp_conn){ .binding.id = first_free, .binding.quota = current_task->quota };
     if (bind_port(c, local_port ? local_port : alloc_port()) < 0) {
         kfree(c);
         return -1;

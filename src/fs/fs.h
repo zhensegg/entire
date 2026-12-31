@@ -13,6 +13,8 @@ struct task;
 
 // Owned by a process, shared by all its native threads.
 struct fs_context {
+    struct service_quota* quota;
+    unsigned fd_count;
     struct fd_node* fd_root;
     unsigned int* socket_fds;
     unsigned int socket_capacity;
@@ -72,7 +74,8 @@ int fs_mount(const char* prefix, struct fs_driver* driver);
 struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path);
 
 int fs_init(void);
-int fs_init_context(struct fs_context* files, const struct fs_context* parent);
+int fs_init_context(struct fs_context* files, const struct fs_context* parent,
+                    struct service_quota* quota);
 void fs_close_context(struct fs_context* files);
 
 // uring holds the scheduler lock across each call. Installation consumes

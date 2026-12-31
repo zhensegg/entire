@@ -98,6 +98,7 @@ enum {
 
 // Shared by the clone, control and data files of a /net socket.
 struct socket_binding {
+    struct service_quota* quota;
     int refs;
     int closed;
     int tcp;

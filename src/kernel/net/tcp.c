@@ -232,7 +232,7 @@ static int tx_append(struct tcp_conn* c, const unsigned char* data, unsigned int
     while (copied < len) {
         unsigned int tail = (c->sq_front + c->sq_len) % size;
         if (!tail) {
-            struct tx_page* page = pmm_alloc_page();
+            struct tx_page* page = pmm_alloc_owned(1, c->binding.quota);
             if (!page) break;
             if (c->sq_tail) c->sq_tail->next = page;
             else c->sq_head = page;
@@ -360,7 +360,7 @@ static void tcp_send_ack(struct tcp_conn* c) {
 
 // ---- public socket API ----
 
-int tcp_open(int* id) {
+static int tcp_open_owned(int* id, struct service_quota* quota) {
     if (first_free == capacity) {
         int count = capacity ? capacity * 2 : 16;
         struct tcp_conn** slots = kmalloc(count * sizeof(*slots));
@@ -371,10 +371,11 @@ int tcp_open(int* id) {
         conns = slots;
         capacity = count;
     }
-    struct tcp_conn* c = kmalloc(sizeof(*c));
+    struct tcp_conn* c = kmalloc_owned(sizeof(*c), quota);
     if (!c) return -1;
     memset(c, 0, sizeof(*c));
-    c->rq = pmm_alloc_pages(TCP_RX_SIZE / PAGE_SIZE);
+    c->binding.quota = quota;
+    c->rq = pmm_alloc_owned(TCP_RX_SIZE / PAGE_SIZE, quota);
     if (!c->rq) {
         kfree(c);
         return -1;
@@ -391,6 +392,10 @@ int tcp_open(int* id) {
     if (first_free == end_id) end_id++;
     while (first_free < end_id && conns[first_free]) first_free++;
     return 0;
+}
+
+int tcp_open(int* id) {
+    return tcp_open_owned(id, current_task->quota);
 }
 
 int tcp_listen(int id, unsigned int port) {
@@ -414,7 +419,7 @@ int tcp_listen_queue(int id, unsigned port, unsigned backlog) {
 
 static struct tcp_conn* new_child(struct tcp_conn* listener) {
     int id;
-    if (listener->queued >= listener->backlog || tcp_open(&id)) return NULL;
+    if (listener->queued >= listener->backlog || tcp_open_owned(&id, listener->binding.quota)) return NULL;
     struct tcp_conn* child = tcp_find(id);
     child->passive = 1;
     child->local_port = listener->local_port;

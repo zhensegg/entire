@@ -309,6 +309,8 @@ static void lifetime(void) {
 }
 
 int main(void) {
+    struct service_usage u;
+    CHECK(get_service_usage(&u) == -1);
     // Start the full worker wave in a COW image while the parent keeps
     // the old mappings. Several CPUs can fault on the same globals.
     int pid = fork();

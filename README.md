@@ -18,7 +18,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | **Storage** | Ext2, Ext4 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext4 journals data and metadata together, checks CRC32C and replays committed changes on boot. |
 | **Springtrap** | A [preemptive M:N scheduler](docs/springtrap/preemption.md) runs lightweight Springs on up to 32 workers. [FIFO channels](docs/springtrap/channels.md) support direct handoffs, bounded queues and `select`. [Scopes](docs/springtrap/scopes.md) coordinate cancellation and wait for every child to finish. |
 | **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) routes ordinary `read()` and `write()` calls through these queues and suspends only the calling Spring. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
-| **Server mode** | [Boot a supervised service](docs/server.md) under a dedicated numeric identity. Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
+| **Server mode** | [Boot a supervised service](docs/server.md) under a dedicated numeric identity with optional [CPU, memory and descriptor quotas](docs/server.md#resource-quotas). Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
@@ -120,7 +120,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
-| `./build_macos.sh server-check` | Tests service restart, TCP accept, idle deadlines and concurrent HTTP requests on 1, 2, 7, 16 and 32 CPUs. |
+| `./build_macos.sh server-check` | Tests service quotas, restart, TCP accept, idle deadlines and concurrent HTTP requests on 1, 2, 7, 16 and 32 CPUs. |
 | `./build_macos.sh preempt-check` | Saturates every worker on 1–32 CPUs with infinite loops, then checks [resource cleanup](docs/springtrap/preemption.md#resource-ownership) on forced cancellation, context restoration, timer and I/O progress. |
 | `./build_macos.sh scope-check` | Runs channel selection, nested cancellation, group cleanup and shared-ring tests on 1–32 CPUs. |
 | `./build_macos.sh mn-check` | Runs the M:N scheduler on every CPU count from 1 through 32, checking APIC placement, work stealing, migration, joins, channel delivery, timeout races and shutdown. |

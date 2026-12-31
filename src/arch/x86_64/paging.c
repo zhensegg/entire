@@ -53,7 +53,7 @@ static pte_t* walk(pte_t* table, uintptr_t address, int create, pte_t flags) {
             // can have cached a translation through a discarded table.
             pte_t branch = 0;
             for (int depth = 1; depth < level; depth++) {
-                pte_t* next = pmm_alloc_page();
+                pte_t* next = pmm_alloc_owned(1, pmm_owner(table));
                 if (!next) {
                     if (branch) release(branch, depth - 1);
                     return NULL;
@@ -183,9 +183,13 @@ done:
 }
 
 pte_t* create_address_space(void) {
-    pte_t* root = pmm_alloc_page();
+    return create_address_space_owned(NULL);
+}
+
+pte_t* create_address_space_owned(struct service_quota* owner) {
+    pte_t* root = pmm_alloc_owned(1, owner);
     if (!root) return NULL;
-    pte_t* low = pmm_alloc_page();
+    pte_t* low = pmm_alloc_owned(1, owner);
     if (!low) {
         pmm_free_page(root);
         return NULL;
@@ -229,7 +233,7 @@ int vmm_resolve_cow(pte_t* root, uintptr_t address) {
     void* old = frame(*leaf);
     int shared = pmm_page_is_shared(old);
     if (shared) {
-        void* page = pmm_alloc_page();
+        void* page = pmm_alloc_owned(1, pmm_owner(old));
         if (!page) goto done;
         copy_page(page, old);
         replacement = pmm_physical(page) | (replacement & ~PAGE_FRAME);
@@ -262,7 +266,7 @@ static int clone_table(pte_t* parent, pte_t* child, pte_t* table, int level,
                     addr == ((sp - 1) & PAGE_MASK);
         if (stack && (entry & (PAGE_WRITE | PAGE_COW))) {
             if ((entry & PAGE_COW) && vmm_resolve_cow(parent, addr) < 0) return 0;
-            void* copy = pmm_alloc_page();
+            void* copy = pmm_alloc_owned(1, pmm_owner(child));
             if (!copy) return 0;
             copy_page(copy, frame(table[i]));
             entry = pmm_physical(copy) | (table[i] & ~PAGE_FRAME);
@@ -284,7 +288,7 @@ static int clone_table(pte_t* parent, pte_t* child, pte_t* table, int level,
 
 pte_t* clone_address_space(pte_t* parent, uintptr_t sp, const _Atomic unsigned int* pending) {
     if (!parent || parent == kernel_page_dir) return NULL;
-    pte_t* child = create_address_space();
+    pte_t* child = create_address_space_owned(pmm_owner(parent));
     if (child && !clone_table(parent, child, parent, 4, 0, sp, pending)) {
         destroy_address_space(child);
         return NULL;

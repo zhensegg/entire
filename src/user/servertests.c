@@ -28,6 +28,19 @@ static void restart_test(void* arg) {
     CHECK(st_accept(0, 10) == -1 && st_accept(listener, 50) == ST_TIMEOUT);
     CHECK(st_scope_timeout(wait_accept, NULL, 100) == ST_TIMEOUT);
 
+    // A completed accept can run out of descriptor slots at collection.
+    // The failed install must drop the pending socket and leave the
+    // persistent listener available for the next client.
+    struct service_usage u;
+    CHECK(!get_service_usage(&u) && u.fds == 4);
+    if (u.fd_limit == 64) {
+        for (int i = 4; i < 64; i++) CHECK(dup2(1, i) == i);
+        print("SERVER_FD_LIMIT\n");
+        CHECK(st_accept(listener, 10000) == -1);
+        CHECK(!get_service_usage(&u) && u.fds == 64 && u.fd_denials);
+        for (int i = 4; i < 64; i++) CHECK(!close(i));
+    }
+
     // Releasing an undrained accept CQE closes the client and leaves
     // the lowest free descriptor untouched.
     int ring = uring_create(2);
@@ -47,6 +60,7 @@ static void restart_test(void* arg) {
     struct st_stats stats;
     CHECK(close(connected) == -1 && !st_stats(&stats) && stats.reaped_fds == 1);
 
+    CHECK(!get_service_usage(&u) && u.fds == 4);
     // Deliberately exit with all these accepts outstanding. The supervisor
     // must reclaim the listener and bind the next service to the same port.
     for (unsigned i = 0; i < 16; i++) CHECK(st_spawn(wait_accept, NULL));

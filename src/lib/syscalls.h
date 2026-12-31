@@ -30,6 +30,7 @@ int gettime(int* time_arr);
 void sleep(unsigned int ms);
 int kill(unsigned int pid, int signal);
 int get_processes(void* buffer, int max_count);
+int get_service_usage(struct service_usage* usage);
 int getuid(void);
 int setuid(unsigned int uid);
 int getgid(void);

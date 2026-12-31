@@ -83,12 +83,12 @@ static struct fs_file* file_for_fd(int fd) {
 
 // Replace one slot and return its old reference. NULL removes a slot.
 // On allocation failure, unwind any empty nodes created for this path.
-static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
+static int replace_slot(struct fs_context* files, struct fd_node** link, unsigned int fd, int shift,
                         struct fs_file* file, struct fs_file** old, uint64_t owner) {
     struct fd_node* node = *link;
     if (!node) {
         if (!file) return -1;
-        node = kmalloc(node_bytes(shift));
+        node = kmalloc_owned(node_bytes(shift), files->quota);
         if (!node) return -1;
         memset(node, 0, node_bytes(shift));
         *link = node;
@@ -100,12 +100,19 @@ static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
     if (shift) {
         struct fd_node** child = &node->children[slot];
         int existed = *child != NULL;
-        result = replace_slot(child, fd, shift - FD_BITS, file, old, owner);
+        result = replace_slot(files, child, fd, shift - FD_BITS, file, old, owner);
         node->used += (*child != NULL) - existed;
         if (*child && (*child)->full == ~0u) node->full |= bit;
         else node->full &= ~bit;
+    } else if (file && !node->files[slot] && !quota_take_fds(files->quota, 1)) {
+        result = -1; // Unwind any new nodes on this path.
     } else {
         *old = node->files[slot];
+        if (file && !*old) files->fd_count++;
+        if (!file && *old) {
+            files->fd_count--;
+            if (files->quota) files->quota->usage.fds--;
+        }
         node->files[slot] = file;
         node->owners[slot] = owner;
         node->used += (file != NULL) - (*old != NULL);
@@ -121,7 +128,7 @@ static int replace_slot(struct fd_node** link, unsigned int fd, int shift,
 
 static int install_fd(struct fs_context* files, int fd, struct fs_file* file, uint64_t owner) {
     struct fs_file* old = NULL;
-    if (fd < 0 || replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, file, &old, owner) < 0) return -1;
+    if (fd < 0 || replace_slot(files, &files->fd_root, fd, FD_ROOT_SHIFT, file, &old, owner) < 0) return -1;
     if (file->socket_key) files->socket_fds[file->socket_key - 1]++;
     if (old) {
         if (old->socket_key) files->socket_fds[old->socket_key - 1]--;
@@ -132,7 +139,7 @@ static int install_fd(struct fs_context* files, int fd, struct fs_file* file, ui
 
 static struct fs_file* take_fd(struct fs_context* files, int fd) {
     struct fs_file* old = NULL;
-    if (fd >= 0) replace_slot(&files->fd_root, fd, FD_ROOT_SHIFT, NULL, &old, 0);
+    if (fd >= 0) replace_slot(files, &files->fd_root, fd, FD_ROOT_SHIFT, NULL, &old, 0);
     if (old && old->socket_key) files->socket_fds[old->socket_key - 1]--;
     return old;
 }
@@ -313,11 +320,12 @@ int fs_pipe(int fd_array[2]) {
 int fs_pipe_owned(int fd_array[2], uint64_t owner) {
     extern struct fs_driver pipe_fs_driver;
     
-    pipe_t* p = (pipe_t*)kmalloc(sizeof(pipe_t));
+    struct service_quota* quota = current_task->quota;
+    pipe_t* p = kmalloc_owned(sizeof(*p), quota);
     if (!p) return -1;
     
-    struct fs_file* reader = kmalloc(sizeof(*reader));
-    struct fs_file* writer = kmalloc(sizeof(*writer));
+    struct fs_file* reader = kmalloc_owned(sizeof(*reader), quota);
+    struct fs_file* writer = kmalloc_owned(sizeof(*writer), quota);
     if (!reader || !writer) goto fail;
 
     *p = (pipe_t){ .readers = 1, .writers = 1 };
@@ -422,7 +430,7 @@ static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
     if (needed <= files->socket_capacity) return 0;
     unsigned int count = files->socket_capacity ? files->socket_capacity : 16;
     while (count < needed) count *= 2;
-    unsigned int* counts = kmalloc(count * sizeof(*counts));
+    unsigned int* counts = kmalloc_owned(count * sizeof(*counts), files->quota);
     if (!counts) return -1;
     unsigned int old = files->socket_capacity;
     if (old) memcpy(counts, files->socket_fds, old * sizeof(*counts));
@@ -446,7 +454,7 @@ int fs_try_accept(struct fs_file* listener, struct fs_file** child) {
     struct socket_binding* socket = listener->internal_data;
     int id = tcp_accept(socket->id);
     if (id < 0) return id;
-    struct fs_file* file = kmalloc(sizeof(*file));
+    struct fs_file* file = kmalloc_owned(sizeof(*file), socket->quota);
     if (!file) {
         tcp_release(id);
         return -1;
@@ -486,7 +494,7 @@ int fs_open_owned(const char* path, uint64_t owner) {
     int open_err = driver->open ? FS_CALL(driver, driver->open(rel_path)) : 0;
     if (open_err < 0) return open_err;
     
-    struct fs_file* file = kmalloc(sizeof(*file));
+    struct fs_file* file = kmalloc_owned(sizeof(*file), current_task->quota);
     if (!file) return -1;
     *file = (struct fs_file){ .refcount = 1, .driver = driver };
     strcpy(file->path, rel_path);
@@ -630,15 +638,15 @@ static void free_fd_tree(struct fd_node* node, int shift) {
     kfree(node);
 }
 
-static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
-    struct fd_node* copy = kmalloc(node_bytes(shift));
+static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift, struct service_quota* quota) {
+    struct fd_node* copy = kmalloc_owned(node_bytes(shift), quota);
     if (!copy) return NULL;
     memcpy(copy, source, node_bytes(shift));
     if (shift) {
         memset(copy->children, 0, sizeof(copy->children));
         for (unsigned int i = 0; i < FD_FANOUT; i++) {
             if (!source->children[i]) continue;
-            copy->children[i] = copy_fd_tree(source->children[i], shift - FD_BITS);
+            copy->children[i] = copy_fd_tree(source->children[i], shift - FD_BITS, quota);
             if (!copy->children[i]) {
                 free_fd_tree(copy, shift);
                 return NULL;
@@ -653,14 +661,23 @@ static struct fd_node* copy_fd_tree(const struct fd_node* source, int shift) {
     return copy;
 }
 
-int fs_init_context(struct fs_context* files, const struct fs_context* parent) {
+int fs_init_context(struct fs_context* files, const struct fs_context* parent,
+                    struct service_quota* quota) {
+    files->quota = quota;
+    files->fd_count = 0;
     files->fd_root = NULL;
     files->socket_fds = NULL;
     files->socket_capacity = 0;
     if (!parent || !parent->fd_root) return 0;
-    files->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT);
-    if (!files->fd_root) return -1;
-    if (reserve_socket_fds(files, parent->socket_capacity) < 0) {
+    // Only single-threaded callers can clone the table. Reserve the entire
+    // inherited set atomically, then allow preemption during the tree copy.
+    uintptr_t flags = irq_save();
+    int reserved = quota_take_fds(quota, parent->fd_count);
+    irq_restore(flags);
+    if (!reserved) return -1;
+    files->fd_count = parent->fd_count;
+    files->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT, quota);
+    if (!files->fd_root || reserve_socket_fds(files, parent->socket_capacity) < 0) {
         fs_close_context(files);
         return -1;
     }
@@ -671,6 +688,8 @@ int fs_init_context(struct fs_context* files, const struct fs_context* parent) {
 
 void fs_close_context(struct fs_context* files) {
     unsigned int flags = irq_save();
+    if (files->quota) files->quota->usage.fds -= files->fd_count;
+    files->fd_count = 0;
     struct fd_node* root = files->fd_root;
     files->fd_root = NULL;
     kfree(files->socket_fds);

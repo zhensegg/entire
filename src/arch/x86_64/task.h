@@ -2,6 +2,7 @@
 #define X86_64_TASK_H
 
 #include "smp.h"
+#include "kernel/quota.h"
 #include "memory/paging.h"
 #include "fs/fs.h"
 
@@ -24,9 +25,9 @@ struct image {
     uintptr_t heap, entry, stack, argc, argv;
 };
 
-int load_image(struct image* image, const char* path, const char* args);
+int load_image(struct image* image, const char* path, const char* args, struct service_quota* quota);
 int launch_process(const char* path, const char* args, int console);
-int launch_service(const char* path, const char* args);
+int launch_service(const char* path, const char* args, struct service_quota* quota);
 int wait_for_task(int pid);
 void process_exit(int status) __attribute__((noreturn));
 int syscall_dispatch(struct interrupt_frame* frame);
@@ -51,6 +52,7 @@ struct task {
     enum { RUNNABLE, SLEEPING, WAITING, TIMED_WAIT, EXITED } state;
     unsigned int deadline;
     unsigned cpu, running, child_offset;
+    struct service_quota* quota;
     struct process* process;
     _Atomic unsigned int signal;
     struct fs_context* files;
@@ -77,6 +79,7 @@ struct task {
 _Static_assert(sizeof(struct task) <= PAGE_SIZE, "Task overlaps stack guard");
 
 #define current_task (local_cpu()->current)
+struct task* allocate_user_task(pte_t* root, struct service_quota* quota);
 struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root);
 void enqueue_task(struct task* task);
 void discard_task(struct task* task);

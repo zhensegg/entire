@@ -155,7 +155,7 @@ and conversion of signed exit codes.
 | 41 | Set TLS | Aligned, writable user TCB pointer | 0 or -1 |
 | 42 | Futex wait | Word, expected value, timeout in ms | Wake, mismatch, timeout or error |
 | 43 | Futex wake | Word, maximum count | Count or -1 |
-| 44 | CPU count | None | Online logical CPUs |
+| 44 | CPU count | None | Online logical CPUs available under the [service quota](../server.md#resource-quotas), rounded up |
 
 ## Validation
 

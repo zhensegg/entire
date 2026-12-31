@@ -1,4 +1,5 @@
 #include "memory/paging.h"
+#include "kernel/quota.h"
 
 struct mmap_entry {
     uint32_t size;
@@ -6,10 +7,17 @@ struct mmap_entry {
     uint32_t type;
 } __attribute__((packed));
 
-// Each usable range owns its reference counters. Holes cost no metadata.
+// A shared COW page is charged once, up to its last reference. The freeing
+// CPU may belong to a different process or to a kernel worker.
+struct frame_state {
+    struct service_quota* owner;
+    uint32_t refs;
+};
+
+// Each usable range owns its frame metadata. Holes cost no metadata.
 struct region {
     uintptr_t start, end, frames;
-    uint32_t* refs;
+    struct frame_state* state;
     size_t count, hint;
 };
 
@@ -27,11 +35,11 @@ static int add_region(uintptr_t start, uintptr_t end) {
 
 static void online(struct region* r) {
     size_t pages = (r->end - r->start) / PAGE_SIZE;
-    size_t metadata = (pages * sizeof(uint32_t) + PAGE_SIZE - 1) / PAGE_SIZE;
-    r->refs = pmm_address(r->start);
+    size_t metadata = (pages * sizeof(*r->state) + PAGE_SIZE - 1) / PAGE_SIZE;
+    r->state = pmm_address(r->start);
     r->frames = r->start + metadata * PAGE_SIZE;
     r->count = pages - metadata;
-    for (size_t i = 0; i < r->count; i++) r->refs[i] = 0;
+    for (size_t i = 0; i < r->count; i++) r->state[i] = (struct frame_state){0};
     total += pages * PAGE_SIZE;
     used += metadata * PAGE_SIZE;
 }
@@ -99,38 +107,53 @@ int map_physical_memory(void) {
 
 void enable_high_memory(void) {
     for (size_t i = 0; i < region_count; i++)
-        if (regions[i].start >= BOOT_MAP_END && !regions[i].refs) online(&regions[i]);
+        if (regions[i].start >= BOOT_MAP_END && !regions[i].state) online(&regions[i]);
 }
 
-static uint32_t* reference(uintptr_t physical) {
+static struct frame_state* reference(uintptr_t physical) {
     if (physical & (PAGE_SIZE - 1)) return NULL;
     for (size_t i = 0; i < region_count; i++) {
         struct region* r = &regions[i];
-        if (r->refs && physical >= r->frames && physical < r->end)
-            return &r->refs[(physical - r->frames) / PAGE_SIZE];
+        if (r->state && physical >= r->frames && physical < r->end)
+            return &r->state[(physical - r->frames) / PAGE_SIZE];
     }
     return NULL;
 }
 
 int pmm_page_allocated(uintptr_t physical) {
-    uint32_t* refs = reference(physical);
-    return refs && *refs;
+    struct frame_state* page = reference(physical);
+    return page && page->refs;
+}
+
+// Caller keeps the page alive. Ownership is immutable while referenced.
+struct service_quota* pmm_owner(const void* ptr) {
+    struct frame_state* page = reference(pmm_physical(ptr));
+    return page ? page->owner : NULL;
 }
 
 void* pmm_alloc_pages(unsigned int count) {
+    return pmm_alloc_owned(count, NULL);
+}
+
+void* pmm_alloc_owned(unsigned count, struct service_quota* owner) {
     if (!count) return NULL;
     uintptr_t flags = irq_save();
     // Prefer high frames, keeping low memory available for constrained devices.
     for (size_t index = region_count; index; index--) {
         struct region* r = &regions[index - 1];
         if (count > r->count - r->hint) continue;
-        while (r->hint < r->count && r->refs[r->hint]) r->hint++;
+        while (r->hint < r->count && r->state[r->hint].refs) r->hint++;
         size_t run = 0;
         for (size_t i = r->hint; i < r->count; i++) {
-            run = r->refs[i] ? 0 : run + 1;
+            run = r->state[i].refs ? 0 : run + 1;
             if (run != count) continue;
             size_t first = i + 1 - count;
-            for (size_t j = first; j <= i; j++) r->refs[j] = 1;
+            if (!quota_take_pages(owner, count)) {
+                irq_restore(flags);
+                return NULL;
+            }
+            for (size_t j = first; j <= i; j++)
+                r->state[j] = (struct frame_state){ .owner = owner, .refs = 1 };
             size_t bytes = (size_t)count * PAGE_SIZE;
             used += bytes;
             irq_restore(flags);
@@ -155,9 +178,12 @@ void pmm_free_page(void* ptr) {
     uintptr_t flags = irq_save();
     for (size_t i = 0; i < region_count; i++) {
         struct region* r = &regions[i];
-        if (!r->refs || physical < r->frames || physical >= r->end) continue;
+        if (!r->state || physical < r->frames || physical >= r->end) continue;
         size_t page = (physical - r->frames) / PAGE_SIZE;
-        if (r->refs[page] && --r->refs[page] == 0) {
+        struct frame_state* state = &r->state[page];
+        if (state->refs && --state->refs == 0) {
+            if (state->owner) state->owner->usage.pages--;
+            state->owner = NULL;
             if (page < r->hint) r->hint = page;
             used -= PAGE_SIZE;
         }
@@ -168,14 +194,14 @@ void pmm_free_page(void* ptr) {
 
 void pmm_retain_page(void* ptr) {
     uintptr_t flags = irq_save();
-    uint32_t* refs = reference(pmm_physical(ptr));
-    if (refs && *refs) (*refs)++;
+    struct frame_state* page = reference(pmm_physical(ptr));
+    if (page && page->refs) page->refs++;
     irq_restore(flags);
 }
 
 int pmm_page_is_shared(void* ptr) {
-    uint32_t* refs = reference(pmm_physical(ptr));
-    return refs && *refs > 1;
+    struct frame_state* page = reference(pmm_physical(ptr));
+    return page && page->refs > 1;
 }
 
 size_t memory_get_total(void) { return total; }

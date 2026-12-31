@@ -85,11 +85,11 @@ void forget_user_stacks(struct process* p) {
 
 int clone_user_stacks(struct process* child, const struct process* parent) {
     if (!parent->stacks) return 0;
-    child->stacks = pmm_alloc_page();
+    child->stacks = pmm_alloc_owned(1, current_task->quota);
     if (!child->stacks) return -1;
     for (unsigned i = 0; i < LEAVES; i++) {
         if (!parent->stacks[i]) continue;
-        child->stacks[i] = pmm_alloc_page();
+        child->stacks[i] = pmm_alloc_owned(1, current_task->quota);
         if (!child->stacks[i]) {
             forget_user_stacks(child);
             return -1;
@@ -101,7 +101,7 @@ int clone_user_stacks(struct process* child, const struct process* parent) {
 }
 
 static int commit_page(uintptr_t address) {
-    void* page = pmm_alloc_page();
+    void* page = pmm_alloc_owned(1, current_task->quota);
     if (!page) return -1;
     if (vmm_map_page_ex(current_task->page_dir, address, pmm_physical(page),
                         PAGE_USER | PAGE_WRITE | PAGE_NX) < 0) {
@@ -118,11 +118,11 @@ uintptr_t user_stack_create(uintptr_t slot, uintptr_t bytes) {
     uintptr_t flags = irq_save();
     uintptr_t result = 0;
     if (p->exiting) goto out;
-    if (!p->stacks) p->stacks = pmm_alloc_page();
+    if (!p->stacks) p->stacks = pmm_alloc_owned(1, current_task->quota);
     if (!p->stacks) goto out;
     struct stack_range** leaf = &p->stacks[slot / RANGES];
     int fresh = !*leaf;
-    if (fresh) *leaf = pmm_alloc_page();
+    if (fresh) *leaf = pmm_alloc_owned(1, current_task->quota);
     struct stack_range* r = lookup(p, slot);
     if (!r || r->depth || commit_page(slot_top(slot) - PAGE_SIZE) < 0) {
         if (fresh && *leaf) {

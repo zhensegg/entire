@@ -110,15 +110,23 @@ static void free_pages(struct task* task) {
 }
 
 struct task* allocate_task(void (*entry)(void*), void* arg, pte_t* root) {
-    struct task* task = pmm_alloc_pages(TASK_PAGES);
+    struct task* task = allocate_user_task(root, NULL);
+    if (task) {
+        task->entry = entry;
+        task->arg = arg;
+    }
+    return task;
+}
+
+struct task* allocate_user_task(pte_t* root, struct service_quota* quota) {
+    struct task* task = pmm_alloc_owned(TASK_PAGES, quota);
     if (!task) return NULL;
     if (set_stack_guard((char*)task + PAGE_SIZE, 1) < 0) {
         free_pages(task);
         return NULL;
     }
     task->files = &kernel_files;
-    task->entry = entry;
-    task->arg = arg;
+    task->quota = quota;
     task->page_dir = root ? root : kernel_page_dir;
     task->fx.control = 0x037f;
     task->fx.mxcsr = 0x1f80;
@@ -213,12 +221,13 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     if (current_task->state == EXITED) discard_task(current_task);
     struct task* next = idle;
     struct task* candidate = first;
-    unsigned int now = get_ticks();
+    uint64_t now = get_ticks64();
     do {
         if ((candidate->state == SLEEPING || candidate->state == TIMED_WAIT) &&
             (int)(now - candidate->deadline) >= 0)
             candidate->state = RUNNABLE;
-        if (candidate != idle && candidate->state == RUNNABLE) {
+        if (candidate != idle && candidate->state == RUNNABLE &&
+            (candidate->signal || quota_runnable(candidate->quota, candidate->cpu, now))) {
             next = candidate;
             break;
         }
@@ -226,6 +235,17 @@ struct interrupt_frame* schedule(struct interrupt_frame* frame) {
     } while (candidate != first);
 
     if (next == current_task) return frame;
+    // A throttled CPU may alternate between one service slice and idle.
+    // Preserve the round-robin cursor across those idle slices, even if a
+    // kernel worker runs in between. Only move the permanent list sentinel.
+    if (next->quota && next->quota->usage.cpu_percent && next->next != idle) {
+        idle->prev->next = idle->next;
+        idle->next->prev = idle->prev;
+        idle->next = next->next;
+        idle->prev = next;
+        next->next->prev = idle;
+        next->next = idle;
+    }
     current_task->running = 0;
     next->running = 1;
     current_task->frame = frame;

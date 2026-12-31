@@ -75,7 +75,7 @@ static uintptr_t heap_break(uintptr_t requested) {
     pte_t* root = current_task->page_dir;
     if (top > old && top - old > memory_get_free()) goto finish;
     for (uintptr_t addr = old; addr < top; addr += PAGE_SIZE) {
-        void* page = pmm_alloc_page();
+        void* page = pmm_alloc_owned(1, current_task->quota);
         if (!page || current_task->signal ||
             vmm_map_page_ex(root, addr, pmm_physical(page),
                             PAGE_USER | PAGE_WRITE | PAGE_NX) < 0) {
@@ -264,7 +264,15 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         case SYS_FUTEX_WAKE:
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
-            return cpu_count();
+            return quota_cpus(current_task->quota);
+        case SYS_SERVICE_USAGE: {
+            if (!current_task->quota || !user_buffer(a, sizeof(struct service_usage), 1)) return -1;
+            uintptr_t flags = irq_save();
+            struct service_usage usage = current_task->quota->usage;
+            irq_restore(flags);
+            memcpy((void*)a, &usage, sizeof(usage));
+            return 0;
+        }
         case SYS_STACK_CREATE:
             return user_stack_create(a, b);
         case SYS_STACK_RELEASE:

@@ -26,7 +26,7 @@ static int read_at(int fd, void* dst, unsigned int offset, unsigned int size) {
 }
 
 static void* new_page(pte_t* root, uintptr_t addr, pte_t flags) {
-    void* page = pmm_alloc_page();
+    void* page = pmm_alloc_owned(1, pmm_owner(root));
     if (!page) return NULL;
     if (vmm_map_page_ex(root, addr, pmm_physical(page), flags | PAGE_USER) < 0) {
         pmm_free_page(page);
@@ -119,7 +119,7 @@ static int build_stack(struct image* image, const char* path, const char* args) 
     return 1;
 }
 
-int load_image(struct image* image, const char* path, const char* args) {
+int load_image(struct image* image, const char* path, const char* args, struct service_quota* quota) {
     *image = (struct image){0};
     struct fs_stat* st = &image->stat;
     int ok = 0;
@@ -130,7 +130,7 @@ int load_image(struct image* image, const char* path, const char* args) {
     if (current_task->euid && !(st->mode & (1u << shift))) goto done;
     int fd = fs_open(path);
     if (fd < 0) goto done;
-    image->page_dir = create_address_space();
+    image->page_dir = create_address_space_owned(quota);
     ok = image->page_dir && load_segments(image, fd, st->size) && build_stack(image, path, args);
     fs_close(fd);
     if (!ok) destroy_address_space(image->page_dir);

@@ -32,15 +32,40 @@ static void finish_qemu_test(int status) {
     while (1) asm volatile("hlt");
 }
 
+// Reject empty, repeated and out-of-range values before starting a service.
+static unsigned parse_limit(const char* value, size_t length, unsigned max) {
+    unsigned result = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned digit = value[i] - '0';
+        if (digit > 9 || result > (max - digit) / 10) return 0;
+        result = result * 10 + digit;
+    }
+    return result;
+}
+
 // Single-service boot is opt-in. Accept only a basename under /bin and
 // reject ambiguous options instead of falling back to an interactive login.
-static int service_path(const char* args, char* path) {
+static int service_path(const char* args, char* path, struct service_usage* u) {
     int found = 0;
     while (*args) {
         while (*args == ' ' || *args == '\t') args++;
         const char* start = args;
         while (*args && *args != ' ' && *args != '\t') args++;
         size_t n = args - start;
+        if (n >= 8 && !strncmp(start, "service.", 8)) {
+            if (n >= 12 && !strncmp(start, "service.cpu=", 12) && !u->cpu_percent) {
+                u->cpu_percent = parse_limit(start + 12, n - 12, cpu_count() * 100);
+                if (!u->cpu_percent) return -1;
+            } else if (n >= 15 && !strncmp(start, "service.memory=", 15) && !u->page_limit) {
+                unsigned mib = parse_limit(start + 15, n - 15, __UINT32_MAX__);
+                if (!mib) return -1;
+                u->page_limit = mib * (1024ul * 1024 / PAGE_SIZE);
+            } else if (n >= 12 && !strncmp(start, "service.fds=", 12) && !u->fd_limit) {
+                u->fd_limit = parse_limit(start + 12, n - 12, __INT_MAX__);
+                if (u->fd_limit < 3) return -1;
+            } else return -1;
+            continue;
+        }
         if (n < 8 || strncmp(start, "service=", 8)) continue;
         if (found || n == 8 || n > 39) return -1;
         for (size_t i = 8; i < n; i++) {
@@ -53,10 +78,11 @@ static int service_path(const char* args, char* path) {
         strcpy(path + 5 + n - 8, ".elf");
         found = 1;
     }
+    if (!found && (u->cpu_percent || u->page_limit || u->fd_limit)) return -1;
     return found;
 }
 
-static void supervise(const char* path, int test) {
+static void supervise(const char* path, struct service_quota* quota, int test, int quota_test) {
     int input = fs_open("/dev/null");
     int log = fs_open("/dev/ttyS0");
     if (input < 0 || log < 0 || fs_dup2(input, 0) < 0 ||
@@ -70,8 +96,15 @@ static void supervise(const char* path, int test) {
     for (;;) {
         uint64_t start = get_ticks64();
         const char* program = test ? "/bin/servertests.elf" : path;
-        int pid = launch_service(program, "");
+        int pid = launch_service(program, "", quota);
         int status = pid < 0 ? -1 : wait_for_task(pid);
+        if (quota_test) {
+            uintptr_t flags = irq_save();
+            int empty = !quota->usage.pages && !quota->usage.fds;
+            irq_restore(flags);
+            if (!empty) serial_write("entire: service resources still charged\n");
+            finish_qemu_test(status || !empty);
+        }
         if (test && status != 42) {
             serial_write("entire: service test failed\n");
             finish_qemu_test(1);
@@ -156,13 +189,15 @@ void start_userspace(const char* cmdline) {
     vga_print("Starting User Space...\n");
 
     char path[48];
-    int service = service_path(cmdline, path);
+    static struct service_quota quota;
+    int service = service_path(cmdline, path, &quota.usage);
     if (service < 0) {
-        serial_write("entire: invalid service name\n");
+        serial_write("entire: invalid service configuration\n");
         finish_qemu_test(1);
     }
-    if (service) supervise(path, !strcmp(path, "/bin/healthd.elf") &&
-                            has_boot_option(cmdline, "servertests"));
+    if (service) supervise(path, &quota,
+        !strcmp(path, "/bin/healthd.elf") && has_boot_option(cmdline, "servertests"),
+        !strcmp(path, "/bin/quotatests.elf") && has_boot_option(cmdline, "quotatests"));
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
