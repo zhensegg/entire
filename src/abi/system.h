@@ -12,6 +12,7 @@ static inline int service_identity(unsigned id) {
 
 #define ENTIRE_VERSION "2.1.0"
 
+enum { SYS_TIME_UTC = 62 };
 enum { SYS_SERVICE_USAGE = 55, SYS_SERVICE_READY, SYS_SERVICE_INFO, SYS_SERVICE_CONTROL };
 enum service_action { SERVICE_START, SERVICE_STOP, SERVICE_RESTART };
 enum service_state {

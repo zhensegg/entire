@@ -164,6 +164,21 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         }
         case 15:
             return copy_string(path, sizeof(path), a) ? fs_create_file(path) : -1;
+        case SYS_TIME_UTC: {
+            if (!user_buffer(a, 6 * sizeof(int), 1)) return -1;
+            // Do not mix yesterday's date with today's time at midnight.
+            int t[6], after[3];
+            for (int attempt = 0; attempt < 3; attempt++) {
+                rtc_getDate(&t[2], &t[1], &t[0]);
+                rtc_getTimeUTC(&t[3], &t[4], &t[5]);
+                rtc_getDate(&after[2], &after[1], &after[0]);
+                if (!memcmp(t, after, sizeof(after))) {
+                    memcpy((void*)a, t, sizeof(t));
+                    return 0;
+                }
+            }
+            return -1;
+        }
         case 16: {
             int* t = (int*)a;
             if (!user_buffer(a, 6 * sizeof(int), 1)) return -1;

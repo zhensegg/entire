@@ -73,6 +73,11 @@ static void restart_test(void* arg) {
 int main(void) {
     CHECK(getuid() == ENTIRE_SERVICE_ID && geteuid() == ENTIRE_SERVICE_ID && getgid() == ENTIRE_SERVICE_ID);
     CHECK(setuid(0) < 0 && setgid(0) < 0);
+    int utc[6];
+    CHECK(raw_syscall1(SYS_TIME_UTC, 0) == (uintptr_t)-1);
+    CHECK(!raw_syscall1(SYS_TIME_UTC, (uintptr_t)utc));
+    CHECK(utc[0] >= 2020 && utc[1] >= 1 && utc[1] <= 12 && utc[2] >= 1 && utc[2] <= 31);
+    CHECK((unsigned)utc[3] < 24 && (unsigned)utc[4] < 60 && (unsigned)utc[5] < 60);
     listener = open("/net/tcp/ctl");
     CHECK(listener == 3);
     CHECK(write(listener, "listen 8080 0", 13) < 0);

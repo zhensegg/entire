@@ -263,7 +263,8 @@ to 24 concurrent connections. The [full regression suite](x86_64-validation.md)
 also runs this test.
 
 Service output shares COM1 and is recorded in separate [rotating logs](logging.md).
-The example implements a small HTTP subset without TLS. The network
+The default `healthd` example serves plain HTTP. For a separate HTTPS
+listener with optional mutual authentication, see [TLS](tls.md). The network
 configuration uses QEMU's fixed IPv4 settings. The scheduler has
 [preemption limits](springtrap/preemption.md#critical-sections), and the
 system-wide uring pool has 64 rings with 32 requests each. Keep this

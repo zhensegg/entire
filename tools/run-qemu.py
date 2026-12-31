@@ -81,7 +81,7 @@ def main():
             print(f"Login as root. The initial password is in {password_file}.", flush=True)
         disk = str(state / "entire.img").replace(",", ",,")
         command = [
-            QEMU, "-name", "Zhensegg Entire", "-m", "128",
+            QEMU, "-cpu", "max", "-name", "Zhensegg Entire", "-m", "128",
             "-kernel", str(package / "kernel.bin"), "-drive", f"file={disk},format=raw,if=ide",
             "-device", "e1000,netdev=u0", "-netdev", "user,id=u0",
         ]

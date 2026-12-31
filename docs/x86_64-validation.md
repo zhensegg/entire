@@ -3,7 +3,7 @@
 ## Reproduce the checks
 
 On macOS run `./build_macos.sh audit64`. On other hosts put the cross toolchain,
-QEMU, e2fsprogs, e2tools, mtools and dosfstools on PATH and run
+QEMU, e2fsprogs, e2tools, mtools, OpenSSL 3 and dosfstools on PATH and run
 `make audit64` from the repository. Network tests use TCP and UDP
 port 15555 on loopback. The largest guest is configured with 5 GiB of RAM.
 Use `make CPUS=32 DISK=nvme audit64` for the 32-CPU matrix and
@@ -35,6 +35,7 @@ test programs. Only use those modes on disposable images.
 | Root filesystem access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
 | Storage | Byte equality after multi-megabyte queued transfers on Ext4 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
+| [Transport Layer Security](tls.md) | Verify both directions with independent OpenSSL peers, mTLS, certificate and key rejection, deadlines and shutdown. Run `make tls-check` for concurrent HTTPS at all 32 CPU counts. |
 | [IPv4 firewall](firewall.md) | Concurrent policy publication, access control, ingress and egress decisions, UDP rate limiting, log entries, reboot and startup in lockdown. Run `make firewall-check` for all 32 CPU counts. |
 | [Persistent logs](logging.md) | Concurrent output, separate stdout and stderr, root-only access, checksummed rotation, and a second boot of the same image. Run `make logs-check` for the CPU matrix and fault injection. |
 | [Service manager](server.md#configure-a-service-graph) | Dependency ordering, automatic recovery, quotas, control from the login shell and HTTP after logout. |

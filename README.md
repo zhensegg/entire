@@ -36,7 +36,7 @@ now terminate with SIGSEGV.
 On macOS with Homebrew, run
 
 ```sh
-brew install x86_64-elf-gcc x86_64-elf-binutils e2fsprogs e2tools mtools python qemu
+brew install openssl@3 x86_64-elf-gcc x86_64-elf-binutils e2fsprogs e2tools mtools python qemu
 ./build_macos.sh all
 ./build_macos.sh run
 ```
@@ -78,6 +78,14 @@ file persistence between launches.
 
 ## Try a server in QEMU
 
+For [HTTPS with TLS 1.3](docs/tls.md), run
+`BUILD_DIR=build/https LOCK_ROOT=1 CPUS=4 ./build_macos.sh https` or
+`make BUILD_DIR=build/https LOCK_ROOT=1 CPUS=4 https`. Run the printed
+`curl --cacert ...` command in another terminal. It verifies the guest's
+certificate against a temporary CA and requests `/health`. Ctrl+C stops
+the guest and removes the demo credentials. This requires OpenSSL 3 and
+Python with TLS 1.3 support.
+
 For an interactive service manager, run `CPUS=4 ./build_macos.sh services`
 or `make CPUS=4 services`. Log in as root and try `svc list`,
 `svc restart network`, `fw list`, `fw status`, `logs sync` and `logs service health`. The managed
@@ -107,7 +115,7 @@ The headless QEMU tests use snapshots or private disk copies and report failures
 Run `./build_macos.sh audit64` or `make audit64` for the
 [x86-64 validation matrix](docs/x86_64-validation.md). It builds fresh images
 in a private temporary directory and leaves existing VM disks alone. Install
-dosfstools for the filesystem checks. The command returns a failure if any
+dosfstools for the filesystem checks and OpenSSL 3 for TLS tests. The command returns a failure if any
 case fails, including unmasked SIMD exception delivery (`xmtests`).
 Stock QEMU 11.0.2 TCG misses unmasked SIMD traps. Run `make qemu-xm`
 once to build the [optional local QEMU](tools/qemu/README.md) with a fix
@@ -129,6 +137,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
+| `./build_macos.sh tls-check` | Tests guest TLS client and server interoperability, mutual authentication, certificate rejection, truncated streams and concurrent HTTPS on 1–32 CPUs. |
 | `./build_macos.sh firewall-check` | Exercises policy changes, TCP and UDP filtering, rate limits and persistence on 1–32 CPUs, then tests startup with unusable configuration files. |
 | `./build_macos.sh logs-check` | Tests concurrent logging, rotation and reboot on every CPU count from 1 to 32, then checks failed writes, corruption and Ext4 recovery. |
 | `./build_macos.sh services-check` | Tests the dependency manager, group teardown and restart policies on every CPU count from 1 to 32. |

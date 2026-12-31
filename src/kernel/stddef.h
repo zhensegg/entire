@@ -8,9 +8,13 @@ typedef __PTRDIFF_TYPE__ ptrdiff_t;
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
-typedef unsigned long long uint64_t;
+typedef __UINT64_TYPE__ uint64_t;
 
+#ifndef NULL
 #define NULL ((void*)0)
+#endif
+#ifndef offsetof
 #define offsetof(type, member) __builtin_offsetof(type, member)
+#endif
 
 #endif

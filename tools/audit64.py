@@ -213,6 +213,17 @@ def main():
             passed += 1
             print("PASS IPv4 firewall and policy recovery", flush=True)
 
+        tls = subprocess.run(
+            [sys.executable, "tools/tls-test.py", build / "kernel.bin",
+             build / "ext4" / "entire-locked.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if tls.returncode:
+            failures.append("TLS")
+        else:
+            passed += 1
+            print("PASS TLS client, HTTPS service and mutual authentication", flush=True)
+
         # Keep network peers sequential. Each guest uses its own snapshot or
         # disposable disk copy. A failure must not hide later suite results.
         for suite, sizes in SUITES:

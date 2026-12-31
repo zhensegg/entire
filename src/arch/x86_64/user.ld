@@ -12,6 +12,7 @@ SECTIONS {
         /* Timer upcalls may interrupt application instructions only.
            Exclude libc, allocator, scheduler and both switch paths. */
         *libspringtrap.a:*(.text .text.*)
+        *libtls.a:*(.text .text.*)
         */lib/*.o(.text .text.*)
         __spring_text_begin = .;
         *(.text .text.*)

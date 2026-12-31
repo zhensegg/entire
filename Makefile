@@ -56,6 +56,7 @@ $(error Unsupported DISK '$(DISK)'. Choose ata or nvme)
 endif
 
 QEMU_FLAGS ?=
+QEMU_CPU = $(if $(filter -cpu,$(QEMU_FLAGS)),,-cpu max)
 # An explicit override also allows testing against the unmodified host QEMU.
 LOCAL_QEMU := $(CURDIR)/build-qemu-xm/bin/qemu-system-x86_64
 export ENTIRE_QEMU ?= $(if $(wildcard build-qemu-xm/bin/qemu-system-x86_64),$(LOCAL_QEMU),qemu-system-x86_64)
@@ -161,9 +162,12 @@ $(BUILD_DIR)/user/%.o: src/%.c Makefile
 
 $(SHELL_ELF): $(BUILD_DIR)/user/user/shell.o $(USER_LIB_OBJS) $(SPRING_LIB) src/arch/x86_64/user.ld
 $(USER_BIN_ELFS): $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/user/%.o $(USER_LIB_OBJS) $(SPRING_LIB) src/arch/x86_64/user.ld
+TLS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,httpsd.elf tlsget.elf)
+$(TLS_PROGRAMS): $(BUILD_DIR)/user/libtls.a
+$(TLS_PROGRAMS): TLS_LINK = --gc-sections $(BUILD_DIR)/user/libtls.a $(shell $(CC) -print-libgcc-file-name)
 $(SHELL_ELF) $(USER_BIN_ELFS):
 	@mkdir -p $(dir $@)
-	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(USER_LIB_OBJS) $(SPRING_LIB)
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
@@ -174,7 +178,7 @@ $(KERNEL): $(KERNEL_ELF)
 
 debug: QEMU_FLAGS += -s -S
 run debug: $(IMAGE)
-	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) $(QEMU_BOOT_DISK) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) $(QEMU_BOOT_DISK) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
@@ -187,6 +191,11 @@ $(LOG_TEST): tests/log-fault.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
 		--wrap=fs_replace_file --wrap=start_userspace --wrap=block_write_sectors -o $@.elf $(ASM_OBJ) $(KERNEL_OBJS) $@.o
 	$(OBJCOPY) -O binary $@.elf $@
+
+.PHONY: tlstests tls-check https
+tlstests tls-check https: $(IMAGE)
+	$(PYTHON) tools/tls-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) \
+		--cpus $(if $(filter tls-check,$@),$(CPU_COUNTS),$(CPUS)) $(if $(filter https,$@),--serve)
 
 .PHONY: fwtests firewall-check firewall-unit
 firewall-unit:
@@ -205,7 +214,7 @@ logtests logs-check: $(IMAGE) $(LOG_TEST)
 
 .PHONY: services servicetests services-check
 services: $(IMAGE)
-	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
 		-append "disk=$(DISK) services" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
 
 servicetests: $(IMAGE)
@@ -392,3 +401,5 @@ ext4-check:
 
 ext4-recovery: $(IMAGE) $(EXT4_TEST)
 	$(PYTHON) tools/ext4-recovery.py "$(EXT4_TEST)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+include src/lib/tls/build.mk
