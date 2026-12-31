@@ -93,7 +93,7 @@ int thread_create_native(uintptr_t entry, uintptr_t fn, uintptr_t arg) {
     task->console_session = self->console_session;
     // A dense pool of N-1 workers plus its leader spans N CPUs even
     // after previous pools or forks changed the process creation cursor.
-    task->cpu = (p->task->cpu + slot + 1) % quota_cpus(task->quota);
+    task->cpu = quota_place(task->quota, p->task->cpu, slot + 1);
     *task->frame = (struct interrupt_frame){
         .cs = USER_CS, .ss = USER_SS, .rip = entry, .rsp = stack_top_for(slot) - 8,
         .rflags = 0x202, .rdi = fn, .rsi = arg

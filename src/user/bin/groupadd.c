@@ -62,7 +62,7 @@ int main(int argc, char** argv) {
         }
     }
     
-    if (new_gid == ENTIRE_SERVICE_ID) new_gid++;
+    if (service_identity(new_gid)) new_gid = ENTIRE_SERVICE_ID + 1;
     if (add_group(groupname, new_gid) != 0) {
         print("groupadd: failed to update /etc/groups\n");
         return 1;

@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "task.h"
+#include "services.h"
 #include "drivers/pit/pit.h"
 #include "elf.h"
 #include "net/net.h"
@@ -98,6 +99,9 @@ static void supervise(const char* path, struct service_quota* quota, int test, i
         const char* program = test ? "/bin/servertests.elf" : path;
         int pid = launch_service(program, "", quota);
         int status = pid < 0 ? -1 : wait_for_task(pid);
+        uintptr_t saved = irq_save();
+        while (quota->members) sleep_on_io(quota);
+        irq_restore(saved);
         if (quota_test) {
             uintptr_t flags = irq_save();
             int empty = !quota->usage.pages && !quota->usage.fds;
@@ -189,15 +193,29 @@ void start_userspace(const char* cmdline) {
     vga_print("Starting User Space...\n");
 
     char path[48];
-    static struct service_quota quota;
+    static struct service_quota quota = { .uid = ENTIRE_SERVICE_ID };
     int service = service_path(cmdline, path, &quota.usage);
-    if (service < 0) {
+    int managed = has_boot_option(cmdline, "services");
+    int manager_test = has_boot_option(cmdline, "servicetests");
+    if (service < 0 || (service && managed) || (manager_test && !managed)) {
         serial_write("entire: invalid service configuration\n");
         finish_qemu_test(1);
     }
     if (service) supervise(path, &quota,
         !strcmp(path, "/bin/healthd.elf") && has_boot_option(cmdline, "servertests"),
         !strcmp(path, "/bin/quotatests.elf") && has_boot_option(cmdline, "quotatests"));
+
+    if (managed && services_start() < 0) {
+        serial_write("entire: service manager startup failed\n");
+        finish_qemu_test(1);
+    }
+    if (manager_test) {
+        int fd = fs_open("/dev/ttyS0");
+        if (fd < 0 || fs_dup2(fd, 1) < 0 || fs_dup2(fd, 2) < 0) finish_qemu_test(1);
+        fs_close(fd);
+        int pid = elf_load_console("/bin/servicetests.elf");
+        finish_qemu_test(pid < 0 || wait_for_task(pid));
+    }
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.

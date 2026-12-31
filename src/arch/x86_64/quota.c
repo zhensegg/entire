@@ -5,11 +5,20 @@ unsigned quota_cpus(const struct service_quota* q) {
     return percent ? (percent + 99) / 100 : cpu_count();
 }
 
+// Assign each group a contiguous, wrapping CPU set. Both fork and native
+// workers advance within that set, even when it crosses the last CPU.
+unsigned quota_place(const struct service_quota* q, unsigned cpu, unsigned offset) {
+    unsigned base = q ? q->cpu_base : 0;
+    unsigned index = (cpu + cpu_count() - base) % cpu_count();
+    return (base + (index + offset) % quota_cpus(q)) % cpu_count();
+}
+
 // Full cores plus evenly spaced slots on the last core. Use the same PIT
 // timeline for all tasks: yield, fork and wakeups cannot buy another slot.
 int quota_runnable(struct service_quota* q, unsigned cpu, unsigned long tick) {
     if (!q || !q->usage.cpu_percent) return 1;
     unsigned percent = q->usage.cpu_percent;
+    cpu = (cpu + cpu_count() - q->cpu_base) % cpu_count();
     if (cpu < percent / 100) return 1;
     unsigned fraction = percent % 100;
     if (cpu == percent / 100 && (tick % 100) * fraction % 100 < fraction) return 1;

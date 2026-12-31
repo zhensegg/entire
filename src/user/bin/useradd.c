@@ -22,7 +22,7 @@ int main(int argc, char** argv) {
 
     user.pw_uid = next_account_uid();
     while (user.pw_uid > 0 && user.pw_uid < 65535 &&
-           (user.pw_uid == ENTIRE_SERVICE_ID || getgrgid(user.pw_uid, &group) == 0))
+           (service_identity(user.pw_uid) || getgrgid(user.pw_uid, &group) == 0))
         user.pw_uid++;
     if (user.pw_uid < 0 || getgrgid(user.pw_uid, &group) == 0) return 1;
     user.pw_gid = user.pw_uid;

@@ -49,7 +49,8 @@ ifeq ($(DISK),ata)
 QEMU_DISK = -hda $(IMAGE)
 else ifeq ($(DISK),nvme)
 QEMU_DISK = -drive file=$(IMAGE),if=none,id=entire_disk,format=raw \
-            -device nvme,drive=entire_disk,serial=Entire,logical_block_size=512 -append disk=nvme
+            -device nvme,drive=entire_disk,serial=Entire,logical_block_size=512
+QEMU_BOOT_DISK = -append disk=nvme
 else
 $(error Unsupported DISK '$(DISK)'. Choose ata or nvme)
 endif
@@ -122,7 +123,7 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
 KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c \
-                $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/startup.c src/lib/stdio.c
+                $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/services.c src/kernel/service_config.c src/kernel/startup.c src/lib/stdio.c
 KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
 $(KERNEL_OBJS): override CFLAGS += -O2
 ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
@@ -134,7 +135,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -173,11 +174,22 @@ $(KERNEL): $(KERNEL_ELF)
 
 debug: QEMU_FLAGS += -s -S
 run debug: $(IMAGE)
-	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) $(QEMU_BOOT_DISK) \
 		-device e1000,netdev=u0 -netdev user,id=u0,hostfwd=tcp:127.0.0.1:5555-:80
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+.PHONY: services servicetests services-check
+services: $(IMAGE)
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
+		-snapshot -append "disk=$(DISK) services" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
+
+servicetests: $(IMAGE)
+	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+services-check: $(IMAGE)
+	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --invalid --cpus $(CPU_COUNTS)
 
 .PHONY: server servertests server-check
 server servertests: $(IMAGE)
@@ -260,7 +272,7 @@ release-check: release
 	$(PYTHON) tools/check-release.py
 
 .DELETE_ON_ERROR:
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups tools/init-credentials.py tools/check-image.py Makefile
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups src/etc/services.conf tools/init-credentials.py tools/check-image.py Makefile
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
 	umask 077; dd if=/dev/zero of=$(IMAGE) bs=1M count=64
@@ -271,6 +283,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	$(call image_mkdir,/home)
 	$(call image_write,src/etc/passwd,/etc/passwd)
 	$(call image_write,src/etc/groups,/etc/groups)
+	$(call image_write,src/etc/services.conf,/etc/services.conf)
 	$(PYTHON) tools/init-credentials.py $(IMAGE_DIR) $(CREDENTIAL_FLAGS)
 	$(call image_write,$(IMAGE_DIR)/shadow,/etc/shadow)
 	echo "Hello from $(if $(filter ext4,$(FS)),Ext4,Ext2) real disk!" > $(IMAGE_DIR)/message.txt
@@ -283,7 +296,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 		$(call image_write,$$elf,/bin/$$(basename $$elf)); \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE); \
 	done
-	@set -e; for path in / /etc /bin /home /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+	@set -e; for path in / /etc /bin /home /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/services.conf /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
 		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
 		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
 	done
@@ -292,6 +305,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	done
 	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/services.conf mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
 	rm -f $(IMAGE_DIR)/shadow
 	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)

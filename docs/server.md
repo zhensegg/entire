@@ -1,11 +1,94 @@
-# Running a supervised service in Entire
+# Running services in Entire
 
-Entire can boot directly into a single unprivileged service. The included
+The `services` boot option runs a dependency manager alongside login.
+The `service=NAME` option runs a single headless program instead. The included
 [healthd](../src/user/bin/healthd.c) serves a small HTTP health check over
 TCP using Springtrap. This is a QEMU development profile for testing
 long-running programs on a private host.
 
-## Start the demo
+## Manage services from the console
+
+Build a separate development image and boot with four CPUs.
+
+```sh
+BUILD_DIR=build/managed DISK=nvme CPUS=4 ./build_macos.sh services
+# Linux
+make BUILD_DIR=build/managed DISK=nvme CPUS=4 services
+```
+
+The launcher uses a disposable QEMU snapshot and forwards loopback port
+8080. The sample [manifest](../src/etc/services.conf) runs `netinfo` once,
+then starts `healthd`. Use a development image with an enabled root account
+to administer the guest. The initial local password is in
+`build/managed/ext4/root-password.txt`. A locked image can run the
+services without interactive administration.
+
+```sh
+svc list
+svc status health
+svc stop network
+svc start health
+svc restart health
+```
+
+Only root can inspect other services and change their desired state.
+Commands return once accepted. Check `svc status NAME` for the resulting
+state, PID, counts, dependencies and limits. Stopping `network` also stops
+`health`, which stays blocked. Starting `health` enables its prerequisite
+chain. Restarting `health` leaves a healthy `network` alone. Logout and
+Ctrl+C in the shell do not terminate services. A normal boot without either
+option still runs login alone.
+
+### Configure a service graph
+
+Edit `src/etc/services.conf` and rebuild the image. At boot the kernel reads
+`/etc/services.conf` once. The file must be root-owned, regular, at most
+16 KiB, without special mode bits or group/other write permission. Keep
+the image, `/etc` and `/bin` under administrator control. An invalid
+configuration stops startup before any service is launched.
+
+```text
+# NAME PROGRAM key=value ... [-- arguments ...]
+health  healthd id=65534 type=notify requires=network cpu=100 memory=32 fds=64
+network netinfo id=65533 type=oneshot retries=3 memory=4 fds=8
+```
+
+The file accepts 1–32 entries. Names and program basenames use 1–31
+lowercase ASCII letters, digits, underscores or hyphens. The loader
+requires a root-owned `/bin/PROGRAM.elf` with mode 0755. Words after
+`--` become arguments, up to 30 words and 255 bytes including the
+program name and spaces. Use spaces or tabs between words. A word beginning
+with `#` starts a comment. There is no shell expansion or quoting.
+
+| Key | Meaning |
+| --- | --- |
+| `id` | Required unique UID and GID from 65503 through 65534. Keep IDs stable across edits and check older images for existing owners before using this range. |
+| `requires` | Comma-separated service names. Forward references work. Unknown names, duplicate edges and cycles fail validation. |
+| `start` | `auto` (default) or `manual`. A manual prerequisite blocks consumers until explicitly started or pulled in by `svc start`. |
+| `type` | `simple` (default) becomes ready at process publication. `notify` waits for the leader process to call `service_ready()` once. `oneshot` succeeds on exit code zero and stays `done` until stopped or restarted. |
+| `timeout` | Startup deadline for `notify` and `oneshot` in ms, 1–3600000, default 10000. It starts when the process is published. |
+| `restart` | `always` (default), `on-failure`, or `never`. One-shot jobs default to `on-failure` and reject `always`. |
+| `retries` | Automatic retries after the first launch, 0–1000000. Omit for unlimited retries. |
+| `cpu`, `memory`, `fds` | Optional [group limits](#resource-quotas) in percent of one CPU, MiB and open descriptors. |
+
+The manager activates providers before consumers. An explicit stop drains
+the affected graph in reverse order. A lost provider invalidates its
+transitive consumers. They restart only after the provider is ready again.
+Unrelated branches continue running. Each generation has one leader.
+Stopping sends signal 9 to the whole process tree and waits for every
+member to exit before reusing the group. Programs should stay in the
+foreground. Shutdown has no graceful notification phase.
+
+Launch failure, startup timeout, nonzero exit and exit before notification
+count as failures. The previous status is shown as `-1` for a failed load
+and `-2` for a timeout. Automatic retries use 250 ms, 500 ms, 1 s, 2 s,
+4 s, 8 s and then 16 s. A minute of uptime resets the retry streak.
+Administrative restarts and dependency stops do not consume the retry
+budget. A failed service can be started again with `svc start NAME`.
+The manager does not reload the manifest or persist control commands
+across boots.
+
+## Start the single-service demo
 
 Use a separate locked build directory to keep the demo independent of a
 personal VM image. On macOS run
@@ -41,7 +124,7 @@ and the image are trusted inputs. Keep the service binary and its parent
 directories under administrator control.
 
 - The kernel assigns UID and GID 65534 and umask 0077 before the first
-  application instruction. Account and group creation reserve this number.
+  application instruction. Account and group creation reserve IDs 65503–65534.
   Check existing images for conflicts before enabling the profile. Set-ID bits are ignored on subsequent program loads
   in this session. The service and its descendants cannot use the VGA
   console. Standard input is `/dev/null` and output goes to COM1.
@@ -72,7 +155,7 @@ duplicates, malformed values and quotas without a service stop boot.
 
 | Option | Unit | Enforcement |
 | --- | --- | --- |
-| `service.cpu` | Percent of one CPU, up to 100 × online CPUs | All tasks share the first whole CPUs and evenly spaced time slots on one more CPU for the remainder. |
+| `service.cpu` | Percent of one CPU, up to 100 × online CPUs | All tasks share whole CPUs and evenly spaced time slots on one more CPU for the remainder. |
 | `service.memory` | MiB | Physical pages charged to the service, including its private kernel heap. |
 | `service.fds` | Open slots, at least 3 | Includes standard descriptors, aliases and both ends of a pipe. |
 
@@ -81,7 +164,9 @@ Springs. The supervisor keeps it across restarts. A resource still in use
 remains charged, even when a different CPU or a kernel worker releases it.
 Restarting a service does not reset peak usage or failure counters.
 
-- At 150%, CPU 0 is eligible every tick and CPU 1 every other tick.
+- At 150%, the first assigned CPU is eligible every tick and the next
+  every other tick. In managed mode the first CPU is the zero-based
+  manifest position modulo the CPU count. CPU sets wrap at the end.
   `thread_cpu_count()` returns 2, including for Springtrap's automatic
   worker selection. A single thread stays on its assigned CPU. Unused
   slots expire. The 100 Hz timer sets the granularity. A 1% limit can
@@ -135,6 +220,23 @@ transferring a descriptor to a longer-lived callback.
 
 ## Verification and limits
 
+`make DISK=nvme LOCK_ROOT=1 services-check` runs the manager tests on
+**every CPU count from 1 to 32**. Use `make CPUS=4 servicetests` for
+a single guest. The fixture replaces the manifest only on a temporary
+disk copy. It exercises a diamond of dependencies, simultaneous CPU and
+pipe work, repeated leader crashes, blocked descendants, startup timeouts,
+retry exhaustion, independent quotas and reclamation. The full matrix also
+rejects malformed, cyclic and writable configurations.
+
+For continuous syscall pressure on all workers, use the same test runner
+with `--sustained` after building the locked image. This case can be much
+slower on oversubscribed QEMU hosts.
+
+```sh
+python3 tools/service-test.py build-x86_64/kernel.bin \
+  build-x86_64/ext4/entire-locked.img --disk nvme --cpus 32 --sustained
+```
+
 `make DISK=nvme LOCK_ROOT=1 server-check` runs the host and guest integration
 suite on 1, 2, 7, 16 and 32 CPUs. Use `make CPUS=4 DISK=ata servertests` for
 a single guest. The harness uses an ephemeral loopback port and disposable
@@ -147,9 +249,9 @@ requests, idle and oversized clients, and 128 responses in batches of up
 to 24 concurrent connections. The [full regression suite](x86_64-validation.md)
 also runs this test.
 
-The service profile supervises one foreground program. It has no service
-dependency manager, persistent log rotation or built-in TLS. The example implements only a small HTTP subset. The
-network configuration uses QEMU's fixed IPv4 settings. The scheduler has
+Service output shares COM1. There is no persistent log rotation or built-in
+TLS. The example implements only a small HTTP subset. The network
+configuration uses QEMU's fixed IPv4 settings. The scheduler has
 [preemption limits](springtrap/preemption.md#critical-sections), and the
 system-wide uring pool has 64 rings with 32 requests each. Keep this
 profile on a trusted development host. Tests do not establish production

@@ -1,5 +1,6 @@
 #include "user_stack.h"
 #include "kernel/uring.h"
+#include "kernel/services.h"
 #include "lib/lib.h"
 
 // Retain only the wait record after exit. The scheduler releases the stack,
@@ -65,9 +66,29 @@ static int publish(struct process* p, int console) {
         if (next_pid > __INT_MAX__) next_pid = 2;
     } while (find_process(pid));
     p->pid = pid;
-    if (console) console_pid = p->task->console_session = pid;
-    // A logout may have interrupted a fork while it was copying descriptors.
-    if (p->task->console_session != console_pid) p->task->signal = 9;
+    struct service_quota* q = p->task->quota;
+    if (q) {
+        if (!current_task->process) {
+            // ELF loading can sleep. A prerequisite may have exited or the
+            // administrator may have stopped this group in the meantime.
+            if (!services_publish(q, pid)) {
+                irq_restore(flags);
+                fs_close_context(p->task->files);
+                release_task(p->task);
+                kfree(p);
+                return -1;
+            }
+            p->task->cpu = q->cpu_base;
+        } else if (q->stopping) {
+            // A fork already copying its descriptors missed the stop scan.
+            p->task->signal = 9;
+        }
+        q->members++;
+    } else {
+        if (console) console_pid = p->task->console_session = pid;
+        // A logout may have interrupted a fork while it was copying descriptors.
+        if (p->task->console_session != console_pid) p->task->signal = 9;
+    }
     p->next = processes;
     processes = p;
     // Bounded round robin, including non-power-of-two CPU counts. Keep
@@ -75,7 +96,7 @@ static int publish(struct process* p, int console) {
     if (current_task->process) {
         unsigned count = quota_cpus(p->task->quota);
         current_task->child_offset = (current_task->child_offset + 1) % count;
-        p->task->cpu = (current_task->cpu + current_task->child_offset) % count;
+        p->task->cpu = quota_place(q, current_task->cpu, current_task->child_offset);
     }
     enqueue_task(p->task);
     irq_restore(flags);
@@ -97,8 +118,8 @@ static int launch(const char* path, const char* args, int console, struct servic
         // Start unprivileged before the first instruction. Session teardown
         // also stops descendants if the supervised leader dies.
         p->headless = 1;
-        p->uid = p->task->euid = ENTIRE_SERVICE_ID;
-        p->gid = p->task->egid = ENTIRE_SERVICE_ID;
+        p->uid = p->task->euid = service->uid;
+        p->gid = p->task->egid = service->uid;
         p->files.umask = 0077;
     }
     return publish(p, console);
@@ -109,7 +130,8 @@ int launch_process(const char* path, const char* args, int console) {
 }
 
 int launch_service(const char* path, const char* args, struct service_quota* quota) {
-    return launch(path, args, 1, quota);
+    if (!quota || !service_identity(quota->uid)) return -1;
+    return launch(path, args, 0, quota);
 }
 
 int fork_process(const struct interrupt_frame* frame) {
@@ -198,6 +220,12 @@ static void interrupt_task(struct task* task, unsigned int signal) {
     stop_workers(task->process, signal);
 }
 
+void stop_service_group(struct service_quota* q) {
+    q->stopping = 1;
+    for (struct process* p = processes; p; p = p->next)
+        if (p->task && p->task->quota == q) interrupt_task(p->task, 9);
+}
+
 static int foreground(struct task* task) {
     while (task && task->process && task->foreground_child) {
         task = task->process->parent;
@@ -262,6 +290,16 @@ static void finish(struct process* p, int status) {
     }
     p->status = status;
     p->task = NULL;
+    struct service_quota* q = task->quota;
+    if (q) {
+        q->members--;
+        if (q->leader_pid == p->pid) {
+            q->leader_pid = 0;
+            stop_service_group(q);
+        }
+        services_exited(q);
+        if (!q->members) wakeup_tasks_waiting_for_io(q);
+    }
     task->process = NULL;
     task->state = EXITED;
     if (!p->parent) reap(p);
@@ -293,7 +331,8 @@ int signal_process(unsigned int pid, int signal) {
     uintptr_t flags = irq_save();
     struct process* p = find_process(pid);
     unsigned int uid = current_task->process->uid;
-    if (!p || !p->task || (current_task->euid && current_task->euid != p->uid && uid != p->uid)) {
+    if (!p || !p->task || (current_task->euid &&
+        (current_task->quota != p->task->quota || (current_task->euid != p->uid && uid != p->uid)))) {
         irq_restore(flags);
         return -1;
     }

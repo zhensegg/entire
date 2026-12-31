@@ -206,7 +206,7 @@ int getgrouplist(const char* user, int group, int* groups, int* ngroups) {
 }
 
 int add_group(const char* name, int gid) {
-    if (geteuid() != 0 || !valid_account_name(name) || gid == ENTIRE_SERVICE_ID ||
+    if (geteuid() != 0 || !valid_account_name(name) || service_identity(gid) ||
         gid < 0 || gid > 65535) return -1;
     struct fs_stat st;
     // Group readers currently consume at most 2047 bytes.

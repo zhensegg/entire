@@ -4,6 +4,18 @@
 
 extern uint64_t st_current(void) __attribute__((weak));
 
+int service_ready(void) {
+    return raw_syscall0(SYS_SERVICE_READY);
+}
+
+int service_info(unsigned index, struct service_info* info) {
+    return raw_syscall2(SYS_SERVICE_INFO, index, (uintptr_t)info);
+}
+
+int service_control(const char* name, unsigned action) {
+    return raw_syscall2(SYS_SERVICE_CONTROL, (uintptr_t)name, action);
+}
+
 int get_service_usage(struct service_usage* usage) {
     return raw_syscall1(SYS_SERVICE_USAGE, (uintptr_t)usage);
 }

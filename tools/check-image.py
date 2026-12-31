@@ -73,7 +73,7 @@ def main():
     require(root, "message.txt", 0o100644)
     require(root, "shell.elf", 0o100755)
     etc = directory(args.image, "/etc")
-    for name in ("passwd", "groups"):
+    for name in ("passwd", "groups", "services.conf"):
         require(etc, name, 0o100644)
     require(etc, "shadow", 0o100600)
     if (etc["shadow"][3] == 0) != args.locked:

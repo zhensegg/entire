@@ -1,6 +1,8 @@
 """Build fresh x86-64 images, then run isolated regression and protection checks."""
 
 import argparse
+import http.client
+import socket
 import os
 from pathlib import Path
 import subprocess
@@ -34,17 +36,26 @@ SUITES = (
 )
 
 
-def console_test(build, command=None, *, reuse=False, version=None, disk="ata", cpus=1):
+def console_test(build, command=None, *, reuse=False, version=None, disk="ata", cpus=1, managed=False):
     # Only use the credential generated in this invocation's private directory.
     password = (build / "root-password.txt").read_text(encoding="ascii").strip()
     if len(password) != 24 or not set(password) <= set("0123456789abcdef"):
         raise RuntimeError("unexpected test credential format")
     serial = build / "console.log"
     serial.unlink(missing_ok=True)
+    network = ["-nic", "none"]
+    options = "disk=" + disk
+    if managed:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        network = ["-device", "e1000,netdev=u0", "-netdev",
+                   f"user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8080"]
+        options += " services"
     command = command or [
         os.environ.get("ENTIRE_QEMU", "qemu-system-x86_64"), "-m", "128", "-display", "none", "-no-reboot",
-        "-smp", str(cpus), "-monitor", "stdio", "-serial", f"file:{serial}", "-nic", "none",
-        "-kernel", build.parent / "kernel.bin", "-snapshot", "-append", "disk=" + disk,
+        "-smp", str(cpus), "-monitor", "stdio", "-serial", f"file:{serial}", *network,
+        "-kernel", build.parent / "kernel.bin", "-snapshot", "-append", options,
         *disk_options(str(build / "entire.img").replace(",", ",,"), disk),
     ]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as vm:
@@ -82,8 +93,27 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
                 raise RuntimeError("fetch did not report x86_64")
             if version is not None and f"Entire {version}\n".encode() not in output:
                 raise RuntimeError(f"fetch did not report Entire {version}")
+            if managed:
+                wait_for(b"healthd: ready port=8080 uid=65534")
+                enter("svc status health > /dev/ttyS0")
+                wait_for(b"requires network (done)")
+                enter("svc restart network")
+                wait_for(b"healthd: ready port=8080 uid=65534", 2)
             enter("exit")
             wait_for(b"entire: login started", 2)
+            if managed:
+                # The login session must not own or terminate the service.
+                for _ in range(32):
+                    client = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    try:
+                        client.request("GET", "/health")
+                        response = client.getresponse()
+                        if response.status != 200 or response.read() != b"ok\n":
+                            raise RuntimeError("health check failed after logout")
+                    finally:
+                        client.close()
+                if serial.read_bytes().count(b"healthd: ready") != 2:
+                    raise RuntimeError("unexpected service restart on logout")
             vm.stdin.write(b"quit\n")
             vm.stdin.flush()
             if vm.wait(timeout=10) != 0:
@@ -123,6 +153,14 @@ def main():
             print(f"FAIL console: {error}", flush=True)
             failures.append("console")
 
+        try:
+            console_test(build / "ext4", disk=args.disk, cpus=args.cpus, managed=True)
+            print("PASS service control, restart and HTTP after logout", flush=True)
+            passed += 1
+        except (OSError, RuntimeError, http.client.HTTPException) as error:
+            print(f"FAIL managed console: {error}", flush=True)
+            failures.append("managed console")
+
         server = subprocess.run(
             [sys.executable, "tools/server-test.py", build / "kernel.bin",
              build / "ext4" / "entire-locked.img", "--disk", args.disk,
@@ -133,6 +171,17 @@ def main():
         else:
             passed += 1
             print("PASS supervised TCP service", flush=True)
+
+        manager = subprocess.run(
+            [sys.executable, "tools/service-test.py", build / "kernel.bin",
+             build / "ext4" / "entire-locked.img", "--disk", args.disk,
+             "--cpus", str(args.cpus), "--invalid"], cwd=ROOT,
+        )
+        if manager.returncode:
+            failures.append("service manager")
+        else:
+            passed += 1
+            print("PASS service manager", flush=True)
 
         # Keep network peers sequential. Each guest uses its own snapshot or
         # disposable disk copy. A failure must not hide later suite results.

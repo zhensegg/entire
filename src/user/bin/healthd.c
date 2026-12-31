@@ -57,7 +57,7 @@ static void serve(void* arg) {
 }
 
 int main(void) {
-    if (getuid() != ENTIRE_SERVICE_ID || geteuid() != ENTIRE_SERVICE_ID || getgid() != ENTIRE_SERVICE_ID) {
+    if (!service_identity(getuid()) || geteuid() != getuid() || getgid() != getuid()) {
         print("healthd requires service=healthd\n");
         return 1;
     }
@@ -66,6 +66,11 @@ int main(void) {
     if (listener < 0 || write(listener, command, sizeof(command) - 1) != sizeof(command) - 1 ||
         st_init(ST_AUTO)) return 2;
     for (unsigned i = 0; i < CLIENTS; i++) if (!st_spawn(serve, NULL)) return 3;
-    print("healthd: ready port=8080 uid=65534\n");
+    if (service_ready()) return 4;
+    char line[] = "healthd: ready port=8080 uid=00000\n";
+    unsigned id = getuid();
+    for (unsigned i = 0; i < 5; i++, id /= 10)
+        line[sizeof(line) - 3 - i] = '0' + id % 10;
+    print(line);
     return st_run() || st_shutdown() || close(listener);
 }
