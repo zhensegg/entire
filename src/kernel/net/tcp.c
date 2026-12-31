@@ -23,6 +23,11 @@ _Static_assert(TCP_RX_SIZE % PAGE_SIZE == 0, "receive queue uses whole pages");
 
 struct tcp_conn {
     struct socket_binding binding;
+    // Port chains outlive individual listeners. Only unaccepted sockets
+    // also belong to a listener's bounded pending list.
+    struct tcp_conn *port_next, *listener, *pending, *pending_next;
+    unsigned backlog, queued, pending_since;
+    int passive;
     int released;
     unsigned int release_tick;
     int state;
@@ -104,7 +109,9 @@ static struct tcp_conn* port_owner(unsigned int port) {
 }
 
 static int bind_port(struct tcp_conn* c, unsigned int port) {
-    if (!port || port > 65535 || port_owner(port)) return -1;
+    if (!port || port > 65535) return -1;
+    struct tcp_conn* head = port_owner(port);
+    if (head && (!head->passive || !c->backlog)) return -1;
     struct port_group* group = ports[port >> 8];
     if (!group) {
         group = kmalloc(sizeof(*group));
@@ -112,6 +119,7 @@ static int bind_port(struct tcp_conn* c, unsigned int port) {
         memset(group, 0, sizeof(*group));
         ports[port >> 8] = group;
     }
+    c->port_next = head;
     group->slots[port & 255] = c;
     group->used++;
     c->local_port = port;
@@ -132,7 +140,10 @@ static void unbind_port(struct tcp_conn* c) {
     unsigned int port = c->local_port;
     if (!port) return;
     struct port_group* group = ports[port >> 8];
-    group->slots[port & 255] = NULL;
+    struct tcp_conn** link = &group->slots[port & 255];
+    while (*link != c) link = &(*link)->port_next;
+    *link = c->port_next;
+    c->port_next = NULL;
     if (!--group->used) {
         ports[port >> 8] = NULL;
         kfree(group);
@@ -390,6 +401,54 @@ int tcp_listen(int id, unsigned int port) {
     return 0;
 }
 
+// Unlike the original one-shot announce command, listen keeps the
+// control socket bound. The backlog includes incomplete handshakes.
+int tcp_listen_queue(int id, unsigned port, unsigned backlog) {
+    struct tcp_conn* c = tcp_find(id);
+    if (!c || !backlog || backlog > 128 || c->state != TCP_FREE || c->errored) return -1;
+    c->backlog = backlog;
+    if (!tcp_listen(id, port)) return 0;
+    c->backlog = 0;
+    return -1;
+}
+
+static struct tcp_conn* new_child(struct tcp_conn* listener) {
+    int id;
+    if (listener->queued >= listener->backlog || tcp_open(&id)) return NULL;
+    struct tcp_conn* child = tcp_find(id);
+    child->passive = 1;
+    child->local_port = listener->local_port;
+    child->port_next = listener->port_next;
+    listener->port_next = child;
+    ports[child->local_port >> 8]->used++;
+    child->listener = listener;
+    child->pending_since = get_ticks();
+    struct tcp_conn** tail = &listener->pending;
+    while (*tail) tail = &(*tail)->pending_next;
+    *tail = child;
+    listener->queued++;
+    return child;
+}
+
+static void dequeue_child(struct tcp_conn* c) {
+    struct tcp_conn** link = &c->listener->pending;
+    while (*link != c) link = &(*link)->pending_next;
+    *link = c->pending_next;
+    c->listener->queued--;
+    c->pending_next = c->listener = NULL;
+}
+
+int tcp_accept(int id) {
+    struct tcp_conn* listener = tcp_find(id);
+    if (!listener || listener->state != TCP_LISTEN || !listener->backlog) return -1;
+    for (struct tcp_conn* c = listener->pending; c; c = c->pending_next) {
+        if (!tcp_can_send_data(c)) continue;
+        dequeue_child(c);
+        return c->binding.id;
+    }
+    return FS_IO_WOULD_BLOCK;
+}
+
 static int connect_peer(int id, unsigned int ip, unsigned int port, int blocking) {
     struct tcp_conn* c = tcp_find(id);
     if (!c || c->state != TCP_FREE || c->errored || c->local_port ||
@@ -461,9 +520,12 @@ int tcp_rd_ready(int id) {
     return c->rq_len > 0 || c->remote_fin || c->errored;
 }
 
+static void tcp_free(struct tcp_conn* c);
+
 int tcp_close(int id) {
     struct tcp_conn* c = tcp_find(id);
     if (!c) return -1;
+    while (c->pending) tcp_free(c->pending);
     switch (c->state) {
         case TCP_ESTAB:
         case TCP_CLOSE_WAIT:
@@ -519,6 +581,10 @@ void* tcp_sleep_obj(int id) {
 // ---- receive path (interrupt context; never sleeps) ----
 
 static void tcp_free(struct tcp_conn* c) {
+    if (c->listener) {
+        dequeue_child(c);
+        c->released = 1;
+    }
     unbind_port(c);
     tx_drop(c, c->sq_len);
     c->state = TCP_FREE;
@@ -580,32 +646,40 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
     unsigned int plen = len - hdr;
     const unsigned char* payload = seg + hdr;
 
-    struct tcp_conn* c = port_owner(dport);
-    if (!c || c->state == TCP_FREE) return;
-    if (c->state != TCP_LISTEN && (src_ip != c->peer_ip || net_get16(seg) != c->peer_port)) return;
-    if (flags & 0x04) {          // RST
-        tcp_free(c);
+    unsigned sport = net_get16(seg);
+    if (!sport) return;
+    struct tcp_conn* head = port_owner(dport);
+    struct tcp_conn* c = head;
+    while (c && (c->state == TCP_LISTEN || c->peer_ip != src_ip || c->peer_port != sport))
+        c = c->port_next;
+    if (!c) {
+        if (!head || head->state != TCP_LISTEN || (flags & 0x17) != 0x02) return;
+        c = head->backlog ? new_child(head) : head;
+        if (!c) return;
+        c->peer_ip = src_ip;
+        c->peer_port = sport;
+        c->rcv_nxt = seg_seq + 1;
+        c->state = TCP_SYN_RCVD;
+        tcp_rand = tcp_rand * 69069u + 1u;
+        c->iss = (tcp_rand ^ ((unsigned int)c->binding.id << 20)) & 0x7FFFFFFF;
+        c->snd_una = c->snd_nxt = c->tx_cursor = c->iss;
+        tcp_init_window(c, seg, hdr);
+        tcp_send_seg(c, 0x12, c->iss, c->rcv_nxt, NULL, 0, 0);
+        tcp_record_tx(c, c->iss + 1);
         return;
     }
-
-    if (c->state == TCP_LISTEN) {
-        if (flags & 0x02) {      // SYN -> accept onto this conn
-            c->peer_ip = src_ip;
-            c->peer_port = net_get16(seg);
-            c->rcv_nxt = seg_seq + 1;
-            c->state = TCP_SYN_RCVD;
-            tcp_rand = tcp_rand * 69069u + 1u;
-            c->iss = (tcp_rand ^ ((unsigned int)c->binding.id << 20)) & 0x7FFFFFFF;
-            c->snd_una = c->snd_nxt = c->tx_cursor = c->iss;
-            tcp_init_window(c, seg, hdr);
-            tcp_send_seg(c, 0x12, c->iss, c->rcv_nxt, NULL, 0, 0);
-            tcp_record_tx(c, c->iss + 1);
-            return;
-        }
+    if (flags & 0x04) {
+        if (c->state == TCP_SYN_SENT ? ((flags & 0x10) && seg_ack == c->snd_nxt)
+                                     : seg_seq == c->rcv_nxt) tcp_free(c);
         return;
     }
 
     if (c->state == TCP_SYN_RCVD) {
+        if ((flags & 0x17) == 0x02 && seg_seq + 1 == c->rcv_nxt) {
+            tcp_send_seg(c, 0x12, c->iss, c->rcv_nxt, NULL, 0, 0);
+            return;
+        }
+        if (flags & 0x02) return;
         if (!(flags & 0x10) || seg_ack != c->iss + 1 || seg_seq != c->rcv_nxt) return;
         tcp_acknowledge(c, seg_seq, seg_ack, net_get16(seg + 14));
         c->state = TCP_ESTAB;
@@ -673,7 +747,8 @@ void tcp_tick(unsigned int now) {
     for (int i = 0; i < end_id; i++) {
         struct tcp_conn* c = conns[i];
         if (!c) continue;
-        if (c->released && now - c->release_tick >= TCP_RELEASE_TIMEOUT) {
+        if ((c->released && now - c->release_tick >= TCP_RELEASE_TIMEOUT) ||
+            (c->listener && now - c->pending_since >= TCP_RELEASE_TIMEOUT)) {
             tcp_free(c);
             continue;
         }

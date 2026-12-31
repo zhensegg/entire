@@ -60,6 +60,8 @@ sections. Use `st_init(1)` to run a single worker.
 | `st_select`, `st_select_timeout` | [Choose one channel operation](channels.md#select) with an optional deadline. |
 | `st_cancel(id)`, `st_cancelled()` | Request or observe [cancellation](preemption.md#cancelling-a-loop). |
 | `st_share_memory(ptr)`, `st_share_fd(fd)`, `st_share_ring(ring)` | Transfer [cleanup responsibility](preemption.md#resource-ownership) before publishing a resource. |
+| `st_accept(listener, ms)` | Retrieve a [TCP data descriptor](io.md#tcp-servers) from a persistent listener. |
+| `st_scope_timeout(fn, arg, ms)` | Cancel a subtree at its [deadline](scopes.md#scope-deadlines) and wait for cleanup. |
 | `st_scope(fn, arg)`, `st_scope_fail(code)` | [Run a group](scopes.md) to completion or request cleanup after an error. |
 | `st_join(id)` | Wait for a Spring. Outside a callback, drive the scheduler until that target finishes. Other work can remain ready. |
 | `st_current()` | Return the active ID or zero outside a callback. |
@@ -177,8 +179,10 @@ ID and leaves existing Springs runnable.
 The scheduler reclaims stacks after switching off them. It retains up
 to 16 default stacks trimmed to one page for reuse. Other mappings are
 released immediately. A pending uring request overlapping the reservation
-prevents both trimming and recycling. The scheduler retries at the end of
-a drive and during shutdown. Drain the operation or free its ring and
+prevents both trimming and recycling. New spawns and scheduler polls retry
+up to two retired stacks in FIFO order. This also reclaims memory during
+a long-running server drive. The scheduler checks the entire queue at the
+end of a drive and during shutdown. Drain the operation or free its ring and
 retry shutdown. This check is a safeguard. Callers must still respect C
 object lifetimes and complete I/O before returning from a callback that
 supplied a local buffer.

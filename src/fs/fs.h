@@ -75,6 +75,11 @@ int fs_init(void);
 int fs_init_context(struct fs_context* files, const struct fs_context* parent);
 void fs_close_context(struct fs_context* files);
 
+// uring holds the scheduler lock across each call. Installation consumes
+// the accepted file even if the descriptor table cannot grow.
+int fs_tcp_socket(const struct fs_file* file);
+int fs_try_accept(struct fs_file* listener, struct fs_file** child);
+int fs_install_accepted(struct fs_file* child, uint64_t owner);
 int fs_open(const char* path);
 int fs_open_owned(const char* path, uint64_t owner);
 int fs_pipe_owned(int fd[2], uint64_t owner);

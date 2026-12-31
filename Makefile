@@ -134,7 +134,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -178,6 +178,16 @@ run debug: $(IMAGE)
 
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
+
+.PHONY: server servertests server-check
+server servertests: $(IMAGE)
+	$(PYTHON) tools/server-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS) $(if $(filter server,$@),--run)
+
+server-check: $(IMAGE)
+	@set -e; for n in 1 2 7 16 32; do \
+		echo "servertests $(DISK) $$n CPU(s)"; \
+		$(PYTHON) tools/server-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $$n; \
+	done
 
 .PHONY: springio-check
 springio-check: $(IMAGE)

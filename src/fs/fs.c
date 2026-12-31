@@ -6,6 +6,7 @@
 #include "drivers/block/block.h"
 #include "../memory/memory.h"
 #include "pipe.h"
+#include "kernel/net/net.h"
 #include "../kernel/task.h"
 
 struct fs_file {
@@ -430,6 +431,44 @@ static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
     files->socket_fds = counts;
     files->socket_capacity = count;
     return 0;
+}
+
+int fs_tcp_socket(const struct fs_file* file) {
+    if (file->driver != &netfs_fs_driver || !file->socket_key) return 0;
+    struct socket_binding* socket = file->internal_data;
+    return socket->tcp && !socket->closed;
+}
+
+// Give the completion its own file reference. No descriptor is visible
+// before the consumer actually collects that CQE.
+int fs_try_accept(struct fs_file* listener, struct fs_file** child) {
+    if (!fs_tcp_socket(listener)) return -1;
+    struct socket_binding* socket = listener->internal_data;
+    int id = tcp_accept(socket->id);
+    if (id < 0) return id;
+    struct fs_file* file = kmalloc(sizeof(*file));
+    if (!file) {
+        tcp_release(id);
+        return -1;
+    }
+    struct socket_binding* binding = tcp_binding(id);
+    binding->refs++;
+    *file = (struct fs_file){.refcount = 1, .driver = &netfs_fs_driver,
+                             .internal_data = binding, .socket_key = 2u * id + 2};
+    sprintf(file->path, "tcp/%d/data", id);
+    *child = file;
+    return 0;
+}
+
+int fs_install_accepted(struct fs_file* child, uint64_t owner) {
+    struct fs_context* files = current_task->files;
+    int fd = lowest_free_fd(files);
+    if (reserve_socket_fds(files, child->socket_key) < 0 ||
+        install_fd(files, fd, child, owner) < 0) {
+        put_file(child);
+        return -1;
+    }
+    return fd;
 }
 
 int fs_open(const char* path) {

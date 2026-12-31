@@ -22,7 +22,7 @@ struct st_stats {
     uint64_t channel_sent, channel_received, channel_timeouts;
     unsigned channel_waiting;
     unsigned scope_waiting;
-    uint64_t cancellations, selections;
+    uint64_t cancellations, selections, scope_timeouts;
     uint64_t preemptions, forced_exits;
     uint64_t reaped_blocks, reaped_fds, reaped_rings, cancelled_requests;
 };
@@ -61,6 +61,8 @@ int st_share_ring(int ring);
 // Run a child and its transitive spawns as one scope. Returns only
 // after every member has exited. The first nonzero failure wins.
 int st_scope(st_fn fn, void* arg);
+// A deadline cancels the subtree and still waits for the last child.
+int st_scope_timeout(st_fn fn, void* arg, unsigned ms);
 int st_scope_fail(int error);
 
 // Worker indices are zero-based. Pin before using thread-bound resources
@@ -99,6 +101,8 @@ int st_channel_destroy(st_channel* channel);
 // Suspend the calling Spring until one transfer finishes. Timed calls
 // detach the buffer on timeout. A write may already have reached disk.
 #define ST_TIMEOUT URING_TIMED_OUT
+// Accept a TCP data descriptor. Zero ms waits until completion or cancellation.
+int st_accept(int listener, unsigned ms);
 int st_read(int fd, void* buffer, unsigned size);
 int st_write(int fd, const void* buffer, unsigned size);
 int st_read_timeout(int fd, void* buffer, unsigned size, unsigned ms);

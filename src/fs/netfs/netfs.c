@@ -10,7 +10,7 @@
 //   eth0/status   read:  interface configuration
 //   arp           read:  ARP cache table
 //   tcp/ctl       open:  allocate a new TCP connection id (read it back)
-//   tcp/N/ctl     write: announce PORT | connect A.B.C.D PORT | close
+//   tcp/N/ctl     write: announce PORT | listen PORT BACKLOG | connect A.B.C.D PORT | close
 //                 read:  connection status line
 //   tcp/N/data    read/write: stream I/O (reads block until data/EOF)
 //   udp/ctl, udp/N/ctl, udp/N/data   (analogous, datagram I/O)
@@ -75,6 +75,17 @@ static unsigned int parse_ip(const char* s) {
 static void skip_spaces(const char** p) {
     while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r') (*p)++;
 }
+static int decimal(const char** p, unsigned* value) {
+    if (**p < '0' || **p > '9') return -1;
+    unsigned n = 0;
+    do {
+        n = n * 10 + (*(*p)++ - '0');
+        if (n > 65535) return -1;
+    } while (**p >= '0' && **p <= '9');
+    *value = n;
+    return 0;
+}
+
 static unsigned int parse_num(const char** p) {
     unsigned int v = 0;
     while (**p >= '0' && **p <= '9') { v = v * 10 + (unsigned int)(**p - '0'); (*p)++; }
@@ -354,6 +365,15 @@ static int write_network_file(const char* path, const char* data, size_t size, i
         skip_spaces(&p);
 
         if (strcmp(proto, "tcp") == 0) {
+            if (!strcmp(word, "listen")) {
+                unsigned port, backlog;
+                if (size >= sizeof(tmp) || decimal(&p, &port)) return -1;
+                skip_spaces(&p);
+                if (decimal(&p, &backlog)) return -1;
+                skip_spaces(&p);
+                if (p != tmp + size || tcp_listen_queue(id, port, backlog)) return -1;
+                return (int)size;
+            }
             if (strcmp(word, "announce") == 0) {
                 unsigned int port = parse_num(&p);
                 if (port == 0 || port > 65535) return -1;

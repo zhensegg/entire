@@ -16,6 +16,9 @@ for a single worker. [Springtrap I/O](io.md) parks the calling Spring
 during libc `sleep`, `read`, `write` and `uring_wait`. Other Springs on the
 worker can run during timers and [ICMP ping](io.md#icmp-echo).
 
+For a complete application, see the [supervised service](../server.md).
+It keeps a bounded set of acceptors and gives each client a timed scope.
+
 ## Start a worker
 
 Include [lib/thread.h](../../src/lib/thread.h) and link with the standard

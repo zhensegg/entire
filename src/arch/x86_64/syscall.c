@@ -286,6 +286,7 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return get_ticks64() * 1000 / PIT_TICKS_PER_SECOND;
         case SYS_URING_CREATE:
             return sys_uring_create(a);
+        case SYS_URING_SUBMIT_MANAGED:
         case SYS_URING_SUBMIT_SPRING:
         case SYS_URING_SUBMIT:
         case SYS_URING_SUBMIT_TIMED: {
@@ -293,7 +294,9 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             if (!user_buffer(b, sizeof(sqe), 0)) return -1;
             memcpy(&sqe, (const void*)b, sizeof(sqe));
             return sys_uring_submit(a, sqe.op, sqe.fd, sqe.buf, sqe.len, sqe.uarg,
-                                    frame->rax == SYS_URING_SUBMIT_TIMED ? c : 0,
+                                    frame->rax == SYS_URING_SUBMIT_TIMED ||
+                                    frame->rax == SYS_URING_SUBMIT_MANAGED ? c : 0,
+                                    frame->rax == SYS_URING_SUBMIT_MANAGED ? d :
                                     frame->rax == SYS_URING_SUBMIT_SPRING ? c : 0);
         }
         case SYS_URING_WAIT:

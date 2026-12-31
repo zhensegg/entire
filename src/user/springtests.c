@@ -229,6 +229,21 @@ static void submit(void* arg) {
     CHECK(!uring_submit(ring, &sqe));
 }
 
+static void continuous(void* arg) {
+    (void)arg;
+    for (unsigned i = 0; i < 32; i++) {
+        st_id sender = st_spawn(submit, NULL);
+        CHECK(sender && !st_join(sender) && stats().retired == 1);
+        CHECK(write(input[1], "x", 1) == 1);
+        struct uring_cqe cqe;
+        CHECK(uring_wait(ring, &cqe, 1, 2000) == 1 && cqe.res == 1);
+        unsigned value = 0;
+        st_id next = st_spawn(increment, &value);
+        CHECK(next && !st_join(next) && value == 1 && !stats().retired);
+    }
+    print("SPRING_CONTINUOUS_OK\n");
+}
+
 static void replace_image(void* arg) {
     (void)arg;
     exec("/bin/springtests.elf", "springtests from-exec");
@@ -281,6 +296,7 @@ static void lifetime(void) {
     CHECK(uring_wait(ring, &cqe, 1, 10) == 0 && st_shutdown() < 0);
     CHECK(write(input[1], "x", 1) == 1);
     CHECK(uring_wait(ring, &cqe, 1, 2000) == 1 && cqe.res == 1);
+    CHECK(st_spawn(continuous, NULL) && !st_run());
     CHECK(!st_shutdown() && !uring_free(ring));
     CHECK(!close(input[0]) && !close(input[1]));
     print("SPRING_URING_OK\n");

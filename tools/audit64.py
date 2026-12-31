@@ -123,6 +123,17 @@ def main():
             print(f"FAIL console: {error}", flush=True)
             failures.append("console")
 
+        server = subprocess.run(
+            [sys.executable, "tools/server-test.py", build / "kernel.bin",
+             build / "ext4" / "entire-locked.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if server.returncode:
+            failures.append("supervised TCP service")
+        else:
+            passed += 1
+            print("PASS supervised TCP service", flush=True)
+
         # Keep network peers sequential. Each guest uses its own snapshot or
         # disposable disk copy. A failure must not hide later suite results.
         for suite, sizes in SUITES:

@@ -83,6 +83,22 @@ int main(void) {
   `ST_DEADLOCK` to the leader. A paused drive retains the whole group.
   The leader can cancel the parent and call `st_run()` to drain it.
 
+## Scope deadlines
+
+`st_scope_timeout(fn, arg, ms)` uses the same ownership rules as
+`st_scope`. A positive millisecond budget covers the whole subtree.
+Zero returns -1. Expiry records `ST_TIMEOUT`, cancels outstanding members
+and waits for cleanup. The parent can start a new scope afterwards.
+An earlier failure or parent cancellation keeps its original result.
+The budget controls when cancellation is requested. Cleanup can extend
+the observed duration, especially if a child blocks in a native call.
+
+The parent occupies one timer heap entry regardless of the number of
+children. The scheduler removes it on failure or when the last child
+exits. It applies expired timers before servicing local I/O cancellation
+so a worker cannot sleep on an accept or read it just cancelled.
+The `scope_timeouts` field of `struct st_stats` counts deadlines that won the race.
+
 ## Cooperative cancellation
 
 `st_cancel(id)` requests cancellation from a Spring or the idle leader.

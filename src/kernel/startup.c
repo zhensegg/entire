@@ -1,5 +1,6 @@
 #include "kernel.h"
 #include "task.h"
+#include "drivers/pit/pit.h"
 #include "elf.h"
 #include "net/net.h"
 #include "../abi/system.h"
@@ -29,6 +30,60 @@ int has_boot_option(const char* cmdline, const char* option) {
 static void finish_qemu_test(int status) {
     outb(QEMU_TEST_EXIT_PORT, status == 0 ? QEMU_TEST_SUCCESS : QEMU_TEST_FAILURE);
     while (1) asm volatile("hlt");
+}
+
+// Single-service boot is opt-in. Accept only a basename under /bin and
+// reject ambiguous options instead of falling back to an interactive login.
+static int service_path(const char* args, char* path) {
+    int found = 0;
+    while (*args) {
+        while (*args == ' ' || *args == '\t') args++;
+        const char* start = args;
+        while (*args && *args != ' ' && *args != '\t') args++;
+        size_t n = args - start;
+        if (n < 8 || strncmp(start, "service=", 8)) continue;
+        if (found || n == 8 || n > 39) return -1;
+        for (size_t i = 8; i < n; i++) {
+            char c = start[i];
+            if (!(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9') &&
+                c != '-' && c != '_') return -1;
+        }
+        strcpy(path, "/bin/");
+        memcpy(path + 5, start + 8, n - 8);
+        strcpy(path + 5 + n - 8, ".elf");
+        found = 1;
+    }
+    return found;
+}
+
+static void supervise(const char* path, int test) {
+    int input = fs_open("/dev/null");
+    int log = fs_open("/dev/ttyS0");
+    if (input < 0 || log < 0 || fs_dup2(input, 0) < 0 ||
+        fs_dup2(log, 1) < 0 || fs_dup2(log, 2) < 0) {
+        serial_write("entire: service descriptors unavailable\n");
+        finish_qemu_test(1);
+    }
+    fs_close(input);
+    fs_close(log);
+    unsigned delay = 250;
+    for (;;) {
+        uint64_t start = get_ticks64();
+        const char* program = test ? "/bin/servertests.elf" : path;
+        int pid = launch_service(program, "");
+        int status = pid < 0 ? -1 : wait_for_task(pid);
+        if (test && status != 42) {
+            serial_write("entire: service test failed\n");
+            finish_qemu_test(1);
+        }
+        test = 0;
+        if (get_ticks64() - start >= 60 * PIT_TICKS_PER_SECOND) delay = 250;
+        char line[128];
+        sprintf(line, "entire: service %s exit=%d restart_ms=%u\n", program, status, delay);
+        serial_write(line);
+        sleep(delay);
+        if (delay < 16000) delay *= 2;
+    }
 }
 
 void start_userspace(const char* cmdline) {
@@ -99,6 +154,15 @@ void start_userspace(const char* cmdline) {
     }
 
     vga_print("Starting User Space...\n");
+
+    char path[48];
+    int service = service_path(cmdline, path);
+    if (service < 0) {
+        serial_write("entire: invalid service name\n");
+        finish_qemu_test(1);
+    }
+    if (service) supervise(path, !strcmp(path, "/bin/healthd.elf") &&
+                            has_boot_option(cmdline, "servertests"));
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.

@@ -35,6 +35,7 @@ test programs. Only use those modes on disposable images.
 | Root filesystem access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
 | Storage | Byte equality after multi-megabyte queued transfers on Ext4 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
+| [Service mode](server.md) | TCP readiness after process restart, forced cancellation, undrained completions, request deadlines and responses under concurrent load. |
 | Network | ICMP, TCP and UDP round trips, socket aliases after fork and dup2, concurrent streams, queue pressure, packet loss and reordering in the QEMU test setup. |
 
 ## Springs

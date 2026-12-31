@@ -13,8 +13,8 @@ static void install_image(struct process* p, const struct image* image,
     strncpy(p->name, path, sizeof(p->name) - 1);
     p->name[sizeof(p->name) - 1] = 0;
     p->heap_start = p->heap_end = image->heap;
-    if (image->stat.mode & 04000) p->task->euid = image->stat.uid;
-    if (image->stat.mode & 02000) p->task->egid = image->stat.gid;
+    if (!p->headless && (image->stat.mode & 04000)) p->task->euid = image->stat.uid;
+    if (!p->headless && (image->stat.mode & 02000)) p->task->egid = image->stat.gid;
     *frame = (struct interrupt_frame){
         .cs = USER_CS, .ss = USER_SS, .rip = image->entry, .rsp = image->stack,
         .rflags = 0x202, .rdi = image->argc, .rsi = image->argv,
@@ -42,6 +42,7 @@ static struct process* new_process(pte_t* root) {
     task->console_session = current_task->console_session;
     fs_copy_cwd(p->files.cwd);
     if (current_task->process) {
+        p->headless = current_task->process->headless;
         p->uid = current_task->process->uid;
         p->gid = current_task->process->gid;
     }
@@ -80,14 +81,34 @@ static int publish(struct process* p, int console) {
     return pid;
 }
 
-int launch_process(const char* path, const char* args, int console) {
+static int launch(const char* path, const char* args, int console, int service) {
     struct image image;
     if (!load_image(&image, path, args)) return -1;
+    if (service && (image.stat.uid || (image.stat.mode & 0177777u) != 0100755u)) {
+        destroy_address_space(image.page_dir);
+        return -1;
+    }
     struct process* p = new_process(image.page_dir);
     if (!p) return -1;
     fs_forget_springs(&p->files);
     install_image(p, &image, p->task->frame, path);
+    if (service) {
+        // Start unprivileged before the first instruction. Session teardown
+        // also stops descendants if the supervised leader dies.
+        p->headless = 1;
+        p->uid = p->task->euid = ENTIRE_SERVICE_ID;
+        p->gid = p->task->egid = ENTIRE_SERVICE_ID;
+        p->files.umask = 0077;
+    }
     return publish(p, console);
+}
+
+int launch_process(const char* path, const char* args, int console) {
+    return launch(path, args, console, 0);
+}
+
+int launch_service(const char* path, const char* args) {
+    return launch(path, args, 1, 1);
 }
 
 int fork_process(const struct interrupt_frame* frame) {
@@ -187,14 +208,14 @@ static int foreground(struct task* task) {
 int task_console_can_read_for(const struct task* task) {
     if (!task->process) return 1;
     uintptr_t flags = irq_save();
-    int allowed = console_pid && task->console_session == console_pid &&
+    int allowed = !task->process->headless && console_pid && task->console_session == console_pid &&
                   ((unsigned int)task->process->pid == console_pid || foreground(task->process->task));
     irq_restore(flags);
     return allowed;
 }
 
 int task_console_can_write_for(const struct task* task) {
-    return !task->process || task->console_session == console_pid;
+    return !task->process || (!task->process->headless && task->console_session == console_pid);
 }
 
 int task_console_can_read(void) {

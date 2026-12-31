@@ -13,7 +13,7 @@ struct process {
     struct stack_range** stacks;
     unsigned stack_count;
     unsigned next_tid, live_workers, stack_slots;
-    int exiting, heap_busy;
+    int exiting, heap_busy, headless;
     int pid, status;
     uintptr_t heap_start;
     _Atomic uintptr_t heap_end;

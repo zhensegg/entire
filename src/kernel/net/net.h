@@ -109,6 +109,8 @@ struct socket_binding* tcp_binding(int id);
 int tcp_next_id(int start);
 int  tcp_open(int* id);
 int  tcp_listen(int id, unsigned int port);
+int tcp_listen_queue(int id, unsigned port, unsigned backlog);
+int tcp_accept(int id);
 int tcp_try_connect(int id, unsigned int ip, unsigned int port);
 int  tcp_connect(int id, unsigned int ip, unsigned int port);
 int  tcp_state(int id);

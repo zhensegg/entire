@@ -1,0 +1,72 @@
+#include "entire/springtrap.h"
+#include "lib/lib.h"
+#include "lib/syscall_raw.h"
+
+#define CHECK(expr) do { if (!(expr)) { \
+    static const char message[] = "server test failed: " #expr "\n"; \
+    raw_syscall3(7, 1, (uintptr_t)message, sizeof(message) - 1); exit(1); \
+} } while (0)
+
+static int listener;
+static _Atomic int connected = -1;
+
+static void wait_accept(void* arg) {
+    (void)arg;
+    CHECK(st_accept(listener, 0) == ST_CANCELLED);
+}
+
+static void busy_client(void* arg) {
+    (void)arg;
+    int fd = st_accept(listener, 10000);
+    CHECK(fd >= 0);
+    connected = fd;
+    for (;;) asm volatile("pause");
+}
+
+static void restart_test(void* arg) {
+    (void)arg;
+    CHECK(st_accept(0, 10) == -1 && st_accept(listener, 50) == ST_TIMEOUT);
+    CHECK(st_scope_timeout(wait_accept, NULL, 100) == ST_TIMEOUT);
+
+    // Releasing an undrained accept CQE closes the client and leaves
+    // the lowest free descriptor untouched.
+    int ring = uring_create(2);
+    struct uring_sqe sqe = {.op = URING_OP_ACCEPT, .fd = listener};
+    CHECK(ring >= 0 && !uring_submit(ring, &sqe));
+    print("SERVER_DROP_CQE\n");
+    uint64_t mask = 1ull << ring;
+    while (raw_syscall4(SYS_URING_PARK, mask, 0, 0, 0) != mask) CHECK(!st_sleep(20));
+    int probe = open("/dev/null");
+    CHECK(probe == listener + 1 && !close(probe) && !uring_free(ring));
+
+    print("SERVER_FORCE_CLOSE\n");
+    st_id id = st_spawn(busy_client, NULL);
+    CHECK(id);
+    while (connected < 0) CHECK(!st_sleep(20));
+    CHECK(!st_cancel(id) && !st_join(id));
+    struct st_stats stats;
+    CHECK(close(connected) == -1 && !st_stats(&stats) && stats.reaped_fds == 1);
+
+    // Deliberately exit with all these accepts outstanding. The supervisor
+    // must reclaim the listener and bind the next service to the same port.
+    for (unsigned i = 0; i < 16; i++) CHECK(st_spawn(wait_accept, NULL));
+    do {
+        CHECK(!st_sleep(20) && !st_stats(&stats));
+    } while (stats.io_waiting != 16);
+    exit(42);
+}
+
+int main(void) {
+    CHECK(getuid() == ENTIRE_SERVICE_ID && geteuid() == ENTIRE_SERVICE_ID && getgid() == ENTIRE_SERVICE_ID);
+    CHECK(setuid(0) < 0 && setgid(0) < 0);
+    listener = open("/net/tcp/ctl");
+    CHECK(listener == 3);
+    CHECK(write(listener, "listen 8080 0", 13) < 0);
+    CHECK(write(listener, "listen 8080 129", 15) < 0);
+    CHECK(write(listener, "listen 8080 1x", 14) < 0);
+    CHECK(write(listener, "listen 8080 64", 14) == 14);
+    int duplicate = open("/net/tcp/ctl");
+    CHECK(duplicate >= 0 && write(duplicate, "listen 8080 1", 13) < 0 && !close(duplicate));
+    CHECK(!st_init(ST_AUTO) && st_spawn(restart_test, NULL) && !st_run());
+    return 1;
+}

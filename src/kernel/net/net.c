@@ -305,6 +305,9 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     if (ihl < 20) return;
     unsigned int total = net_get16(p + 2);
     if (total < ihl || total > len) return;
+    // No fragment reassembly. Only complete, validated datagrams can
+    // change transport state.
+    if (net_checksum(p, ihl) || (net_get16(p + 6) & 0x3fff)) return;
     unsigned int dst = net_get32(p + 16);
     // Accept unicast to us + broadcast.
     if (dst != net_ip && dst != 0xFFFFFFFFu) return;
@@ -314,7 +317,11 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     unsigned int seglen = (total > ihl) ? total - ihl : 0;
     if (proto == IP_PROTO_ICMP) handle_icmp(src, seg, seglen, p[8]);
     else if (proto == IP_PROTO_UDP) udp_rx(src, seg, seglen);
-    else if (proto == IP_PROTO_TCP) tcp_rx(src, seg, seglen);
+    else if (proto == IP_PROTO_TCP && dst == net_ip) {
+        unsigned sum = net_wsum(p + 12, 8) + proto + seglen + net_wsum(seg, seglen);
+        while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
+        if (sum == 0xffff) tcp_rx(src, seg, seglen);
+    }
 }
 
 int net_queue_rx(const unsigned char* data, unsigned int len) {

@@ -26,6 +26,7 @@ struct image {
 
 int load_image(struct image* image, const char* path, const char* args);
 int launch_process(const char* path, const char* args, int console);
+int launch_service(const char* path, const char* args);
 int wait_for_task(int pid);
 void process_exit(int status) __attribute__((noreturn));
 int syscall_dispatch(struct interrupt_frame* frame);

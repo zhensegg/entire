@@ -13,6 +13,7 @@
 struct uring_req {
     struct uring_sqe sqe;
     struct fs_file* file; // NULL once the request completes.
+    struct fs_file* accepted; // owned until CQE collection or ring teardown
     int result;
     int running;
     unsigned progress;
@@ -74,6 +75,7 @@ static void reset_ring(struct uring* ring) {
     unsigned int flags = irq_save();
     if (disk_ring == ring) disk_ring = NULL;
     for (unsigned int i = 0; i < ring->count; i++) {
+        if (ring->queue[i].accepted) fs_release_file(ring->queue[i].accepted);
         if (ring->queue[i].file && !ring->queue[i].running) release_request(&ring->queue[i]);
     }
 
@@ -111,12 +113,15 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     if (!ring || ring->count >= ring->capacity) return -1;
     int stream = op & URING_F_STREAM;
     op &= ~URING_F_STREAM;
-    if (op != URING_OP_READ && op != URING_OP_WRITE) return -1;
+    if (op == URING_OP_ACCEPT) {
+        if (stream || len || user_buf) return -1;
+    } else if (op != URING_OP_READ && op != URING_OP_WRITE) return -1;
     if (len > 0x7fffffff || ((len || stream) && !validate_user_buffer(user_buf, len, op == URING_OP_READ))) return -1;
 
     unsigned int flags = irq_save();
     struct fs_file* file = fs_retain_file(fd);
-    if (!file || (stream && !fs_file_allows(file, op == URING_OP_WRITE))) {
+    if (!file || (op == URING_OP_ACCEPT && !fs_tcp_socket(file)) ||
+        (stream && !fs_file_allows(file, op == URING_OP_WRITE))) {
         if (file) fs_release_file(file);
         irq_restore(flags);
         return -1;
@@ -125,6 +130,7 @@ int sys_uring_submit(int ring_id, int op, int fd, void* user_buf, unsigned int l
     struct uring_req* req = &ring->queue[ring->count++];
     req->sqe = (struct uring_sqe){ .op = op, .fd = fd, .buf = user_buf, .len = len, .uarg = uarg };
     req->file = file;
+    req->accepted = NULL;
     req->running = 0;
     req->progress = 0;
     req->stream = stream;
@@ -247,7 +253,9 @@ static void run_request(struct uring_req* req, const struct task* owner) {
 
     const struct uring_sqe* sqe = &req->sqe;
     int result = 0;
-    if (sqe->len) {
+    if (sqe->op == URING_OP_ACCEPT) {
+        result = fs_try_accept(req->file, &req->accepted);
+    } else if (sqe->len) {
         if (!validate_user_buffer(sqe->buf, sqe->len, sqe->op == URING_OP_READ) ||
             (sqe->op == URING_OP_READ && !prepare_user_write(sqe->buf, sqe->len))) {
             result = -1;
@@ -445,6 +453,10 @@ int sys_uring_wait(int ring_id, struct uring_cqe* cqes, int max, unsigned int ti
     for (unsigned int i = 0; i < ring->count; i++) {
         struct uring_req* req = &ring->queue[i];
         if (!req->file && copied < max) {
+            if (req->accepted) {
+                req->result = fs_install_accepted(req->accepted, req->spring);
+                req->accepted = NULL;
+            }
             cqes[copied++] = (struct uring_cqe){
                 .op = req->sqe.op | req->stream, .fd = req->sqe.fd, .res = req->result, .uarg = req->sqe.uarg
             };

@@ -136,6 +136,7 @@ int next_account_uid(void) {
         if (entry.pw_uid >= id) id = entry.pw_uid + 1;
     }
     free(data);
+    if (id == ENTIRE_SERVICE_ID) id++;
     return result == 0 && id <= ACCOUNT_ID_MAX ? id : -1;
 }
 
@@ -153,6 +154,7 @@ static char* append_id(char* p, unsigned int id) {
 
 int add_user(const struct passwd* pwd) {
     if (geteuid() != 0 || !valid_account_name(pwd->pw_name) || pwd->pw_uid <= 0 ||
+        pwd->pw_uid == ENTIRE_SERVICE_ID || pwd->pw_gid == ENTIRE_SERVICE_ID ||
         pwd->pw_uid > ACCOUNT_ID_MAX || pwd->pw_gid <= 0 || pwd->pw_gid > ACCOUNT_ID_MAX ||
         !valid_path(pwd->pw_dir, sizeof(pwd->pw_dir)) ||
         !valid_path(pwd->pw_shell, sizeof(pwd->pw_shell))) return -1;

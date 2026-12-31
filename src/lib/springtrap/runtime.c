@@ -130,7 +130,8 @@ struct worker {
 struct runtime {
     thread_mutex control;
     struct worker pool[ST_MAX_WORKERS];
-    struct spring *cache, *retired, *target;
+    struct spring *cache, *target;
+    struct queue retired;
     struct slot* slots;
     unsigned capacity, used, first_free, floor, highest;
     unsigned n, cursor;
@@ -331,14 +332,12 @@ static uintptr_t top_of(struct spring* s) {
     return (uintptr_t)(s + 1);
 }
 
-// Always called from the scheduler stack. Defer reuse when an outstanding
+// Always called off the retiring stack. Defer reuse when an outstanding
 // uring request still refers to this memory. No allocations on retirement.
 static void recycle(struct spring* s, int cache) {
     unsigned index = s->index;
     if (raw_syscall2(SYS_STACK_RELEASE, top_of(s), cache)) {
-        s->next = rt.retired;
-        rt.retired = s;
-        rt.stats.retired++;
+        append(&rt.retired, s);
     } else if (cache) {
         s->next = rt.cache;
         rt.cache = s;
@@ -349,15 +348,12 @@ static void recycle(struct spring* s, int cache) {
     }
 }
 
-static void collect(void) {
-    struct spring* pending = rt.retired;
-    rt.retired = NULL;
-    rt.stats.retired = 0;
-    while (pending) {
-        struct spring* next = pending->next;
-        recycle(pending, 0);
-        pending = next;
-    }
+// A service drive may never finish. Rotate pinned stacks in FIFO order
+// so a long-lived I/O buffer cannot delay reuse of younger stacks.
+// Retry at most once per stack per pass, even if every stack stays busy.
+static void collect(unsigned budget) {
+    if (budget > rt.retired.count) budget = rt.retired.count;
+    while (budget--) recycle(take(&rt.retired), 0);
 }
 
 static int worker_main(void* arg);
@@ -408,8 +404,8 @@ int st_shutdown(void) {
         rt.stats.cached--;
         recycle(s, 0);
     }
-    collect();
-    if (rt.retired) return -1;
+    collect(rt.retired.count);
+    if (rt.retired.count) return -1;
     stop_pool(rt.n);
     epoch = rt.highest;
     free(rt.slots);
@@ -421,6 +417,7 @@ int st_stats(struct st_stats* out) {
     lock(&rt.control);
     struct st_stats snapshot = rt.stats;
     snapshot.workers = rt.n;
+    snapshot.retired = rt.retired.count;
     for (unsigned i = 0; i < rt.n; i++) {
         struct worker* w = &rt.pool[i];
         lock(&w->lock);
@@ -449,6 +446,7 @@ static st_id spawn_locked(st_fn fn, void* arg, size_t bytes, struct scope* group
     bytes = (bytes + STACK_PAGE_BYTES - 1) & ~(STACK_PAGE_BYTES - 1);
     struct spring* s;
     unsigned index;
+    if (rt.retired.count) collect(2);
     if (rt.cache && bytes == ST_DEFAULT_STACK) {
         s = rt.cache;
         index = s->index;
@@ -646,7 +644,7 @@ static int transfer(int op, int fd, void* buffer, unsigned size, unsigned ms) {
     int ring = available ? __builtin_ctzll(available) : (int)raw_syscall1(SYS_URING_CREATE, URING_MAX_SQES);
     if (ring < 0) return -1;
     struct uring_sqe sqe = {.op = op, .fd = fd, .buf = buffer, .len = size, .uarg = s->index};
-    if (raw_syscall3(SYS_URING_SUBMIT_TIMED, ring, (uintptr_t)&sqe, ms)) {
+    if (raw_syscall4(SYS_URING_SUBMIT_MANAGED, ring, (uintptr_t)&sqe, ms, s->id)) {
         if (!available) raw_syscall1(SYS_URING_FREE, ring);
         return -1;
     }
@@ -657,6 +655,10 @@ int st_libc_io(int op, int fd, void* buffer, int size, int* result) {
     if (!current()) return 0;
     *result = size < 0 ? -1 : transfer(op | URING_F_STREAM, fd, buffer, size, 0);
     return 1;
+}
+
+int st_accept(int listener, unsigned ms) {
+    return transfer(URING_OP_ACCEPT, listener, NULL, 0, ms);
 }
 
 int st_read(int fd, void* buffer, unsigned size) {
@@ -846,10 +848,20 @@ static void wake_channel(struct spring* s, struct arm* winner, int result, uintp
     enqueue(self, s);
 }
 
+static void cancel_group(struct scope*, int, struct spring**);
+static void deliver_cancellations(struct spring*);
+
 static void expire(uint64_t now) {
     while (rt.timers && rt.slots[0].timer->deadline <= now) {
         struct spring* s = rt.slots[0].timer;
-        if (s->parked == CHANNEL_WAIT) wake_channel(s, NULL, ST_TIMEOUT, 0);
+        if (s->parked == SCOPE_WAIT) {
+            // cancel_group disarms this timer. Only leave_scope may
+            // resume the parent whose stack contains the group record.
+            struct spring* list = NULL;
+            rt.stats.scope_timeouts++;
+            cancel_group(s->owned, ST_TIMEOUT, &list);
+            deliver_cancellations(list);
+        } else if (s->parked == CHANNEL_WAIT) wake_channel(s, NULL, ST_TIMEOUT, 0);
         else {
             remove_timer(s);
             rt.stats.sleeping--;
@@ -1034,6 +1046,7 @@ static void request_cancel(struct spring* s, struct spring** list) {
 
 static void cancel_group(struct scope* group, int error, struct spring** list) {
     if (group->result) return;
+    if (group->parent->timer_pos) remove_timer(group->parent);
     group->result = error;
     for (struct spring* it = group->members; it; it = it->group_next)
         request_cancel(it, list);
@@ -1093,7 +1106,7 @@ int st_cancel(st_id id) {
     return valid ? 0 : -1;
 }
 
-int st_scope(st_fn fn, void* arg) {
+static int run_scope(st_fn fn, void* arg, unsigned ms) {
     struct spring* s = current();
     if (!s || !fn) return -1;
     struct scope group = {.parent = s};
@@ -1103,11 +1116,23 @@ int st_scope(st_fn fn, void* arg) {
         thread_mutex_unlock(&rt.control);
         return result;
     }
+    if (ms) {
+        s->deadline = now_ms() + ms;
+        insert_timer(s);
+    }
     s->owned = &group;
     s->state = SCOPE_WAIT;
     rt.stats.scope_waiting++;
     suspend();
     return group.result;
+}
+
+int st_scope(st_fn fn, void* arg) {
+    return run_scope(fn, arg, 0);
+}
+
+int st_scope_timeout(st_fn fn, void* arg, unsigned ms) {
+    return ms ? run_scope(fn, arg, ms) : -1;
 }
 
 int st_scope_fail(int error) {
@@ -1128,6 +1153,7 @@ static void leave_scope(struct spring* s) {
     if (s->group_next) s->group_next->group_prev = s->group_prev;
     if (!group->members) {
         struct spring* parent = group->parent;
+        if (parent->timer_pos) remove_timer(parent);
         parent->owned = NULL;
         rt.stats.scope_waiting--;
         enqueue(self, parent);
@@ -1213,8 +1239,11 @@ static struct spring* find_work(struct worker* w) {
     struct spring* s = NULL;
     if (rt.running) {
         uint64_t now = (rt.timers || w->raw) ? now_ms() : 0;
-        uint64_t next = w->watch ? service_io(w, now) : 0;
+        // An expired scope can cancel the last outstanding I/O on this
+        // very worker. Process that cancellation before deciding to park.
         if (rt.timers) expire(now);
+        uint64_t next = w->watch ? service_io(w, now) : 0;
+        if (rt.retired.count) collect(2);
         if (rt.timers && (!next || next > rt.slots[0].timer->deadline))
             next = rt.slots[0].timer->deadline;
         // Publish idle before the final scan. A yielding producer either
@@ -1357,7 +1386,7 @@ static int drive(struct spring* target) {
         unsigned left;
         while ((left = rt.pending)) futex_wait(&rt.pending, left, FUTEX_FOREVER);
     }
-    collect();
+    collect(rt.retired.count);
     return rt.drive_result;
 }
 

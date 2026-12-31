@@ -16,11 +16,13 @@ enum {
     SYS_URING_SUBMIT_TIMED,
     SYS_URING_TRY_WAIT,
     SYS_URING_CANCEL,
-    SYS_URING_SUBMIT_SPRING
+    SYS_URING_SUBMIT_SPRING,
+    SYS_URING_SUBMIT_MANAGED
 };
 
 #define URING_OP_READ  0
 #define URING_OP_WRITE 1
+#define URING_OP_ACCEPT 2
 // Apply native read/write validation and continue large pipe writes.
 #define URING_F_STREAM 0x100
 

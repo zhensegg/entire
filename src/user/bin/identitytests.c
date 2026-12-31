@@ -1,5 +1,6 @@
 #include "../../lib/lib.h"
 #include "../../lib/pwd.h"
+#include "../../lib/grp.h"
 #include "../../lib/auth.h"
 #include "../../lib/syscalls.h"
 
@@ -98,6 +99,12 @@ static int check_worker_identity(void) {
 }
 
 int main(void) {
+    struct passwd reserved = {"service", ENTIRE_SERVICE_ID, 1000, "/home/service", "/bin/shell.elf"};
+    if (add_user(&reserved) == 0 || add_group("service", ENTIRE_SERVICE_ID) == 0) return 14;
+    reserved.pw_uid = 1000;
+    reserved.pw_gid = ENTIRE_SERVICE_ID;
+    if (add_user(&reserved) == 0) return 15;
+    print("[PASS] reserved service identity\n");
     if (!check_input()) return 12;
     print("[PASS] auth/input boundaries and buffer clearing\n");
     if (!check_worker_identity()) return 13;

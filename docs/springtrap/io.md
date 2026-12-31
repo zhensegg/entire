@@ -99,6 +99,22 @@ ring cancellation or owner exit unregisters the probe and preserves
 the previous result. A wait timeout on a manual ring keeps the request
 active. The kernel matches replies by peer, echo identifier and sequence.
 
+## TCP servers
+
+After writing `listen PORT BACKLOG` to an open `/net/tcp/ctl`, use
+`st_accept(listener, ms)` inside a Spring. A zero timeout waits indefinitely.
+The result is a new data descriptor, `ST_TIMEOUT`, `ST_CANCELLED` or -1.
+Multiple acceptors may wait on the same listener. See the [service
+example](../server.md#accepting-clients-in-a-spring).
+
+A manual `URING_OP_ACCEPT` uses the listener FD, a null buffer, zero
+length and no stream flag. The kernel retains the listener until completion.
+An accepted file belongs to its queued completion until collection, when
+the kernel installs the descriptor and returns its number in `cqe.res`.
+Dropping the ring before collection closes that file. Closing a listener
+descriptor alone leaves any submitted accepts alive through their file
+references. Cancel those waits separately.
+
 ## Explicit transfers
 
 | Call | Behavior |

@@ -427,15 +427,59 @@ static void load(void) {
     print("SCOPE_LOAD_OK\n");
 }
 
+static void wait_forever(void* arg) {
+    uintptr_t word;
+    CHECK(st_recv(arg, &word) == ST_CANCELLED);
+}
+
+static void nested_timeout(void* arg) {
+    CHECK(st_scope_timeout(wait_forever, arg, 60000) == ST_CANCELLED);
+}
+
+static void fail_early(void* arg) {
+    (void)arg;
+    CHECK(!st_scope_fail(17));
+}
+
+static void indefinite_read(void* arg) {
+    char byte;
+    CHECK(read(*(int*)arg, &byte, 1) == ST_CANCELLED);
+}
+
+static void deadline_parent(void* arg) {
+    (void)arg;
+    CHECK(st_scope_timeout(wait_forever, a, 0) < 0);
+    CHECK(st_scope_timeout(nested_timeout, a, 100) == ST_TIMEOUT);
+    CHECK(!st_cancelled() && !stats().scope_waiting && !stats().channel_waiting);
+    int fds[2];
+    CHECK(!pipe(fds));
+    CHECK(st_scope_timeout(indefinite_read, fds, 100) == ST_TIMEOUT);
+    CHECK(!stats().io_waiting && !close(fds[0]) && !close(fds[1]));
+    CHECK(st_scope_timeout(fail_early, NULL, 5000) == 17);
+    CHECK(!st_sleep(20));
+}
+
+static void deadlines(void) {
+    CHECK((a = st_channel_create(0)));
+    uint64_t before = stats().scope_timeouts;
+    CHECK(st_spawn(deadline_parent, NULL) && !st_run());
+    CHECK(stats().scope_timeouts == before + 2);
+    CHECK(!st_channel_close(a) && !st_channel_destroy(a));
+    drained();
+    print("SCOPE_DEADLINE_OK\n");
+}
+
 int main(void) {
     CHECK(!st_init(1));
     CHECK(st_scope(launch, NULL) == -1 && st_cancel(0) == -1 && !st_cancelled());
+    deadlines();
     select_basics();
     tagged_cancel();
     cancel_io();
     CHECK(!st_shutdown());
     CHECK(!st_init(ST_AUTO) && stats().workers == thread_cpu_count());
     cancel_io();
+    deadlines();
     cancel_joins();
     cancel_tree();
     scope_failure();
