@@ -90,6 +90,10 @@ the guest. A host forward and an inbound allow rule are independent.
   connected peer on that local port. Sending again refreshes the window.
   Connecting again, rebinding to a new port or closing clears it. Unsolicited
   datagrams to a listener require an explicit rule.
+* [DHCPv4](network.md) reserves UDP 68. Only replies to a pending client
+  transaction that pass the DHCP checks are classified as established.
+  A restrictive outbound policy must permit UDP 68 to 67 for DHCP and
+  UDP and TCP to port 53 on the intended resolvers for DNS.
 * ICMP requests are new. Incoming replies must match a live probe, including
   its token, peer and deadline. Generated echo replies are established.
 

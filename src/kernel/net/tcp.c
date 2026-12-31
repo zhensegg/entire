@@ -607,6 +607,18 @@ static void tcp_free(struct tcp_conn* c) {
     if (c->released) destroy_connection(c);
 }
 
+// Listeners bind to all local addresses. Pending children and active
+// streams belong to the previous address and must not survive its loss.
+void tcp_reconfigure(void) {
+    for (int i = 0; i < end_id; i++) {
+        struct tcp_conn* c = conns[i];
+        if (c && c->state != TCP_LISTEN && c->state != TCP_FREE) {
+            c->rq_len = 0;
+            tcp_free(c);
+        }
+    }
+}
+
 static int tcp_acknowledge(struct tcp_conn* c, unsigned int seq, unsigned int ack,
                            unsigned int window) {
     unsigned int advanced = ack - c->snd_una;

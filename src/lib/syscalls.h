@@ -7,6 +7,8 @@
 #include "../abi/system.h"
 #include "../abi/log.h"
 #include "../abi/firewall.h"
+#include "../abi/network.h"
+int network_control(unsigned op, struct network_info* info);
 
 int write(int fd, const char* data, int size);
 void print(const char* str);

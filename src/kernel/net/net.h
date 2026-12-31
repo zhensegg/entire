@@ -36,7 +36,12 @@ extern unsigned int net_gw;
 extern unsigned int net_mask;
 
 // ---- core ----
-int  net_init(void);
+int  net_init(int dynamic);
+void net_reconfigure(unsigned ip, unsigned mask, unsigned gateway);
+void tcp_reconfigure(void);
+void udp_reconfigure(void);
+int net_dhcp_send(unsigned dst, const void* udp, unsigned len);
+void net_arp_request(unsigned ip);
 void net_update(void);             // idle-loop poll: NIC + periodic ticks
 int  net_queue_rx(const unsigned char* data, unsigned int len); // from e1000
 unsigned short net_checksum(const void* data, unsigned int len);

@@ -85,7 +85,8 @@ tlsget 10.0.2.2 8443 example.test /etc/roots.crt
 tlsget 10.0.2.2 8443 example.test /etc/roots.crt /etc/client.crt /etc/client.key
 ```
 
-Supply the destination IPv4 address and the expected DNS name separately.
+Supply the destination IPv4 address and the expected DNS name separately,
+or use `-` for the address to [resolve the name](network.md) in the guest.
 The client sends SNI and requires a matching DNS SAN, a valid certificate
 chain and an explicit PEM trust file. There is no insecure mode. The
 example requests `/health` over TLS 1.3, prints up to 1 MiB as terminal

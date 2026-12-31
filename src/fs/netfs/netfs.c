@@ -1,4 +1,5 @@
 #include "../fs.h"
+#include "kernel/net/dhcp.h"
 #include "../../memory/memory.h"
 #include "../../kernel/net/net.h"
 #include "../../kernel/kernel.h"
@@ -265,12 +266,19 @@ static int netfs_read(const char* path, char* buf, size_t size, unsigned int off
     (void)offset;
     if (!netfs_enabled) return -1;
     if (strcmp(path, "eth0/status") == 0) {
-        char tmp[160];
+        struct network_info ni;
+        if (network_control(NET_STATUS, &ni)) return -1;
+        char tmp[256];
         int n = sprintf(tmp, "ip=%u.%u.%u.%u mask=%u.%u.%u.%u gw=%u.%u.%u.%u mac=%x:%x:%x:%x:%x:%x\n",
-                        (net_ip >> 24) & 0xFF, (net_ip >> 16) & 0xFF, (net_ip >> 8) & 0xFF, net_ip & 0xFF,
-                        (net_mask >> 24) & 0xFF, (net_mask >> 16) & 0xFF, (net_mask >> 8) & 0xFF, net_mask & 0xFF,
-                        (net_gw >> 24) & 0xFF, (net_gw >> 16) & 0xFF, (net_gw >> 8) & 0xFF, net_gw & 0xFF,
+                        (ni.address >> 24) & 0xFF, (ni.address >> 16) & 0xFF, (ni.address >> 8) & 0xFF, ni.address & 0xFF,
+                        (ni.mask >> 24) & 0xFF, (ni.mask >> 16) & 0xFF, (ni.mask >> 8) & 0xFF, ni.mask & 0xFF,
+                        (ni.gateway >> 24) & 0xFF, (ni.gateway >> 16) & 0xFF, (ni.gateway >> 8) & 0xFF, ni.gateway & 0xFF,
                         net_mac[0], net_mac[1], net_mac[2], net_mac[3], net_mac[4], net_mac[5]);
+        for (int i = 0; i < DNS_SERVERS && ni.dns[i]; i++) {
+            char ip[16];
+            net_ip_str(ni.dns[i], ip);
+            n += sprintf(tmp+n, "dns=%s\n", ip);
+        }
         if (n > (int)size) n = (int)size;
         memcpy(buf, tmp, (unsigned int)n);
         return n;

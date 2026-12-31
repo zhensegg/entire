@@ -31,6 +31,10 @@ Existing compatible VM directories retain their original filesystem and
 password. Use a fresh `--state-dir` to try Ext4 alongside an older Ext2 VM.
 Keep a backup before replacing your existing VM.
 
+Use `python3 run-qemu.py --dhcp` for dynamic IPv4 settings. In the guest
+run `dhcp status` and `dns server` to inspect the configuration. The default
+launcher retains QEMU's fixed network profile.
+
 Try `fetch`, `sleep 10000 &` followed by `ps`, and `ping 10.0.2.2`.
 Use `exit` to return to the login screen.
 

@@ -136,7 +136,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/fwtests.c src/user/logtests.c src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/networktests.c src/user/fwtests.c src/user/logtests.c src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -162,12 +162,17 @@ $(BUILD_DIR)/user/%.o: src/%.c Makefile
 
 $(SHELL_ELF): $(BUILD_DIR)/user/user/shell.o $(USER_LIB_OBJS) $(SPRING_LIB) src/arch/x86_64/user.ld
 $(USER_BIN_ELFS): $(BUILD_DIR)/bin/%.elf: $(BUILD_DIR)/user/%.o $(USER_LIB_OBJS) $(SPRING_LIB) src/arch/x86_64/user.ld
+DNS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,dns.elf dhcp.elf ping.elf nc.elf tlsget.elf) $(BUILD_DIR)/bin/user/networktests.elf
+DNS_OBJS := $(BUILD_DIR)/user/lib/dns.o $(BUILD_DIR)/user/lib/dns_wire.o
+$(DNS_PROGRAMS): $(DNS_OBJS)
+$(DNS_PROGRAMS): DNS_LINK = $(DNS_OBJS)
+-include $(DNS_OBJS:.o=.d)
 TLS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,httpsd.elf tlsget.elf)
 $(TLS_PROGRAMS): $(BUILD_DIR)/user/libtls.a
 $(TLS_PROGRAMS): TLS_LINK = --gc-sections $(BUILD_DIR)/user/libtls.a $(shell $(CC) -print-libgcc-file-name)
 $(SHELL_ELF) $(USER_BIN_ELFS):
 	@mkdir -p $(dir $@)
-	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(DNS_LINK) $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
@@ -192,6 +197,20 @@ $(LOG_TEST): tests/log-fault.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 		--wrap=fs_replace_file --wrap=start_userspace --wrap=block_write_sectors -o $@.elf $(ASM_OBJ) $(KERNEL_OBJS) $@.o
 	$(OBJCOPY) -O binary $@.elf $@
 
+.PHONY: dhcp networktests network-check network-unit
+dhcp: $(IMAGE)
+	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
+		-append "disk=$(DISK) ip=dhcp" -nic user,model=e1000
+
+network-unit:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/network.c src/lib/dns_wire.c src/kernel/net/dhcp_wire.c -o "$(BUILD_DIR)/tests/network"
+	"$(BUILD_DIR)/tests/network"
+
+networktests network-check: $(IMAGE) network-unit
+	$(PYTHON) tools/network-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) \
+		--cpus $(if $(filter network-check,$@),1 2 4 8 16 32,$(CPUS))
+
 .PHONY: tlstests tls-check https
 tlstests tls-check https: $(IMAGE)
 	$(PYTHON) tools/tls-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) \
@@ -215,7 +234,7 @@ logtests logs-check: $(IMAGE) $(LOG_TEST)
 .PHONY: services servicetests services-check
 services: $(IMAGE)
 	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
-		-append "disk=$(DISK) services" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
+		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
 
 servicetests: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)

@@ -62,6 +62,7 @@ def main():
     package = Path(__file__).resolve().parent
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--state-dir", type=Path, default=package / STATE_DIR)
+    parser.add_argument("--dhcp", action="store_true", help="obtain IPv4 settings by DHCP")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--setup-only", action="store_true", help="prepare the VM without starting QEMU")
     modes.add_argument("--headless", action="store_true",
@@ -85,6 +86,8 @@ def main():
             "-kernel", str(package / "kernel.bin"), "-drive", f"file={disk},format=raw,if=ide",
             "-device", "e1000,netdev=u0", "-netdev", "user,id=u0",
         ]
+        if args.dhcp:
+            command.extend(["-append", "ip=dhcp"])
         if args.headless:
             command.extend(["-display", "none", "-no-reboot", "-monitor", "stdio",
                             "-serial", f"file:{state / 'console.log'}"])

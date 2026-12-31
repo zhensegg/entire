@@ -19,7 +19,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | **Springtrap** | A [preemptive M:N scheduler](docs/springtrap/preemption.md) runs lightweight Springs on up to 32 workers. [FIFO channels](docs/springtrap/channels.md) support direct handoffs, bounded queues and `select`. [Scopes](docs/springtrap/scopes.md) coordinate cancellation and wait for every child to finish. |
 | **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) routes ordinary `read()` and `write()` calls through these queues and suspends only the calling Spring. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Server mode** | [Manage services](docs/server.md) with dependency ordering, readiness checks, restart policies, separate identities, [rotating logs](docs/logging.md) and [resource quotas](docs/server.md#resource-quotas). Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
-| **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. A [stateful IPv4 firewall](docs/firewall.md) filters both directions before delivery. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
+| **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. A [stateful IPv4 firewall](docs/firewall.md) filters both directions before delivery. User programs access sockets through `/net`. [DHCPv4 and DNS](docs/network.md) provide dynamic configuration and hostname lookup. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
 
@@ -75,6 +75,13 @@ creates a private VM and a unique password on first use.
 Run `make release-check` to build, verify and unpack the archive, then boot
 it twice in QEMU. This checks login, `fetch`, a shell pipeline, logout and
 file persistence between launches.
+
+## Configure networking
+
+Run `make dhcp` or `./build_macos.sh dhcp` to acquire IPv4 settings from
+QEMU. In the guest, try `dhcp status`, `dns server` and `dns example.org`.
+The [network guide](docs/network.md) covers resolver overrides, lease
+renewal, firewall rules and the static QEMU profile.
 
 ## Try a server in QEMU
 
@@ -137,6 +144,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
+| `./build_macos.sh network-check` | Exercises DHCP lease recovery, DNS cache invalidation, resolver failover, UDP and TCP replies, and concurrent Springs on 1, 2, 4, 8, 16 and 32 CPUs. |
 | `./build_macos.sh tls-check` | Tests guest TLS client and server interoperability, mutual authentication, certificate rejection, truncated streams and concurrent HTTPS on 1–32 CPUs. |
 | `./build_macos.sh firewall-check` | Exercises policy changes, TCP and UDP filtering, rate limits and persistence on 1–32 CPUs, then tests startup with unusable configuration files. |
 | `./build_macos.sh logs-check` | Tests concurrent logging, rotation and reboot on every CPU count from 1 to 32, then checks failed writes, corruption and Ext4 recovery. |

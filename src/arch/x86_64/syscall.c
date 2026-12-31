@@ -10,6 +10,7 @@
 #include "kernel/services.h"
 #include "kernel/log.h"
 #include "kernel/net/firewall.h"
+#include "kernel/net/dhcp.h"
 #include "lib/lib.h"
 
 // uring workers temporarily activate the owner's address space.
@@ -283,6 +284,17 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
             return quota_cpus(current_task->quota);
+        case SYS_NETWORK: {
+            if (a > NET_RESOLVERS || (a != NET_STATUS && current_task->euid)) return -1;
+            struct network_info info = {0};
+            if (a == NET_STATUS || a == NET_RESOLVERS) {
+                if (!user_buffer(b, sizeof(info), a == NET_STATUS)) return -1;
+                if (a == NET_RESOLVERS) memcpy(&info, (void*)b, sizeof(info));
+            } else if (b) return -1;
+            int rc = network_control(a, &info);
+            if (!rc && a == NET_STATUS) memcpy((void*)b, &info, sizeof(info));
+            return rc;
+        }
         case SYS_FIREWALL:
             if (current_task->euid || a > FW_RESET) return -1;
             if (a == FW_STATUS) {

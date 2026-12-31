@@ -1,4 +1,5 @@
 #include "net.h"
+#include "dhcp.h"
 #include "firewall.h"
 #include "../kernel.h"
 #include "../../drivers/net/e1000.h"
@@ -19,6 +20,7 @@ unsigned int net_mask = NET_MASK;
 static struct arp_entry arp_table[ARP_TABLE_SIZE];
 static unsigned int ip_id = 0;
 static int net_enabled = 0;
+static unsigned route_generation;
 
 // Serial debug helpers (all output goes to COM1 as well as the screen-less
 // boot, so we can inspect the stack from the host in headless mode).
@@ -92,7 +94,7 @@ static void arp_get_mac(unsigned int ip, unsigned char* mac) {
     }
 }
 
-static void net_arp_request(unsigned int ip) {
+void net_arp_request(unsigned int ip) {
     unsigned char frame[14 + 28];
     unsigned char bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
     unsigned char zero[6] = {0, 0, 0, 0, 0, 0};
@@ -165,11 +167,19 @@ static int net_eth_send_ip(const unsigned char* dst_mac, unsigned int dst_ip,
     return (int)len;
 }
 
+int net_dhcp_send(unsigned dst, const void* udp, unsigned len) {
+    if (dst != 0xffffffffu) return net_ip_send_nosleep(dst, IP_PROTO_UDP, udp, len);
+    const unsigned char broadcast[6] = {255,255,255,255,255,255};
+    return net_eth_send_ip(broadcast, dst, IP_PROTO_UDP, udp, len);
+}
+
 int net_ip_send_nosleep(unsigned int dst_ip, unsigned char proto,
                         const void* payload, unsigned int len) {
+    if (!net_ip || !dst_ip) return -1;
     unsigned int target;
     if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
     else target = net_gw;
+    if (!target) return -1;
     if (!net_arp_cached(target)) {
         if (!filter_output(dst_ip, proto, payload, len, 1)) return FW_DENIED;
         net_arp_request(target);
@@ -181,11 +191,14 @@ int net_ip_send_nosleep(unsigned int dst_ip, unsigned char proto,
 }
 
 int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, unsigned int len) {
+    if (!net_ip || !dst_ip) return -1;
     unsigned int target;
     if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
     else target = net_gw;
+    if (!target) return -1;
 
     if (!net_arp_cached(target)) {
+        unsigned generation = route_generation;
         // Resolve synchronously: fire ARP requests and poll the cache for
         // up to four seconds during link startup. Safe to block here - only process context calls
         // this function (the interrupt path uses net_ip_send_nosleep).
@@ -195,6 +208,7 @@ int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, u
             for (int j = 0; j < 10; j++) {
                 if (task_interrupted()) return -1;
                 sleep(10);
+                if (generation != route_generation) return -1;
                 if (net_arp_cached(target)) break;
             }
             if (net_arp_cached(target)) break;
@@ -224,7 +238,10 @@ static void handle_arp(const unsigned char* p, unsigned int len) {
     unsigned int senderip = net_get32(p + 14);
     unsigned int targetip = net_get32(p + 24);
 
-    arp_insert(senderip, sendermac);
+    if ((op != 1 && op != 2) || (sendermac[0] & 1)) return;
+    dhcp_conflict(senderip, targetip, sendermac);
+    if (!net_ip) return;
+    if (senderip && senderip != net_ip && targetip == net_ip) arp_insert(senderip, sendermac);
 
     if (op == 1 && targetip == net_ip) {
         // ARP reply
@@ -336,8 +353,7 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     // change transport state.
     if (net_checksum(p, ihl) || (net_get16(p + 6) & 0x3fff)) return;
     unsigned int dst = net_get32(p + 16);
-    // Accept unicast to us + broadcast.
-    if (dst != net_ip && dst != 0xFFFFFFFFu) return;
+
     unsigned char proto = p[9];
     unsigned int src = net_get32(p + 12);
     const unsigned char* seg = p + ihl;
@@ -347,6 +363,9 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
         .state = FW_NEW, .bytes = total
     };
     if (!p[8] || seglen < 8) return;
+    // DHCP can arrive as unicast to the offered address before it is ours.
+    int dhcp = proto == IP_PROTO_UDP && net_get16(seg + 2) == 68;
+    if (!dhcp && (!net_ip || (dst != net_ip && dst != 0xffffffffu))) return;
     if (proto == IP_PROTO_ICMP) {
         if (net_checksum(seg, seglen) || seg[1] || (seg[0] != 8 && seg[0] != 0)) return;
         packet.type = seg[0];
@@ -374,6 +393,10 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     if (net_get16(seg + 4) != seglen) return;
     packet.sport = net_get16(seg);
     packet.dport = net_get16(seg + 2);
+    if (dhcp) {
+        if (packet.sport == 67) dhcp_receive(src, dst, seg + 8, seglen - 8, total);
+        return;
+    }
     if (dst == net_ip && udp_flow(packet.dport, src, packet.sport))
         packet.state = FW_ESTABLISHED;
     if (firewall_permit(&packet, 0)) udp_rx(src, seg, seglen);
@@ -403,11 +426,29 @@ int net_queue_rx(const unsigned char* data, unsigned int len) {
 
 // -------- setup / maintenance ----------------------------------------------
 
-int net_init(void) {
+void net_reconfigure(unsigned ip, unsigned mask, unsigned gateway) {
+    if (ip != net_ip) {
+        tcp_reconfigure();
+        udp_reconfigure();
+        for (int i = 0; i < ICMP_BUCKETS; i++)
+            while (probes[i]) icmp_cancel(probes[i]);
+    }
+    route_generation++;
+    memset(arp_table, 0, sizeof(arp_table));
+    net_ip = ip;
+    net_mask = mask;
+    net_gw = gateway;
+}
+
+int net_init(int dynamic) {
     if (e1000_init() < 0) return -1;
     e1000_get_mac(net_mac);
     if (!e1000_active()) return -1;
     for (int i = 0; i < ARP_TABLE_SIZE; i++) arp_table[i].valid = 0;
+    if (dynamic && network_control(NET_START, NULL)) {
+        network_control(NET_RELEASE, NULL);
+        serial_write("dhcp: random source unavailable\n");
+    }
     net_enabled = 1;
     dputs("net: ip=");
     for (int s = 24; s >= 0; s -= 8) { ddec((net_ip >> s) & 0xFF); if (s) dputc('.'); }
@@ -470,6 +511,7 @@ void net_update(void) {
         last_tick = now;
         extern void tcp_tick(unsigned int now);
         unsigned int flags = irq_save();
+        dhcp_tick();
         tcp_tick(now);
         irq_restore(flags);
     }

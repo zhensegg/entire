@@ -88,7 +88,7 @@ static void unbind_port(struct udp_conn* c) {
 }
 
 static int bind_port(struct udp_conn* c, unsigned int port) {
-    if (!port || port > UDP_MAX_PORT) return -1;
+    if (!port || port == 68 || port > UDP_MAX_PORT) return -1;
     if (port == c->local_port) return 0;
     if (port_owner(port)) return -1;
 
@@ -178,6 +178,7 @@ unsigned int udp_local_port(int id) {
 int udp_connect(int id, unsigned int ip, unsigned int port) {
     struct udp_conn* c = udp_find(id);
     if (!c || c->binding.closed || !port || port > UDP_MAX_PORT) return -1;
+    while (c->rx_first) release_rx_page(c);
     c->reply_until = 0;
     c->peer_ip = ip;
     c->peer_port = port;
@@ -192,6 +193,15 @@ int udp_close(int id) {
     unbind_port(c);
     while (c->rx_first) release_rx_page(c);
     return 0;
+}
+
+void udp_reconfigure(void) {
+    for (int i = 0; i < end_id; i++) {
+        struct udp_conn* c = conns[i];
+        if (!c) continue;
+        c->reply_until = 0;
+        while (c->rx_first) release_rx_page(c);
+    }
 }
 
 void udp_release(int id) {
@@ -231,7 +241,7 @@ static int send_datagram(int id, const void* data, int len, int blocking) {
 
     unsigned int s = (unsigned int)net_wsum(pseudo, 12) + net_wsum(seg, (unsigned int)(8 + len));
     while (s >> 16) s = (s & 0xFFFF) + (s >> 16);
-    net_put16(seg + 6, (unsigned short)(~s & 0xFFFF));
+    net_put16(seg + 6, s == 65535 ? 65535 : (unsigned short)~s);
 
     int result = blocking ? net_ip_send(c->peer_ip, IP_PROTO_UDP, seg, 8 + len)
                           : net_ip_send_nosleep(c->peer_ip, IP_PROTO_UDP, seg, 8 + len);

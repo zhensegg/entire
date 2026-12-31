@@ -213,6 +213,17 @@ def main():
             passed += 1
             print("PASS IPv4 firewall and policy recovery", flush=True)
 
+        network = subprocess.run(
+            [sys.executable, "tools/network-test.py", build / "kernel.bin",
+             build / "ext4" / "entire-locked.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if network.returncode:
+            failures.append("DHCP and DNS")
+        else:
+            passed += 1
+            print("PASS DHCP lease lifecycle and DNS resolver", flush=True)
+
         tls = subprocess.run(
             [sys.executable, "tools/tls-test.py", build / "kernel.bin",
              build / "ext4" / "entire-locked.img", "--disk", args.disk,

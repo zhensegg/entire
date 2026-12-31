@@ -37,5 +37,7 @@ int main(int argc, char** argv) {
         close(fd);
     }
 
-    return 0;
+    // A oneshot service must not unblock dependents without an address.
+    struct network_info ni;
+    return network_control(NET_STATUS, &ni) || !ni.address;
 }

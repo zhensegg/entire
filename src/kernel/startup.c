@@ -5,6 +5,7 @@
 #include "drivers/pit/pit.h"
 #include "elf.h"
 #include "net/net.h"
+#include "net/dhcp.h"
 #include "net/firewall.h"
 #include "../abi/system.h"
 #include "../drivers/vga/vga.h"
@@ -150,9 +151,18 @@ void start_userspace(const char* cmdline) {
     // Publish a complete policy before polling the NIC or starting any service.
     int firewall = firewall_control(FW_RELOAD, NULL, 0);
     serial_write(firewall ? "firewall: lockdown\n" : "firewall: policy active\n");
-    int network = net_init() == 0;
+    int dynamic = has_boot_option(cmdline, "ip=dhcp");
+    int network = net_init(dynamic) == 0;
     if (network) {
         netfs_init();
+        if (dynamic) {
+            // Bound the boot wait. A missing DHCP server cannot block login.
+            struct network_info ni;
+            for (int i = 0; i < 120; i++) {
+                if (network_control(NET_STATUS, &ni) || ni.address || ni.state == IP_DOWN) break;
+                sleep(100);
+            }
+        }
         serial_write("entire: /net mounted\n");
         if (network_suite || has_boot_option(cmdline, "nettest")) {
             int ttl = icmp_ping(net_gw, 3000);

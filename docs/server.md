@@ -265,7 +265,8 @@ also runs this test.
 Service output shares COM1 and is recorded in separate [rotating logs](logging.md).
 The default `healthd` example serves plain HTTP. For a separate HTTPS
 listener with optional mutual authentication, see [TLS](tls.md). The network
-configuration uses QEMU's fixed IPv4 settings. The scheduler has
+configuration defaults to QEMU's fixed IPv4 settings. Use
+`make DHCP=1 services` to enable [DHCPv4](network.md). The scheduler has
 [preemption limits](springtrap/preemption.md#critical-sections), and the
 system-wide uring pool has 64 rings with 32 requests each. Keep this
 profile on a trusted development host. Tests do not establish production

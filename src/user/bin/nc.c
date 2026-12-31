@@ -1,3 +1,4 @@
+#include "entire/dns.h"
 #include "../../lib/lib.h"
 
 static int atoi(const char* str) {
@@ -162,8 +163,10 @@ int main(int argc, char** argv) {
         return server(atoi(argv[2]));
     }
     if (argc >= 3) {
-        return client(argv[1], atoi(argv[2]), argc >= 4 ? argv[3] : 0);
+        char addr[16];
+        if (resolve_ipv4(argv[1], addr)) { print("nc: resolution failed\n"); return 1; }
+        return client(addr, atoi(argv[2]), argc >= 4 ? argv[3] : 0);
     }
-    print("usage: nc IP PORT [DATA]   or   nc -l PORT\n");
+    print("usage: nc HOST PORT [DATA]   or   nc -l PORT\n");
     return 1;
 }

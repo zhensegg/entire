@@ -1,3 +1,4 @@
+#include "entire/dns.h"
 #include "entire/tls.h"
 #include "lib/lib.h"
 #include "lib/syscall_raw.h"
@@ -54,10 +55,18 @@ static int endpoint(const char* ip, const char* port) {
 }
 
 int main(int argc, char** argv) {
-    if ((argc != 5 && argc != 7) || !endpoint(argv[1], argv[2])) {
-        print("usage: tlsget IP PORT DNS-NAME CA-FILE [CERT KEY]\n");
+    char addr[16];
+    if ((argc != 5 && argc != 7) ||
+        (strcmp(argv[1], "-") && !endpoint(argv[1], argv[2]))) {
+        print("usage: tlsget IP|- PORT DNS-NAME CA-FILE [CERT KEY]\n");
         return 1;
     }
+    if (!strcmp(argv[1], "-")) {
+        if (resolve_ipv4(argv[3], addr) || !endpoint(addr, argv[2])) {
+            print("tlsget: resolution failed\n");
+            return 1;
+        }
+    } else strcpy(addr, argv[1]);
     static const char* const protocols[] = {"http/1.1", NULL};
     struct tls_options options = {
         .hostname = argv[3], .ca = argv[4], .alpn = protocols,
@@ -70,7 +79,7 @@ int main(int argc, char** argv) {
     }
     int result = 1, ctl = open("/net/tcp/ctl");
     char command[40] = "connect ", id[24] = {0}, path[40] = "/net/tcp/";
-    strcat(command, argv[1]);
+    strcat(command, addr);
     strcat(command, " ");
     strcat(command, argv[2]);
     int n = ctl >= 0 ? read(ctl, id, sizeof(id)-1) : -1;
