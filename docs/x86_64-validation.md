@@ -35,6 +35,7 @@ test programs. Only use those modes on disposable images.
 | Root filesystem access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
 | Storage | Byte equality after multi-megabyte queued transfers on Ext4 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
+| [IPv4 firewall](firewall.md) | Concurrent policy publication, access control, ingress and egress decisions, UDP rate limiting, log entries, reboot and startup in lockdown. Run `make firewall-check` for all 32 CPU counts. |
 | [Persistent logs](logging.md) | Concurrent output, separate stdout and stderr, root-only access, checksummed rotation, and a second boot of the same image. Run `make logs-check` for the CPU matrix and fault injection. |
 | [Service manager](server.md#configure-a-service-graph) | Dependency ordering, automatic recovery, quotas, control from the login shell and HTTP after logout. |
 | [Service mode](server.md) | TCP readiness after process restart, forced cancellation, undrained completions, request deadlines and responses under concurrent load. |

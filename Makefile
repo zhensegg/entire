@@ -135,7 +135,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/logtests.c src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/fwtests.c src/user/logtests.c src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -187,6 +187,16 @@ $(LOG_TEST): tests/log-fault.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
 		--wrap=fs_replace_file --wrap=start_userspace --wrap=block_write_sectors -o $@.elf $(ASM_OBJ) $(KERNEL_OBJS) $@.o
 	$(OBJCOPY) -O binary $@.elf $@
+
+.PHONY: fwtests firewall-check firewall-unit
+firewall-unit:
+	@mkdir -p "$(BUILD_DIR)/tests"
+	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/firewall.c src/kernel/net/policy.c -o "$(BUILD_DIR)/tests/firewall"
+	"$(BUILD_DIR)/tests/firewall"
+
+fwtests firewall-check: $(IMAGE) firewall-unit
+	$(PYTHON) tools/firewall-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) \
+		--cpus $(if $(filter firewall-check,$@),$(CPU_COUNTS),$(CPUS))
 
 .PHONY: logtests logs-check
 logtests logs-check: $(IMAGE) $(LOG_TEST)
@@ -285,7 +295,7 @@ release-check: release
 	$(PYTHON) tools/check-release.py
 
 .DELETE_ON_ERROR:
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups src/etc/services.conf tools/init-credentials.py tools/check-image.py Makefile
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups src/etc/services.conf src/etc/firewall.conf tools/init-credentials.py tools/check-image.py Makefile
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
 	umask 077; dd if=/dev/zero of=$(IMAGE) bs=1M count=64
@@ -299,6 +309,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	$(call image_write,src/etc/passwd,/etc/passwd)
 	$(call image_write,src/etc/groups,/etc/groups)
 	$(call image_write,src/etc/services.conf,/etc/services.conf)
+	$(call image_write,src/etc/firewall.conf,/etc/firewall.conf)
 	$(PYTHON) tools/init-credentials.py $(IMAGE_DIR) $(CREDENTIAL_FLAGS)
 	$(call image_write,$(IMAGE_DIR)/shadow,/etc/shadow)
 	echo "Hello from $(if $(filter ext4,$(FS)),Ext4,Ext2) real disk!" > $(IMAGE_DIR)/message.txt
@@ -311,7 +322,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 		$(call image_write,$$elf,/bin/$$(basename $$elf)); \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE); \
 	done
-	@set -e; for path in / /etc /bin /home /var /var/log /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/services.conf /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+	@set -e; for path in / /etc /bin /home /var /var/log /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/services.conf /etc/firewall.conf /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
 		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
 		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
 	done
@@ -320,6 +331,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	done
 	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/groups mode 0100644' $(IMAGE)
+	debugfs -w -R 'sif /etc/firewall.conf mode 0100600' $(IMAGE)
 	debugfs -w -R 'sif /etc/services.conf mode 0100644' $(IMAGE)
 	debugfs -w -R 'sif /etc/shadow mode 0100600' $(IMAGE)
 	rm -f $(IMAGE_DIR)/shadow

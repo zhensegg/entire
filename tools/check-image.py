@@ -74,6 +74,7 @@ def main():
     require(root, "shell.elf", 0o100755)
     require(directory(args.image, "/var"), "log", 0o40700)
     etc = directory(args.image, "/etc")
+    require(etc, "firewall.conf", 0o100600)
     for name in ("passwd", "groups", "services.conf"):
         require(etc, name, 0o100644)
     require(etc, "shadow", 0o100600)

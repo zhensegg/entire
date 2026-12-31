@@ -36,6 +36,11 @@ logs sync
 logs service health
 ```
 
+The [IPv4 firewall](firewall.md) admits new TCP connections to port
+8080 by default. A different listener needs a matching inbound rule and
+a QEMU forward when using user networking. Inspect `fw status` for drops
+before changing service startup or restart settings.
+
 See [persistent logs](logging.md) for retention, failure handling and the
 difference between the guest logs and the serial console.
 

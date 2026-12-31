@@ -9,6 +9,7 @@
 #include "kernel/uring.h"
 #include "kernel/services.h"
 #include "kernel/log.h"
+#include "kernel/net/firewall.h"
 #include "lib/lib.h"
 
 // uring workers temporarily activate the owner's address space.
@@ -267,6 +268,14 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
             return quota_cpus(current_task->quota);
+        case SYS_FIREWALL:
+            if (current_task->euid || a > FW_RESET) return -1;
+            if (a == FW_STATUS) {
+                if (c != sizeof(struct fw_snapshot) || !user_buffer(b, c, 1)) return -1;
+            } else if (a == FW_RELOAD || a == FW_RESET) {
+                if (b || c) return -1;
+            } else if (!c || c > FW_MAX_CONFIG || !user_buffer(b, c, 0)) return -1;
+            return firewall_control(a, (void*)b, c);
         case SYS_LOG_SYNC:
             return current_task->euid ? -1 : journal_sync();
         case SYS_LOG_INFO: {

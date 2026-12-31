@@ -1,4 +1,5 @@
 #include "net.h"
+#include "firewall.h"
 #include "../kernel.h"
 #include "../../drivers/net/e1000.h"
 #include "../../drivers/serial/serial.h"
@@ -8,7 +9,7 @@
 
 // RX dispatch hooks into the transport modules.
 extern void udp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len);
-extern void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len);
+extern void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len, unsigned bytes);
 
 unsigned char net_mac[6];
 unsigned int net_ip = NET_IP_SELF;
@@ -111,12 +112,36 @@ static void net_arp_request(unsigned int ip) {
 
 // -------- Ethernet / IP send ----------------------------------------------
 
+// Re-evaluate the packet after any sleep resolving ARP.
+static int filter_output(unsigned ip, unsigned proto, const unsigned char* seg,
+                         unsigned len, int preflight) {
+    struct fw_packet p = {
+        .direction = FW_OUT, .proto = proto, .src = net_ip, .dst = ip,
+        .bytes = 20 + len, .state = FW_NEW
+    };
+    if (len < 8 || len > 1480) return 0;
+    if (proto == IP_PROTO_ICMP) {
+        p.type = seg[0];
+        if (!p.type) p.state = FW_ESTABLISHED;
+    } else {
+        p.sport = net_get16(seg);
+        p.dport = net_get16(seg + 2);
+        if (proto == IP_PROTO_TCP) {
+            if (len < 20) return 0;
+            if ((seg[13] & 0x12) != 0x02) p.state = FW_ESTABLISHED;
+        } else if (proto == IP_PROTO_UDP) {
+            if (udp_flow(p.sport, ip, p.dport)) p.state = FW_ESTABLISHED;
+        } else return 0;
+    }
+    return firewall_permit(&p, preflight);
+}
+
 // Builds and transmits an Ethernet frame carrying SYN/Ping style "short"
 // packets. Returns number of bytes sent (the IP length) or -1.
 static int net_eth_send_ip(const unsigned char* dst_mac, unsigned int dst_ip,
                            unsigned char proto, const unsigned char* payload, unsigned int len) {
     unsigned char frame[1518];
-    if (len > 1480) return -1;
+    if (!filter_output(dst_ip, proto, payload, len, 0)) return FW_DENIED;
     for (int i = 0; i < 6; i++) { frame[i] = dst_mac[i]; frame[6 + i] = net_mac[i]; }
     net_put16(frame + 12, ETH_P_IP);
 
@@ -146,6 +171,7 @@ int net_ip_send_nosleep(unsigned int dst_ip, unsigned char proto,
     if ((dst_ip & net_mask) == (net_ip & net_mask)) target = dst_ip;
     else target = net_gw;
     if (!net_arp_cached(target)) {
+        if (!filter_output(dst_ip, proto, payload, len, 1)) return FW_DENIED;
         net_arp_request(target);
         return -2;
     }
@@ -164,6 +190,7 @@ int net_ip_send(unsigned int dst_ip, unsigned char proto, const void* payload, u
         // up to four seconds during link startup. Safe to block here - only process context calls
         // this function (the interrupt path uses net_ip_send_nosleep).
         for (int k = 0; k < 40; k++) {
+            if (!filter_output(dst_ip, proto, payload, len, 1)) return FW_DENIED;
             net_arp_request(target);
             for (int j = 0; j < 10; j++) {
                 if (task_interrupted()) return -1;
@@ -315,13 +342,41 @@ static void handle_ip(const unsigned char* p, unsigned int len) {
     unsigned int src = net_get32(p + 12);
     const unsigned char* seg = p + ihl;
     unsigned int seglen = (total > ihl) ? total - ihl : 0;
-    if (proto == IP_PROTO_ICMP) handle_icmp(src, seg, seglen, p[8]);
-    else if (proto == IP_PROTO_UDP) udp_rx(src, seg, seglen);
-    else if (proto == IP_PROTO_TCP && dst == net_ip) {
+    struct fw_packet packet = {
+        .direction = FW_IN, .proto = proto, .src = src, .dst = dst,
+        .state = FW_NEW, .bytes = total
+    };
+    if (!p[8] || seglen < 8) return;
+    if (proto == IP_PROTO_ICMP) {
+        if (net_checksum(seg, seglen) || seg[1] || (seg[0] != 8 && seg[0] != 0)) return;
+        packet.type = seg[0];
+        if (!packet.type) {
+            struct icmp_probe* probe = *probe_link(net_get32(seg + 4));
+            if (seglen != 8 || !probe || !probe->sent || probe->ip != src ||
+                probe->ttl || get_ticks64() >= probe->deadline || dst != net_ip) return;
+            packet.state = FW_ESTABLISHED;
+        }
+        if (firewall_permit(&packet, 0)) handle_icmp(src, seg, seglen, p[8]);
+        return;
+    }
+    if (proto != IP_PROTO_TCP && proto != IP_PROTO_UDP) return;
+    // IPv4 permits an omitted UDP checksum. A present checksum covers
+    // the pseudo-header and the exact datagram supplied to the socket.
+    if (proto == IP_PROTO_TCP || net_get16(seg + 6)) {
         unsigned sum = net_wsum(p + 12, 8) + proto + seglen + net_wsum(seg, seglen);
         while (sum >> 16) sum = (sum & 0xffff) + (sum >> 16);
-        if (sum == 0xffff) tcp_rx(src, seg, seglen);
+        if (sum != 0xffff) return;
     }
+    if (proto == IP_PROTO_TCP) {
+        if (dst == net_ip) tcp_rx(src, seg, seglen, total);
+        return;
+    }
+    if (net_get16(seg + 4) != seglen) return;
+    packet.sport = net_get16(seg);
+    packet.dport = net_get16(seg + 2);
+    if (dst == net_ip && udp_flow(packet.dport, src, packet.sport))
+        packet.state = FW_ESTABLISHED;
+    if (firewall_permit(&packet, 0)) udp_rx(src, seg, seglen);
 }
 
 int net_queue_rx(const unsigned char* data, unsigned int len) {

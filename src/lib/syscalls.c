@@ -4,6 +4,10 @@
 
 extern uint64_t st_current(void) __attribute__((weak));
 
+int fw_control(unsigned op, void* buffer, unsigned size) {
+    return raw_syscall3(SYS_FIREWALL, op, (uintptr_t)buffer, size);
+}
+
 int log_info(unsigned index, struct log_info* info) {
     return raw_syscall2(SYS_LOG_INFO, index, (uintptr_t)info);
 }

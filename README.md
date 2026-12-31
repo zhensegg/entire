@@ -19,7 +19,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | **Springtrap** | A [preemptive M:N scheduler](docs/springtrap/preemption.md) runs lightweight Springs on up to 32 workers. [FIFO channels](docs/springtrap/channels.md) support direct handoffs, bounded queues and `select`. [Scopes](docs/springtrap/scopes.md) coordinate cancellation and wait for every child to finish. |
 | **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) routes ordinary `read()` and `write()` calls through these queues and suspends only the calling Spring. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
 | **Server mode** | [Manage services](docs/server.md) with dependency ordering, readiness checks, restart policies, separate identities, [rotating logs](docs/logging.md) and [resource quotas](docs/server.md#resource-quotas). Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
-| **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
+| **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. A [stateful IPv4 firewall](docs/firewall.md) filters both directions before delivery. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
 
@@ -80,7 +80,7 @@ file persistence between launches.
 
 For an interactive service manager, run `CPUS=4 ./build_macos.sh services`
 or `make CPUS=4 services`. Log in as root and try `svc list`,
-`svc restart network`, `logs sync` and `logs service health`. The managed
+`svc restart network`, `fw list`, `fw status`, `logs sync` and `logs service health`. The managed
 guest writes directly to the image. [System and service logs](docs/logging.md)
 survive a reboot of the same disk. See the
 [configuration guide](docs/server.md#configure-a-service-graph).
@@ -129,6 +129,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
+| `./build_macos.sh firewall-check` | Exercises policy changes, TCP and UDP filtering, rate limits and persistence on 1–32 CPUs, then tests startup with unusable configuration files. |
 | `./build_macos.sh logs-check` | Tests concurrent logging, rotation and reboot on every CPU count from 1 to 32, then checks failed writes, corruption and Ext4 recovery. |
 | `./build_macos.sh services-check` | Tests the dependency manager, group teardown and restart policies on every CPU count from 1 to 32. |
 | `./build_macos.sh server-check` | Tests service quotas, restart, TCP accept, idle deadlines and concurrent HTTP requests on 1, 2, 7, 16 and 32 CPUs. |

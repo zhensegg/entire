@@ -71,6 +71,7 @@ void net_ip_str(unsigned int ip, char* out);
 void net_dump_arp(char* out, int n);
 
 // -------- UDP sockets -----------------------------------------------------
+int udp_flow(unsigned local, unsigned ip, unsigned remote);
 int  udp_open(int* id, unsigned int local_port);       // 0 -> ephemeral
 int  udp_announce(int id, unsigned int port);
 int  udp_connect(int id, unsigned int ip, unsigned int port);

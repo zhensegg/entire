@@ -5,6 +5,7 @@
 #include "drivers/pit/pit.h"
 #include "elf.h"
 #include "net/net.h"
+#include "net/firewall.h"
 #include "../abi/system.h"
 #include "../drivers/vga/vga.h"
 #include "../drivers/serial/serial.h"
@@ -146,6 +147,9 @@ void start_userspace(const char* cmdline) {
     int xm_suite = has_boot_option(cmdline, "xmtests");
     int network_stress = has_boot_option(cmdline, "netstress");
     int network_suite = mixed || network_stress || has_boot_option(cmdline, "nettests");
+    // Publish a complete policy before polling the NIC or starting any service.
+    int firewall = firewall_control(FW_RELOAD, NULL, 0);
+    serial_write(firewall ? "firewall: lockdown\n" : "firewall: policy active\n");
     int network = net_init() == 0;
     if (network) {
         netfs_init();
@@ -202,8 +206,9 @@ void start_userspace(const char* cmdline) {
     int service = service_path(cmdline, path, &quota.usage);
     int managed = has_boot_option(cmdline, "services");
     int manager_test = has_boot_option(cmdline, "servicetests");
+    int fw_test = has_boot_option(cmdline, "fwtests");
     int log_test = has_boot_option(cmdline, "logtests");
-    if (service < 0 || (service && managed) || ((manager_test || log_test) && !managed)) {
+    if (service < 0 || (service && managed) || ((manager_test || log_test || fw_test) && !managed)) {
         serial_write("entire: invalid service configuration\n");
         finish_qemu_test(1);
     }
@@ -213,6 +218,7 @@ void start_userspace(const char* cmdline) {
         file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests");
     if (managed || service || !headless) {
         if (journal_start() < 0) serial_write("entire: persistent log unavailable\n");
+        journal_system(firewall ? "firewall lockdown" : "firewall policy active");
         journal_system(network ? "network online" : "network unavailable");
     }
     if (service) supervise(path, &quota,
@@ -225,12 +231,18 @@ void start_userspace(const char* cmdline) {
         serial_write("entire: service manager startup failed\n");
         finish_qemu_test(1);
     }
-    if (manager_test || log_test) {
+    if (manager_test || log_test || fw_test) {
         int fd = fs_open("/dev/ttyS0");
         if (fd < 0 || fs_dup2(fd, 1) < 0 || fs_dup2(fd, 2) < 0) finish_qemu_test(1);
         fs_close(fd);
         const char* args = has_boot_option(cmdline, "logverify") ? "logtests verify" :
                            has_boot_option(cmdline, "logfault") ? "logtests fault" : "";
+        if (fw_test) {
+            const char* mode = has_boot_option(cmdline, "fwverify") ? "fwtests verify" :
+                               has_boot_option(cmdline, "fwlocked") ? "fwtests locked" : "fwtests exercise";
+            int pid = launch_process("/bin/fwtests.elf", mode, 1);
+            finish_qemu_test(pid < 0 || wait_for_task(pid) || journal_sync());
+        }
         int pid = log_test ? launch_process("/bin/logtests.elf", args, 1)
                            : elf_load_console("/bin/servicetests.elf");
         finish_qemu_test(pid < 0 || wait_for_task(pid) || journal_sync());

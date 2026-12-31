@@ -1,4 +1,6 @@
 #include "net.h"
+#include "firewall.h"
+#include "../../drivers/pit/pit.h"
 #include "../kernel.h"
 #include "../task.h"
 #include "../../lib/lib.h"
@@ -18,6 +20,7 @@ struct udp_rx_page {
 struct udp_conn {
     struct socket_binding binding;
     int connected;
+    uint64_t reply_until;
     unsigned int local_port;
     unsigned int peer_ip;
     unsigned int peer_port;
@@ -101,6 +104,7 @@ static int bind_port(struct udp_conn* c, unsigned int port) {
     group->used++;
     unbind_port(c);
     c->local_port = port;
+    c->reply_until = 0;
     return 0;
 }
 
@@ -174,6 +178,7 @@ unsigned int udp_local_port(int id) {
 int udp_connect(int id, unsigned int ip, unsigned int port) {
     struct udp_conn* c = udp_find(id);
     if (!c || c->binding.closed || !port || port > UDP_MAX_PORT) return -1;
+    c->reply_until = 0;
     c->peer_ip = ip;
     c->peer_port = port;
     c->connected = 1;
@@ -230,7 +235,10 @@ static int send_datagram(int id, const void* data, int len, int blocking) {
 
     int result = blocking ? net_ip_send(c->peer_ip, IP_PROTO_UDP, seg, 8 + len)
                           : net_ip_send_nosleep(c->peer_ip, IP_PROTO_UDP, seg, 8 + len);
-    return result < 0 ? result : len;
+    if (result >= 0 && c->local_port == net_get16(seg) && c->peer_port == net_get16(seg + 2) &&
+        c->peer_ip == net_get32(pseudo + 4))
+        c->reply_until = get_ticks64() + 30u * PIT_TICKS_PER_SECOND;
+    return result == FW_DENIED ? -1 : result < 0 ? result : len;
 }
 
 int udp_try_send(int id, const void* data, int len) {
@@ -254,6 +262,13 @@ int udp_recv(int id, void* data, int len) {
     c->rx_offset += 2 + payload_len;
     if (c->rx_offset == page->used) release_rx_page(c);
     return n > 0 ? n : 0;
+}
+
+// Only successful sends open a short reply window, bound to this socket.
+int udp_flow(unsigned local, unsigned ip, unsigned remote) {
+    struct udp_conn* c = port_owner(local);
+    return c && c->connected && c->peer_ip == ip && c->peer_port == remote &&
+           get_ticks64() < c->reply_until;
 }
 
 void udp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {

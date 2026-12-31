@@ -1,4 +1,5 @@
 #include "net.h"
+#include "firewall.h"
 #include "../kernel.h"
 #include "../task.h"
 #include "../../drivers/pit/pit.h"
@@ -28,6 +29,7 @@ struct tcp_conn {
     struct tcp_conn *port_next, *listener, *pending, *pending_next;
     unsigned backlog, queued, pending_since;
     int passive;
+    int policy_blocked;
     int released;
     unsigned int release_tick;
     int state;
@@ -184,7 +186,7 @@ static void q_read(const unsigned char* q, unsigned int front, unsigned int size
 static int tcp_send_seg(struct tcp_conn* c, unsigned int flags, unsigned int seq,
                         unsigned int ack, const unsigned char* payload, unsigned int plen,
                         int can_sleep) {
-    if (plen > TCP_MSS) return -1;
+    if (c->policy_blocked || plen > TCP_MSS) return -1;
     unsigned char seg[20 + TCP_MSS];
     unsigned int header_len = (flags & 0x02) ? 24 : 20;
     net_put16(seg + 0, (unsigned short)c->local_port);
@@ -216,6 +218,12 @@ static int tcp_send_seg(struct tcp_conn* c, unsigned int flags, unsigned int seq
 
     int rc = can_sleep ? net_ip_send(c->peer_ip, IP_PROTO_TCP, seg, seglen)
                        : net_ip_send_nosleep(c->peer_ip, IP_PROTO_TCP, seg, seglen);
+    if (rc == FW_DENIED) {
+        // Defer reclamation to tcp_tick. The caller of this ACK or
+        // retransmission can still hold a reference on its stack.
+        if (c->state != TCP_FREE) c->policy_blocked = 1;
+        return -1;
+    }
     if (rc < 0) return rc;
     return (int)plen;
 }
@@ -317,7 +325,7 @@ static void tcp_init_window(struct tcp_conn* c, const unsigned char* seg, unsign
 }
 
 static int tcp_can_send_data(const struct tcp_conn* c) {
-    return c->state == TCP_ESTAB || c->state == TCP_CLOSE_WAIT;
+    return !c->policy_blocked && (c->state == TCP_ESTAB || c->state == TCP_CLOSE_WAIT);
 }
 
 static int tcp_send_data(struct tcp_conn* c, unsigned int offset, unsigned int n) {
@@ -487,10 +495,10 @@ int tcp_state(int id) {
 
 int tcp_send(int id, const void* data, int len) {
     struct tcp_conn* c = tcp_find(id);
-    if (!c || !tcp_can_send_data(c) || c->fin_sent || len < 0) return -1;
+    if (!c || c->policy_blocked || !tcp_can_send_data(c) || c->fin_sent || len < 0) return -1;
     int copied = tx_append(c, data, len);
     tcp_push(c);
-    return copied;
+    return c->policy_blocked ? -1 : copied;
 }
 
 int tcp_try_send(int id, const void* data, int len) {
@@ -499,7 +507,7 @@ int tcp_try_send(int id, const void* data, int len) {
     if (c->state == TCP_SYN_SENT || c->state == TCP_SYN_RCVD) return FS_IO_WOULD_BLOCK;
     if (c->state != TCP_ESTAB && c->state != TCP_CLOSE_WAIT) return -1;
     int result = tcp_send(id, data, len);
-    if (result < 0 && c->sq_len) return FS_IO_WOULD_BLOCK;
+    if (result < 0 && !c->policy_blocked && c->sq_len) return FS_IO_WOULD_BLOCK;
     return result;
 }
 
@@ -586,6 +594,7 @@ void* tcp_sleep_obj(int id) {
 // ---- receive path (interrupt context; never sleeps) ----
 
 static void tcp_free(struct tcp_conn* c) {
+    c->policy_blocked = 0;
     if (c->listener) {
         dequeue_child(c);
         c->released = 1;
@@ -640,7 +649,7 @@ static int tcp_acknowledge(struct tcp_conn* c, unsigned int seq, unsigned int ac
     return c->fin_sent == 2 && ack == c->snd_nxt;
 }
 
-void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
+void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len, unsigned bytes) {
     if (len < 20) return;
     unsigned int dport = net_get16(seg + 2);
     unsigned int flags = seg[13] & 0x1F;
@@ -657,6 +666,16 @@ void tcp_rx(unsigned int src_ip, const unsigned char* seg, unsigned int len) {
     struct tcp_conn* c = head;
     while (c && (c->state == TCP_LISTEN || c->peer_ip != src_ip || c->peer_port != sport))
         c = c->port_next;
+    // A listener alone never qualifies as established. Repeated opening
+    // SYNs still have to pass the new-connection rule after a reload.
+    int opening = (flags & 0x17) == 0x02;
+    if ((!c && !opening) || (c && (c->state == TCP_FREE || c->policy_blocked))) return;
+    struct fw_packet packet = {
+        .direction = FW_IN, .proto = IP_PROTO_TCP, .src = src_ip, .dst = net_ip,
+        .sport = sport, .dport = dport, .bytes = bytes,
+        .state = opening ? FW_NEW : FW_ESTABLISHED
+    };
+    if (!firewall_permit(&packet, 0)) return;
     if (!c) {
         if (!head || head->state != TCP_LISTEN || (flags & 0x17) != 0x02) return;
         c = head->backlog ? new_child(head) : head;
@@ -752,7 +771,7 @@ void tcp_tick(unsigned int now) {
     for (int i = 0; i < end_id; i++) {
         struct tcp_conn* c = conns[i];
         if (!c) continue;
-        if ((c->released && now - c->release_tick >= TCP_RELEASE_TIMEOUT) ||
+        if (c->policy_blocked || (c->released && now - c->release_tick >= TCP_RELEASE_TIMEOUT) ||
             (c->listener && now - c->pending_since >= TCP_RELEASE_TIMEOUT)) {
             tcp_free(c);
             continue;
