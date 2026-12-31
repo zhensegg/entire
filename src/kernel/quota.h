@@ -12,6 +12,7 @@ struct service_quota {
     unsigned uid, cpu_base, members;
     int leader_pid, stopping, notified;
     struct service* service;
+    struct log_source* log;
 };
 
 unsigned quota_cpus(const struct service_quota* q);

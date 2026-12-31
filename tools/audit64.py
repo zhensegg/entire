@@ -99,6 +99,14 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
                 wait_for(b"requires network (done)")
                 enter("svc restart network")
                 wait_for(b"healthd: ready port=8080 uid=65534", 2)
+                enter("logs sync")
+                enter("logs service health > /dev/ttyS0")
+                enter("echo logsread > /dev/ttyS0")
+                wait_for(b"logsread")
+                records = serial.read_bytes()
+                if (records.count(b" manager health ready uid 65534") != 2 or
+                        b" manager health exit status " not in records):
+                    raise RuntimeError("health service log missing restart history")
             enter("exit")
             wait_for(b"entire: login started", 2)
             if managed:
@@ -112,7 +120,7 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
                             raise RuntimeError("health check failed after logout")
                     finally:
                         client.close()
-                if serial.read_bytes().count(b"healthd: ready") != 2:
+                if serial.read_bytes().splitlines().count(b"healthd: ready port=8080 uid=65534") != 2:
                     raise RuntimeError("unexpected service restart on logout")
             vm.stdin.write(b"quit\n")
             vm.stdin.flush()
@@ -182,6 +190,17 @@ def main():
         else:
             passed += 1
             print("PASS service manager", flush=True)
+
+        logs = subprocess.run(
+            [sys.executable, "tools/log-test.py", build / "kernel.bin",
+             build / "ext4" / "entire-locked.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if logs.returncode:
+            failures.append("persistent logs")
+        else:
+            passed += 1
+            print("PASS log rotation and reboot", flush=True)
 
         # Keep network peers sequential. Each guest uses its own snapshot or
         # disposable disk copy. A failure must not hide later suite results.

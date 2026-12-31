@@ -5,6 +5,7 @@
 
 #include "../abi/uring.h"
 #include "../abi/system.h"
+#include "../abi/log.h"
 
 int write(int fd, const char* data, int size);
 void print(const char* str);
@@ -30,6 +31,8 @@ int gettime(int* time_arr);
 void sleep(unsigned int ms);
 int kill(unsigned int pid, int signal);
 int get_processes(void* buffer, int max_count);
+int log_info(unsigned index, struct log_info* info);
+int log_sync(void);
 int service_ready(void);
 int service_info(unsigned index, struct service_info* info);
 int service_control(const char* name, unsigned action);

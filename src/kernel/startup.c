@@ -1,6 +1,7 @@
 #include "kernel.h"
 #include "task.h"
 #include "services.h"
+#include "log.h"
 #include "drivers/pit/pit.h"
 #include "elf.h"
 #include "net/net.h"
@@ -84,15 +85,16 @@ static int service_path(const char* args, char* path, struct service_usage* u) {
 }
 
 static void supervise(const char* path, struct service_quota* quota, int test, int quota_test) {
-    int input = fs_open("/dev/null");
-    int log = fs_open("/dev/ttyS0");
-    if (input < 0 || log < 0 || fs_dup2(input, 0) < 0 ||
-        fs_dup2(log, 1) < 0 || fs_dup2(log, 2) < 0) {
+    char name[SERVICE_NAME_SIZE];
+    size_t len = strlen(path) - 5 - 4; // validated /bin/NAME.elf
+    memcpy(name, path + 5, len);
+    name[len] = 0;
+    journal_register(quota, name);
+    for (int fd = 0; fd < 3; fd++) fs_close(fd);
+    if (fs_service_console() < 0) {
         serial_write("entire: service descriptors unavailable\n");
         finish_qemu_test(1);
     }
-    fs_close(input);
-    fs_close(log);
     unsigned delay = 250;
     for (;;) {
         uint64_t start = get_ticks64();
@@ -102,6 +104,7 @@ static void supervise(const char* path, struct service_quota* quota, int test, i
         uintptr_t saved = irq_save();
         while (quota->members) sleep_on_io(quota);
         irq_restore(saved);
+        journal_service(quota, pid, "exit status", status);
         if (quota_test) {
             uintptr_t flags = irq_save();
             int empty = !quota->usage.pages && !quota->usage.fds;
@@ -118,6 +121,7 @@ static void supervise(const char* path, struct service_quota* quota, int test, i
         char line[128];
         sprintf(line, "entire: service %s exit=%d restart_ms=%u\n", program, status, delay);
         serial_write(line);
+        journal_service(quota, 0, "restart delay_ms", delay);
         sleep(delay);
         if (delay < 16000) delay *= 2;
     }
@@ -142,7 +146,8 @@ void start_userspace(const char* cmdline) {
     int xm_suite = has_boot_option(cmdline, "xmtests");
     int network_stress = has_boot_option(cmdline, "netstress");
     int network_suite = mixed || network_stress || has_boot_option(cmdline, "nettests");
-    if (net_init() == 0) {
+    int network = net_init() == 0;
+    if (network) {
         netfs_init();
         serial_write("entire: /net mounted\n");
         if (network_suite || has_boot_option(cmdline, "nettest")) {
@@ -197,30 +202,43 @@ void start_userspace(const char* cmdline) {
     int service = service_path(cmdline, path, &quota.usage);
     int managed = has_boot_option(cmdline, "services");
     int manager_test = has_boot_option(cmdline, "servicetests");
-    if (service < 0 || (service && managed) || (manager_test && !managed)) {
+    int log_test = has_boot_option(cmdline, "logtests");
+    if (service < 0 || (service && managed) || ((manager_test || log_test) && !managed)) {
         serial_write("entire: invalid service configuration\n");
         finish_qemu_test(1);
+    }
+    // Keep deterministic block-fault fixtures free of unrelated disk writes.
+    int headless = longmode || springio || preempt || scopes || mn || springs || threads ||
+        disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
+        file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests");
+    if (managed || service || !headless) {
+        if (journal_start() < 0) serial_write("entire: persistent log unavailable\n");
+        journal_system(network ? "network online" : "network unavailable");
     }
     if (service) supervise(path, &quota,
         !strcmp(path, "/bin/healthd.elf") && has_boot_option(cmdline, "servertests"),
         !strcmp(path, "/bin/quotatests.elf") && has_boot_option(cmdline, "quotatests"));
 
     if (managed && services_start() < 0) {
+        journal_system("service manager startup failed");
+        journal_sync();
         serial_write("entire: service manager startup failed\n");
         finish_qemu_test(1);
     }
-    if (manager_test) {
+    if (manager_test || log_test) {
         int fd = fs_open("/dev/ttyS0");
         if (fd < 0 || fs_dup2(fd, 1) < 0 || fs_dup2(fd, 2) < 0) finish_qemu_test(1);
         fs_close(fd);
-        int pid = elf_load_console("/bin/servicetests.elf");
-        finish_qemu_test(pid < 0 || wait_for_task(pid));
+        const char* args = has_boot_option(cmdline, "logverify") ? "logtests verify" :
+                           has_boot_option(cmdline, "logfault") ? "logtests fault" : "";
+        int pid = log_test ? launch_process("/bin/logtests.elf", args, 1)
+                           : elf_load_console("/bin/servicetests.elf");
+        finish_qemu_test(pid < 0 || wait_for_task(pid) || journal_sync());
     }
 
     // Headless test mode: run the userland test suite with stdout/stderr
     // redirected to COM1, then report the exit status and power off.
-    if (longmode || springio || preempt || scopes || mn || springs || threads || disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
-        file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests")) {
+    if (headless) {
         serial_write(springio ? "entire: Springtrap I/O tests\n" :
                      preempt ? "entire: Springtrap preemption tests\n" :
                      scopes ? "entire: Springtrap scope tests\n" :
@@ -283,8 +301,10 @@ void start_userspace(const char* cmdline) {
             vga_print("Cannot load /bin/login.elf.\n");
             break;
         }
+        journal_system("login session started");
         serial_write("entire: login started\n");
         int status = wait_for_task(pid);
+        journal_system(status ? "login session exited with error" : "login session ended");
         // Keep a broken login program from spinning or scrolling the console.
         if (status != 0) sleep(1000);
     }

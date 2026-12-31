@@ -8,6 +8,7 @@
 #include "kernel/gfx/fb.h"
 #include "kernel/uring.h"
 #include "kernel/services.h"
+#include "kernel/log.h"
 #include "lib/lib.h"
 
 // uring workers temporarily activate the owner's address space.
@@ -266,6 +267,15 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
             return quota_cpus(current_task->quota);
+        case SYS_LOG_SYNC:
+            return current_task->euid ? -1 : journal_sync();
+        case SYS_LOG_INFO: {
+            struct log_info info;
+            if (current_task->euid || a > SERVICE_MAX + 1 || !user_buffer(b, sizeof(info), 1)) return -1;
+            int result = journal_info(a, &info);
+            if (result > 0) memcpy((void*)b, &info, sizeof(info));
+            return result;
+        }
         case SYS_SERVICE_READY:
             return services_notify();
         case SYS_SERVICE_INFO: {

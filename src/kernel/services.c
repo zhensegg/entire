@@ -1,5 +1,6 @@
 #include "service_config.h"
 #include "services.h"
+#include "log.h"
 #include "arch/x86_64/process.h"
 #include "drivers/pit/pit.h"
 #include "drivers/serial/serial.h"
@@ -41,6 +42,7 @@ static int services_admit(const struct service_quota* q) {
 int services_publish(struct service_quota* q, int pid) {
     if (q->members || !services_admit(q)) return 0;
     q->leader_pid = pid;
+    journal_service(q, pid, "started uid", q->uid);
     q->stopping = q->notified = 0;
     struct service* s = q->service;
     if (s) {
@@ -71,6 +73,7 @@ int services_notify(void) {
                                      get_ticks64() >= s->deadline))) ok = 0;
     if (ok) {
         q->notified = 1;
+        journal_service(q, q->leader_pid, "ready uid", q->uid);
         if (s) {
             s->state = SERVICE_RUNNING;
             services_changed();
@@ -100,6 +103,9 @@ int services_control(const char* name, unsigned action) {
     if (index < 0 || action > SERVICE_RESTART) return -1;
     uintptr_t flags = irq_save();
     struct service* target = &graph.units[index];
+    const char* command = action == SERVICE_START ? "start" :
+                          action == SERVICE_STOP ? "stop" : "restart";
+    journal_service(&target->quota, target->pid, command, target->attempts);
     if (action != SERVICE_START) {
         unsigned mask = target->dependents | (1u << index);
         for (; mask; mask &= mask - 1) graph.units[__builtin_ctz(mask)].recycle = 1;
@@ -123,6 +129,7 @@ int services_control(const char* name, unsigned action) {
 }
 
 static void completed(struct service* s, int status, uint64_t now) {
+    journal_service(&s->quota, s->pid, "exit status", status);
     s->pid = 0;
     s->status = status;
     if (!s->wanted || s->recycle) {
@@ -144,6 +151,7 @@ static void completed(struct service* s, int status, uint64_t now) {
     }
     unsigned delay = 250u << (s->streak < 6 ? s->streak : 6);
     if (s->streak < __UINT32_MAX__ - 1) s->streak++;
+    journal_service(&s->quota, 0, "restart delay_ms", delay);
     s->deadline = now + ticks(delay);
     s->state = SERVICE_BACKOFF;
 }
@@ -158,6 +166,7 @@ static void collect(uint64_t now) {
             int status = wait_for_task(s->pid);
             completed(s, s->timed_out ? -2 : status, now);
         } else if (s->state == SERVICE_STARTING && now >= s->deadline) {
+            journal_service(&s->quota, s->pid, "startup timeout_ms", s->timeout_ms);
             s->timed_out = 1;
             s->state = SERVICE_STOPPING;
             stop_service_group(&s->quota);
@@ -178,8 +187,10 @@ static unsigned drain(void) {
         if (s->pid) {
             s->recycle = 1;
             s->state = SERVICE_STOPPING;
-            if (!(s->dependents & active) && !s->quota.stopping)
+            if (!(s->dependents & active) && !s->quota.stopping) {
+                journal_service(&s->quota, s->pid, "stopping members", s->quota.members);
                 stop_service_group(&s->quota);
+            }
         } else if (s->recycle || s->state == SERVICE_DONE) {
             s->state = s->wanted ? SERVICE_BLOCKED : SERVICE_STOPPED;
             s->recycle = 0;
@@ -244,13 +255,16 @@ int services_start(void) {
     // transient files opened by the boot task while loading another ELF.
     struct fs_context* saved = current_task->files;
     current_task->files = &files;
-    int ok = fs_open("/dev/null") == 0 && fs_open("/dev/ttyS0") == 1 && fs_dup2(1, 2) == 2;
+    int ok = fs_service_console() == 0;
     current_task->files = saved;
     struct task* manager = ok ? allocate_task(manage, NULL, NULL) : NULL;
     if (!manager) {
         fs_close_context(&files);
         return -1;
     }
+    for (unsigned i = 0; i < graph.count; i++)
+        journal_register(&graph.units[i].quota, graph.units[i].name);
+    journal_system("service manager started");
     manager->files = &files;
     uintptr_t flags = irq_save();
     enqueue_task(manager);

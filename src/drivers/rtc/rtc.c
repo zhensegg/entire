@@ -14,7 +14,7 @@ unsigned char rtc_bcdToBin(unsigned char bcd) {
 }
 
 
-void rtc_getTime(int* hours, int* minutes, int* seconds) {
+void rtc_getTimeUTC(int* hours, int* minutes, int* seconds) {
     unsigned char h, m, s;
     
     uintptr_t flags = irq_save();
@@ -37,7 +37,10 @@ void rtc_getTime(int* hours, int* minutes, int* seconds) {
     *hours = rtc_bcdToBin(h);
     *minutes = rtc_bcdToBin(m);
     *seconds = rtc_bcdToBin(s);
-    
+}
+
+void rtc_getTime(int* hours, int* minutes, int* seconds) {
+    rtc_getTimeUTC(hours, minutes, seconds);
     // Adjust for Moscow timezone (UTC+3)
     *hours = *hours + 3;
     if (*hours >= 24) {

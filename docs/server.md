@@ -16,8 +16,11 @@ BUILD_DIR=build/managed DISK=nvme CPUS=4 ./build_macos.sh services
 make BUILD_DIR=build/managed DISK=nvme CPUS=4 services
 ```
 
-The launcher uses a disposable QEMU snapshot and forwards loopback port
-8080. The sample [manifest](../src/etc/services.conf) runs `netinfo` once,
+The launcher writes to the guest disk and forwards loopback port 8080.
+Boot the same image again to retain logs and other guest changes. Rebuilding
+the image replaces its contents. Keep a separate build directory for this mode.
+
+The sample [manifest](../src/etc/services.conf) runs `netinfo` once,
 then starts `healthd`. Use a development image with an enabled root account
 to administer the guest. The initial local password is in
 `build/managed/ext4/root-password.txt`. A locked image can run the
@@ -29,7 +32,12 @@ svc status health
 svc stop network
 svc start health
 svc restart health
+logs sync
+logs service health
 ```
+
+See [persistent logs](logging.md) for retention, failure handling and the
+difference between the guest logs and the serial console.
 
 Only root can inspect other services and change their desired state.
 Commands return once accepted. Check `svc status NAME` for the resulting
@@ -249,8 +257,8 @@ requests, idle and oversized clients, and 128 responses in batches of up
 to 24 concurrent connections. The [full regression suite](x86_64-validation.md)
 also runs this test.
 
-Service output shares COM1. There is no persistent log rotation or built-in
-TLS. The example implements only a small HTTP subset. The network
+Service output shares COM1 and is recorded in separate [rotating logs](logging.md).
+The example implements a small HTTP subset without TLS. The network
 configuration uses QEMU's fixed IPv4 settings. The scheduler has
 [preemption limits](springtrap/preemption.md#critical-sections), and the
 system-wide uring pool has 64 rings with 32 requests each. Keep this

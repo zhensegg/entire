@@ -3,6 +3,7 @@
 #include "../pit/pit.h"
 #include "../serial/serial.h"
 #include "../../kernel/task.h"
+#include "kernel/log.h"
 #include "../../lib/lib.h"
 
 enum {
@@ -112,6 +113,7 @@ static void stop_controller(void) {
     reg_write(CC, reg_read(CC) & ~CC_ENABLE);
     nvme_bus_master(&pci, 0);
     serial_write("nvme: controller offline\n");
+    journal_system("nvme: controller offline");
 }
 
 static void init_queue(struct queue* q, unsigned id, uint8_t* pages) {
@@ -154,6 +156,7 @@ static enum result complete(struct queue* q) {
         if (elapsed >= COMMAND_TICKS) {
             timeouts++;
             serial_write("nvme: device wait timed out\n");
+            journal_system("nvme: device wait timed out");
             return EXPIRED;
         }
         if (elapsed) sleep(1000u / PIT_TICKS_PER_SECOND);

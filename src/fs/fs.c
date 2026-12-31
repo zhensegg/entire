@@ -8,6 +8,7 @@
 #include "pipe.h"
 #include "kernel/net/net.h"
 #include "../kernel/task.h"
+#include "kernel/log.h"
 
 struct fs_file {
     int refcount;
@@ -18,6 +19,7 @@ struct fs_file {
     _Atomic unsigned int offset;
     struct fs_driver* driver;
     void* internal_data;
+    int log_stream; // 1 stdout, 2 stderr. Travels with dup, fork and retained SQEs.
     int mode; // 0 = read/write, 1 = read-only, 2 = write-only
 };
 
@@ -479,6 +481,17 @@ int fs_install_accepted(struct fs_file* child, uint64_t owner) {
     return fd;
 }
 
+// Set up an otherwise empty supervisor descriptor table before spawning.
+// Two distinct descriptions preserve stderr even if a service swaps 1 and 2.
+int fs_service_console(void) {
+    if (fs_open("/dev/null") != 0) return -1;
+    for (int i = 1; i <= 2; i++) {
+        if (fs_open("/dev/ttyS0") != i) return -1;
+        file_for_fd(i)->log_stream = i;
+    }
+    return 0;
+}
+
 int fs_open(const char* path) {
     return fs_open_owned(path, 0);
 }
@@ -569,6 +582,8 @@ int fs_write(int fd, const char* data, size_t size) {
     struct fs_file* file = fs_retain_file(fd);
     if (!file) return -1;
     int bytes = FS_CALL(file->driver, write_file(file, data, size, 0));
+    if (file->log_stream && bytes > 0)
+        journal_output(current_task, file->log_stream == 2, data, bytes);
     fs_release_file(file);
     return bytes;
 }
@@ -577,7 +592,10 @@ int fs_try_io(struct fs_file* file, const struct task* owner, int writing,
               char* buf, unsigned size, unsigned* progress, int stream) {
     if (!fs_file_allows(file, writing)) return -1;
     if (file->driver->poll_device) {
+        unsigned start = *progress;
         int n = file->driver->poll_device(file->path, owner, writing, buf, size, progress);
+        if (writing && file->log_stream && *progress > start)
+            journal_output(owner, file->log_stream == 2, buf + start, *progress - start);
         if (n > 0) file->offset += n;
         return n;
     }

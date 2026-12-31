@@ -4,6 +4,14 @@
 
 extern uint64_t st_current(void) __attribute__((weak));
 
+int log_info(unsigned index, struct log_info* info) {
+    return raw_syscall2(SYS_LOG_INFO, index, (uintptr_t)info);
+}
+
+int log_sync(void) {
+    return raw_syscall0(SYS_LOG_SYNC);
+}
+
 int service_ready(void) {
     return raw_syscall0(SYS_SERVICE_READY);
 }

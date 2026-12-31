@@ -4,6 +4,7 @@
 #include "../serial/serial.h"
 #include "../vga/vga.h"
 #include "../../kernel/task.h"
+#include "kernel/log.h"
 
 #define ATA_PRIMARY_ALT_STATUS 0x3F6
 #define ATA_PRIMARY_CONTROL 0x3F6
@@ -54,6 +55,7 @@ static int ata_wait(unsigned char required, unsigned char forbidden, int check_e
         if (elapsed >= ATA_TIMEOUT_TICKS) {
             consecutive_timeouts++;
             serial_write("ata: device wait timed out\n");
+            journal_system("ata: device wait timed out");
             return ATA_TIMEOUT;
         }
         // Keep ownership across the wait. Never reissue a pending write.

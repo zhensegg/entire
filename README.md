@@ -18,7 +18,7 @@ Entire boots in QEMU, mounts a [journaled Ext4](docs/ext4.md) root filesystem by
 | **Storage** | Ext2, Ext4 and FAT32 support reads and writes over [NVMe](docs/nvme.md) and ATA PIO. Ext4 journals data and metadata together, checks CRC32C and replays committed changes on boot. |
 | **Springtrap** | A [preemptive M:N scheduler](docs/springtrap/preemption.md) runs lightweight Springs on up to 32 workers. [FIFO channels](docs/springtrap/channels.md) support direct handoffs, bounded queues and `select`. [Scopes](docs/springtrap/scopes.md) coordinate cancellation and wait for every child to finish. |
 | **Asynchronous I/O** | Thread-owned `uring` queues execute requests in the background. [Springtrap](docs/springtrap/io.md) routes ordinary `read()` and `write()` calls through these queues and suspends only the calling Spring. A request retains its open file after the original descriptor is closed or reused. A dedicated disk worker streams large requests in chunks and returns one completion. |
-| **Server mode** | [Manage services](docs/server.md) with dependency ordering, readiness checks, restart policies, separate identities and [resource quotas](docs/server.md#resource-quotas). Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
+| **Server mode** | [Manage services](docs/server.md) with dependency ordering, readiness checks, restart policies, separate identities, [rotating logs](docs/logging.md) and [resource quotas](docs/server.md#resource-quotas). Springtrap accepts TCP connections through uring and applies deadlines to request scopes. |
 | **Networking** | An Intel e1000 driver and an IPv4 stack with ARP, ICMP, UDP, and TCP. User programs access sockets through `/net`. Socket lifetime follows the open-file references held by descriptors and pending I/O. |
 
 ## Boot in QEMU
@@ -80,7 +80,9 @@ file persistence between launches.
 
 For an interactive service manager, run `CPUS=4 ./build_macos.sh services`
 or `make CPUS=4 services`. Log in as root and try `svc list`,
-`svc status health` and `svc restart network`. See the
+`svc restart network`, `logs sync` and `logs service health`. The managed
+guest writes directly to the image. [System and service logs](docs/logging.md)
+survive a reboot of the same disk. See the
 [configuration guide](docs/server.md#configure-a-service-graph).
 
 For the single-service demo, use a locked image.
@@ -100,7 +102,7 @@ timed pipe read through `uring`. The small guest tests allocation failures.
 The large guest must access physical memory above 4 GiB. For one 128 MiB
 run, use `make longmode`.
 
-The headless QEMU tests use disk snapshots and report failures through their exit status.
+The headless QEMU tests use snapshots or private disk copies and report failures through their exit status.
 
 Run `./build_macos.sh audit64` or `make audit64` for the
 [x86-64 validation matrix](docs/x86_64-validation.md). It builds fresh images
@@ -127,6 +129,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh nettests` | An ICMP gateway reply, 300 open TCP sockets, TCP and UDP exchanges through `uring`, and host-side timing of a 200 ms wait. |
 | `./build_macos.sh netstress` | A 128 KiB TCP echo with packet loss and reordering, 32 simultaneous TCP streams with byte-for-byte checks, queued writes followed by close, and 256 UDP datagrams. |
 | `./build_macos.sh springio-check` | Exercises cooperative sleep, 16 concurrent ICMP clients, 128 pipes, uring deadlines, cleanup and filesystem consistency on 1–32 CPUs. |
+| `./build_macos.sh logs-check` | Tests concurrent logging, rotation and reboot on every CPU count from 1 to 32, then checks failed writes, corruption and Ext4 recovery. |
 | `./build_macos.sh services-check` | Tests the dependency manager, group teardown and restart policies on every CPU count from 1 to 32. |
 | `./build_macos.sh server-check` | Tests service quotas, restart, TCP accept, idle deadlines and concurrent HTTP requests on 1, 2, 7, 16 and 32 CPUs. |
 | `./build_macos.sh preempt-check` | Saturates every worker on 1–32 CPUs with infinite loops, then checks [resource cleanup](docs/springtrap/preemption.md#resource-ownership) on forced cancellation, context restoration, timer and I/O progress. |

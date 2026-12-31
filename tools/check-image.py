@@ -67,11 +67,12 @@ def main():
     parser.add_argument("--locked", action="store_true")
     args = parser.parse_args()
     root = directory(args.image, "/")
-    for name in (".", "home", "etc", "bin"):
+    for name in (".", "home", "etc", "bin", "var"):
         require(root, name, 0o40755)
     require(root, "root", 0o40700)
     require(root, "message.txt", 0o100644)
     require(root, "shell.elf", 0o100755)
+    require(directory(args.image, "/var"), "log", 0o40700)
     etc = directory(args.image, "/etc")
     for name in ("passwd", "groups", "services.conf"):
         require(etc, name, 0o100644)

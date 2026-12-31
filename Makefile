@@ -123,7 +123,7 @@ SHELL_ELF = $(BUILD_DIR)/shell.elf
 
 OBJCOPY ?= $(CROSS_COMPILE)objcopy
 KERNEL_C_SRCS = $(wildcard src/arch/x86_64/*.c) src/memory/heap.c src/lib/string.c \
-                $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/services.c src/kernel/service_config.c src/kernel/startup.c src/lib/stdio.c
+                $(wildcard src/fs/*.c src/fs/*/*.c src/kernel/net/*.c src/kernel/gfx/*.c src/drivers/*/*.c) src/kernel/uring.c src/kernel/log.c src/kernel/log_store.c src/kernel/services.c src/kernel/service_config.c src/kernel/startup.c src/lib/stdio.c
 KERNEL_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/src/%.o,$(KERNEL_C_SRCS))
 $(KERNEL_OBJS): override CFLAGS += -O2
 ASM_OBJ = $(BUILD_DIR)/src/arch/x86_64/boot.o $(BUILD_DIR)/src/arch/x86_64/interrupts.o
@@ -135,7 +135,7 @@ $(BUILD_DIR)/src/arch/x86_64/interrupts.o: src/arch/x86_64/interrupts.S Makefile
 
 -include $(BUILD_DIR)/src/arch/x86_64/interrupts.d
 
-USER_BIN_C_SRCS += src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
+USER_BIN_C_SRCS += src/user/logtests.c src/user/servicetests.c src/user/quotatests.c src/user/servertests.c src/user/process_tests.c src/user/preempttests.c src/user/scopetests.c src/user/springio.c src/user/mntests.c src/user/springtests.c src/user/threadtests.c src/user/stress64.c
 USER_LIB_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_LIB_SRCS))
 USER_BIN_OBJS = $(patsubst src/%.c,$(BUILD_DIR)/user/%.o,$(USER_BIN_C_SRCS)) $(BUILD_DIR)/user/user/shell.o
 USER_BIN_ELFS = $(patsubst src/%.c,$(BUILD_DIR)/bin/%.elf,$(USER_BIN_C_SRCS))
@@ -180,10 +180,23 @@ run debug: $(IMAGE)
 $(QEMU_TESTS) longmode stress64: $(IMAGE)
 	$(PYTHON) tools/qemu-test.py $@ "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
+LOG_TEST = $(BUILD_DIR)/tests/log-fault.bin
+$(LOG_TEST): tests/log-fault.c $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) -mgeneral-regs-only -O2 -c -o $@.o $<
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
+		--wrap=fs_replace_file --wrap=start_userspace --wrap=block_write_sectors -o $@.elf $(ASM_OBJ) $(KERNEL_OBJS) $@.o
+	$(OBJCOPY) -O binary $@.elf $@
+
+.PHONY: logtests logs-check
+logtests logs-check: $(IMAGE) $(LOG_TEST)
+	$(PYTHON) tools/log-test.py "$(KERNEL)" "$(IMAGE)" --fault-kernel "$(LOG_TEST)" --disk $(DISK) \
+		$(if $(filter ext4,$(FS)),--ext4) --cpus $(if $(filter logs-check,$@),$(CPU_COUNTS),$(CPUS))
+
 .PHONY: services servicetests services-check
 services: $(IMAGE)
 	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
-		-snapshot -append "disk=$(DISK) services" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
+		-append "disk=$(DISK) services" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
 
 servicetests: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
@@ -281,6 +294,8 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	$(call image_mkdir,/etc)
 	$(call image_mkdir,/root)
 	$(call image_mkdir,/home)
+	$(call image_mkdir,/var)
+	$(call image_mkdir,/var/log)
 	$(call image_write,src/etc/passwd,/etc/passwd)
 	$(call image_write,src/etc/groups,/etc/groups)
 	$(call image_write,src/etc/services.conf,/etc/services.conf)
@@ -296,11 +311,11 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 		$(call image_write,$$elf,/bin/$$(basename $$elf)); \
 		debugfs -w -R "sif /bin/$$(basename $$elf) mode 0100755" $(IMAGE); \
 	done
-	@set -e; for path in / /etc /bin /home /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/services.conf /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
+	@set -e; for path in / /etc /bin /home /var /var/log /root /shell.elf /bin/shell.elf /message.txt /etc/passwd /etc/groups /etc/services.conf /etc/shadow $$(for elf in $(USER_BIN_ELFS); do echo /bin/$$(basename $$elf); done); do \
 		debugfs -w -R "sif $$path uid 0" $(IMAGE); \
 		debugfs -w -R "sif $$path gid 0" $(IMAGE); \
 	done
-	@set -e; for path in / /etc /bin /home; do \
+	@set -e; for path in / /etc /bin /home /var; do \
 		debugfs -w -R "sif $$path mode 040755" $(IMAGE); \
 	done
 	debugfs -w -R 'sif /etc/passwd mode 0100644' $(IMAGE)
@@ -311,6 +326,7 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	debugfs -w -R 'sif /bin/su.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /bin/passwd.elf mode 0104755' $(IMAGE)
 	debugfs -w -R 'sif /root mode 040700' $(IMAGE)
+	debugfs -w -R 'sif /var/log mode 040700' $(IMAGE)
 	debugfs -w -R 'sif /message.txt mode 0100644' $(IMAGE)
 	$(PYTHON) tools/check-image.py $(IMAGE) $(SHELL_ELF) $(USER_BIN_ELFS) $(CREDENTIAL_FLAGS)
 
