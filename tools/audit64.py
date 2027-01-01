@@ -234,6 +234,17 @@ def main():
             passed += 1
             print("PASS imported Webby HTTP server, load and graceful restart", flush=True)
 
+        queue = subprocess.run(
+            [sys.executable, "tools/queue-test.py", build / "kernel.bin",
+             build / "ext4" / "entire.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if queue.returncode:
+            failures.append("durable task queue")
+        else:
+            passed += 1
+            print("PASS queue acknowledgements and recovery", flush=True)
+
         firewall = subprocess.run(
             [sys.executable, "tools/firewall-test.py", build / "kernel.bin",
              build / "ext4" / "entire-locked.img", "--disk", args.disk,

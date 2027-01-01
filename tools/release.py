@@ -15,6 +15,7 @@ FILES = {
     "entire.img": "ext4/entire-locked.img",
     "run-qemu.py": ROOT / "tools/run-qemu.py",
     "init-credentials.py": ROOT / "tools/init-credentials.py",
+    "queue_backup.py": ROOT / "tools/queue_backup.py",
     "README.md": ROOT / "docs/qemu-release.md",
     "LICENSE": ROOT / "LICENSE",
     "LICENSE-Webby": ROOT / "vendor/webby/LICENSE",

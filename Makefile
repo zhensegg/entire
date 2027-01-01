@@ -168,15 +168,15 @@ DNS_OBJS := $(BUILD_DIR)/user/lib/dns.o $(BUILD_DIR)/user/lib/dns_wire.o
 $(DNS_PROGRAMS): $(DNS_OBJS)
 $(DNS_PROGRAMS): DNS_LINK = $(DNS_OBJS)
 -include $(DNS_OBJS:.o=.d)
-WEBBY_PROGRAM := $(BUILD_DIR)/bin/user/bin/webby.elf
+WEBBY_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,webby.elf queued.elf)
 WEBBY_OBJ := $(BUILD_DIR)/user/vendor/webby.o
 WEBBY_FLAGS := -DENTIRE_WEBBY -Ivendor/webby
-$(BUILD_DIR)/user/user/bin/webby.o: override CFLAGS += $(WEBBY_FLAGS)
+$(addprefix $(BUILD_DIR)/user/user/bin/,webby.o queued.o): override CFLAGS += $(WEBBY_FLAGS)
 $(WEBBY_OBJ): vendor/webby/webby.c vendor/webby/webby.h src/lib/webby/entire.h Makefile
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(ARCH_CFLAGS) $(WEBBY_FLAGS) -mcmodel=large -O2 -MMD -MP -c -o $@ $<
-$(WEBBY_PROGRAM): $(WEBBY_OBJ)
-$(WEBBY_PROGRAM): WEBBY_LINK = $(WEBBY_OBJ)
+$(WEBBY_PROGRAMS): $(WEBBY_OBJ)
+$(WEBBY_PROGRAMS): WEBBY_LINK = $(WEBBY_OBJ)
 -include $(WEBBY_OBJ:.o=.d)
 TLS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,httpsd.elf tlsget.elf)
 $(TLS_PROGRAMS): $(BUILD_DIR)/user/libtls.a
@@ -245,13 +245,20 @@ logtests logs-check: $(IMAGE) $(LOG_TEST)
 .PHONY: services servicetests services-check
 services: $(IMAGE)
 	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
-		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080$(if $(filter 1,$(WEBBY)),$(comma)hostfwd=tcp:127.0.0.1:8081-:8081)
+		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080$(if $(filter 1,$(WEBBY)),$(comma)hostfwd=tcp:127.0.0.1:8081-:8081)$(if $(filter 1,$(QUEUE)),$(comma)hostfwd=tcp:127.0.0.1:8082-:8082)
 
 servicetests: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 services-check: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --invalid --cpus $(CPU_COUNTS)
+
+.PHONY: queue-check queue-check-image
+queue-check:
+	$(MAKE) FS=ext4 LOCK_ROOT=0 queue-check-image
+
+queue-check-image: $(IMAGE)
+	$(PYTHON) tools/queue-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 .PHONY: webby-check webby-check-image
 webby-check:
@@ -341,7 +348,7 @@ release-check: release
 	$(PYTHON) tools/check-release.py
 
 .DELETE_ON_ERROR:
-$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups src/etc/services.conf src/etc/firewall.conf tools/init-credentials.py tools/check-image.py Makefile
+$(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups src/etc/services.conf src/etc/firewall.conf src/etc/queue.empty tools/init-credentials.py tools/check-image.py Makefile
 	@rm -f $(IMAGE)
 	@mkdir -p $(dir $@)
 	umask 077; dd if=/dev/zero of=$(IMAGE) bs=1M count=64
@@ -352,6 +359,14 @@ $(IMAGE): $(KERNEL) $(SHELL_ELF) $(USER_BIN_ELFS) src/etc/passwd src/etc/groups 
 	$(call image_mkdir,/home)
 	$(call image_mkdir,/var)
 	$(call image_mkdir,/var/log)
+	$(call image_mkdir,/var/queue)
+	$(call image_write,src/etc/queue.empty,/var/queue/state)
+	@set -e; for file in /var/queue /var/queue/state; do \
+		debugfs -w -R "sif $$file uid 65531" $(IMAGE); \
+		debugfs -w -R "sif $$file gid 65531" $(IMAGE); \
+	done
+	debugfs -w -R 'sif /var/queue mode 040700' $(IMAGE)
+	debugfs -w -R 'sif /var/queue/state mode 0100600' $(IMAGE)
 	$(call image_write,src/etc/passwd,/etc/passwd)
 	$(call image_write,src/etc/groups,/etc/groups)
 	$(call image_write,src/etc/services.conf,/etc/services.conf)
