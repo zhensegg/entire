@@ -85,6 +85,10 @@ renewal, firewall rules and the static QEMU profile.
 
 ## Try a server in QEMU
 
+Entire includes a port of the [Webby HTTP server](docs/webby.md) as a
+manually started service. Run `make webby-check` to test it under QEMU
+load and during a graceful restart.
+
 For [HTTPS with TLS 1.3](docs/tls.md), run
 `BUILD_DIR=build/https LOCK_ROOT=1 CPUS=4 ./build_macos.sh https` or
 `make BUILD_DIR=build/https LOCK_ROOT=1 CPUS=4 https`. Run the printed

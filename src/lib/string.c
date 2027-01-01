@@ -179,3 +179,36 @@ void hex_to_str(unsigned int val, char* buf) {
     }
     buf[i] = '\0';
 }
+
+void* memchr(const void* ptr, int c, size_t n) {
+    const unsigned char* b = ptr;
+    for (size_t i = 0; i < n; i++) if (b[i] == (unsigned char)c) return (void*)(b + i);
+    return NULL;
+}
+
+char* strstr(const char* s, const char* pattern) {
+    size_t n = strlen(pattern);
+    if (!n) return (char*)s;
+    while (*s) {
+        if (!strncmp(s, pattern, n)) return (char*)s;
+        s++;
+    }
+    return NULL;
+}
+
+static unsigned ascii_lower(unsigned c) {
+    return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c;
+}
+
+int strncasecmp(const char* a, const char* b, size_t count) {
+    while (count--) {
+        unsigned x = ascii_lower((unsigned char)*a++);
+        unsigned y = ascii_lower((unsigned char)*b++);
+        if (x != y || !x) return (int)x - (int)y;
+    }
+    return 0;
+}
+
+int strcasecmp(const char* a, const char* b) {
+    return strncasecmp(a, b, (size_t)-1);
+}

@@ -169,6 +169,11 @@ WebbyServerInit(struct WebbyServerConfig *config, void *memory, size_t memory_si
 void
 WebbyServerUpdate(struct WebbyServer *srv);
 
+#ifdef ENTIRE_WEBBY
+/* Stop accepting, and report how many accepted connections remain. */
+int WebbyServerDrain(struct WebbyServer *srv);
+#endif
+
 /* Shutdown the server and close all sockets. */
 void
 WebbyServerShutdown(struct WebbyServer *srv);

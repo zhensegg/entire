@@ -56,6 +56,7 @@ $(error Unsupported DISK '$(DISK)'. Choose ata or nvme)
 endif
 
 QEMU_FLAGS ?=
+comma := ,
 QEMU_CPU = $(if $(filter -cpu,$(QEMU_FLAGS)),,-cpu max)
 # An explicit override also allows testing against the unmodified host QEMU.
 LOCAL_QEMU := $(CURDIR)/build-qemu-xm/bin/qemu-system-x86_64
@@ -91,7 +92,7 @@ toolchain-check:
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -e probe_start -o "$(BUILD_DIR)/toolchain/probe.elf" \
 		"$(BUILD_DIR)/toolchain/probe-asm.o" "$(BUILD_DIR)/toolchain/probe-c.o"
 
-USER_LIB_SRCS = src/lib/thread.c src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
+USER_LIB_SRCS = src/lib/format.c src/lib/thread.c src/lib/string.c src/lib/malloc.c src/lib/syscalls.c src/lib/crt0.c src/lib/crypto.c src/lib/pwd.c src/lib/grp.c src/lib/auth.c
 USER_BIN_C_SRCS = $(wildcard src/user/bin/*.c) src/user/echo_args.c src/user/hello.c
 
 FS ?= ext4
@@ -167,12 +168,22 @@ DNS_OBJS := $(BUILD_DIR)/user/lib/dns.o $(BUILD_DIR)/user/lib/dns_wire.o
 $(DNS_PROGRAMS): $(DNS_OBJS)
 $(DNS_PROGRAMS): DNS_LINK = $(DNS_OBJS)
 -include $(DNS_OBJS:.o=.d)
+WEBBY_PROGRAM := $(BUILD_DIR)/bin/user/bin/webby.elf
+WEBBY_OBJ := $(BUILD_DIR)/user/vendor/webby.o
+WEBBY_FLAGS := -DENTIRE_WEBBY -Ivendor/webby
+$(BUILD_DIR)/user/user/bin/webby.o: override CFLAGS += $(WEBBY_FLAGS)
+$(WEBBY_OBJ): vendor/webby/webby.c vendor/webby/webby.h src/lib/webby/entire.h Makefile
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(ARCH_CFLAGS) $(WEBBY_FLAGS) -mcmodel=large -O2 -MMD -MP -c -o $@ $<
+$(WEBBY_PROGRAM): $(WEBBY_OBJ)
+$(WEBBY_PROGRAM): WEBBY_LINK = $(WEBBY_OBJ)
+-include $(WEBBY_OBJ:.o=.d)
 TLS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,httpsd.elf tlsget.elf)
 $(TLS_PROGRAMS): $(BUILD_DIR)/user/libtls.a
 $(TLS_PROGRAMS): TLS_LINK = --gc-sections $(BUILD_DIR)/user/libtls.a $(shell $(CC) -print-libgcc-file-name)
 $(SHELL_ELF) $(USER_BIN_ELFS):
 	@mkdir -p $(dir $@)
-	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(DNS_LINK) $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(WEBBY_LINK) $(DNS_LINK) $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
@@ -234,13 +245,20 @@ logtests logs-check: $(IMAGE) $(LOG_TEST)
 .PHONY: services servicetests services-check
 services: $(IMAGE)
 	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
-		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080
+		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080$(if $(filter 1,$(WEBBY)),$(comma)hostfwd=tcp:127.0.0.1:8081-:8081)
 
 servicetests: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 services-check: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --invalid --cpus $(CPU_COUNTS)
+
+.PHONY: webby-check webby-check-image
+webby-check:
+	$(MAKE) FS=ext4 LOCK_ROOT=0 webby-check-image
+
+webby-check-image: $(IMAGE)
+	$(PYTHON) tools/webby-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 .PHONY: server servertests server-check
 server servertests: $(IMAGE)

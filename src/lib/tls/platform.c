@@ -14,22 +14,6 @@ _Noreturn void abort(void) {
     __builtin_unreachable();
 }
 
-void* memchr(const void* ptr, int c, size_t n) {
-    const unsigned char* b = ptr;
-    for (size_t i = 0; i < n; i++) if (b[i] == (unsigned char)c) return (void*)(b + i);
-    return NULL;
-}
-
-char* strstr(const char* s, const char* pattern) {
-    size_t n = strlen(pattern);
-    if (!n) return (char*)s;
-    while (*s) {
-        if (!strncmp(s, pattern, n)) return (char*)s;
-        s++;
-    }
-    return NULL;
-}
-
 // PSA can keep process-wide state beyond a Spring's lifetime. Pair each
 // allocation with an explicit wipe, including on a failed handshake.
 struct allocation { size_t bytes; } __attribute__((aligned(16)));

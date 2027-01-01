@@ -8,6 +8,9 @@
 #include "../abi/log.h"
 #include "../abi/firewall.h"
 #include "../abi/network.h"
+int tcp_try_accept(int fd);
+int tcp_try_read(int fd, void* buf, unsigned len);
+int tcp_try_write(int fd, const void* buf, unsigned len);
 int network_control(unsigned op, struct network_info* info);
 
 int write(int fd, const char* data, int size);

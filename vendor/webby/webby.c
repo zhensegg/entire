@@ -3,6 +3,9 @@
 
 /* Copyright (c) 2012, Andreas Fredriksson < dep at defmacro dot se > */
 
+#ifdef ENTIRE_WEBBY
+#include "lib/webby/entire.h"
+#else
 #include <string.h>
 #include <assert.h>
 #include <stdlib.h>
@@ -18,6 +21,7 @@
 #include "webby_win32.h"
 #else
 #include "webby_unix.h"
+#endif
 #endif
 
 #define WB_WEBSOCKET_VERSION "13"
@@ -86,6 +90,9 @@ struct WebbyConnectionPrv
   struct WebbyServer*       server;
   struct WebbyWsFrame       ws_frame;
   unsigned char             ws_opcode;
+#ifdef ENTIRE_WEBBY
+  uint64_t                  deadline;
+#endif
   int                       blocking_count; /* number of times blocking has been requested */
 };
 
@@ -483,6 +490,10 @@ WebbyServerInit(struct WebbyServerConfig *config, void *memory, size_t memory_si
 
   assert((size_t)(buffer - (unsigned char*) memory) <= memory_size);
 
+#ifdef ENTIRE_WEBBY
+  server->socket = wb_listen(config->listening_port);
+  if (!wb_valid_socket(server->socket)) goto error;
+#else
   server->socket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
 
   dbg(server, "Server socket = %d", (int) server->socket);
@@ -534,6 +545,8 @@ WebbyServerInit(struct WebbyServerConfig *config, void *memory, size_t memory_si
     goto error;
   }
 
+#endif
+
   dbg(server, "server initialized");
   return server;
 
@@ -558,6 +571,7 @@ void WebbyServerShutdown(struct WebbyServer *srv)
   memset(srv, 0, srv->memory_size);
 }
 
+#ifndef ENTIRE_WEBBY
 static int wb_config_incoming_socket(webby_socket_t socket)
 {
   int err;
@@ -574,6 +588,8 @@ static int wb_config_incoming_socket(webby_socket_t socket)
 
   return 0;
 }
+
+#endif
 
 static void reset_connection(struct WebbyServer *srv, struct WebbyConnectionPrv *conn)
 {
@@ -593,9 +609,11 @@ static void reset_connection(struct WebbyServer *srv, struct WebbyConnectionPrv 
 static int wb_on_incoming(struct WebbyServer *srv)
 {
   int connection_index;
+#ifndef ENTIRE_WEBBY
   char WB_ALIGN(8) client_addr[64];
-  struct WebbyConnectionPrv* connection;
   webby_socklen_t client_addr_len = sizeof client_addr;
+#endif
+  struct WebbyConnectionPrv* connection;
   webby_socket_t fd;
 
   /* Make sure we have space for a new connection */
@@ -608,6 +626,10 @@ static int wb_on_incoming(struct WebbyServer *srv)
   }
 
   /* Accept the incoming connection. */
+#ifdef ENTIRE_WEBBY
+  fd = tcp_try_accept(srv->socket);
+  if (!wb_valid_socket(fd)) return 1;
+#else
   fd = accept(srv->socket, (struct sockaddr*) &client_addr[0], &client_addr_len);
 
   if (!wb_valid_socket(fd))
@@ -617,6 +639,8 @@ static int wb_on_incoming(struct WebbyServer *srv)
       dbg(srv, "accept() failed: %d", err);
     return 1;
   }
+
+#endif
 
   connection = &srv->connections[connection_index];
 
@@ -637,6 +661,9 @@ static int wb_on_incoming(struct WebbyServer *srv)
   dbg(srv, "tagging connection %d as alive", connection_index);
   connection->flags |= WB_ALIVE;
   connection->socket = fd;
+#ifdef ENTIRE_WEBBY
+  connection->deadline = wb_now() + 4000;
+#endif
   return 0;
 }
 
@@ -763,6 +790,15 @@ static int wb_setup_request(struct WebbyServer *srv, struct WebbyConnectionPrv *
   char *buf = (char*) connection->header_buf.data;
   struct WebbyRequest *req = &connection->public_data.request;
 
+#ifdef ENTIRE_WEBBY
+  // Only horizontal tab, visible ASCII and paired CRLF are accepted in headers.
+  for (int j = 0; j < request_size; j++) {
+    unsigned char c = (unsigned char) buf[j];
+    if (c == '\r' && j + 1 < request_size && buf[j+1] == '\n') { j++; continue; }
+    if (c != '\t' && (c < 32 || c >= 127)) return 1;
+  }
+#endif
+
   /* Null-terminate the request envelope by overwriting the last CRLF with 00LF */
   buf[request_size - 2] = '\0';
 
@@ -780,6 +816,12 @@ static int wb_setup_request(struct WebbyServer *srv, struct WebbyConnectionPrv *
   if (3 != tok_count)
     return 1;
 
+#ifdef ENTIRE_WEBBY
+  if (line_count == WB_ARRAY_SIZE(lines) || tok[1][0] != '/' ||
+      strchr(tok[1], '%') || (strcmp(tok[2], "HTTP/1.1") && strcmp(tok[2], "HTTP/1.0")))
+    return 1;
+  int length_seen = 0;
+#endif
   req->method = tok[0];
   req->uri = tok[1];
   req->http_version = tok[2];
@@ -803,7 +845,21 @@ static int wb_setup_request(struct WebbyServer *srv, struct WebbyConnectionPrv *
   /* Parse headers */
   for (i = 0; i < header_count; ++i)
   {
+#ifdef ENTIRE_WEBBY
+    tok[0] = lines[i+1];
+    char* colon = strchr(tok[0], ':');
+    if (!colon || colon == tok[0]) return 1;
+    *colon = 0;
+    for (char* key = tok[0]; *key; key++) {
+      int c = tolower(*key);
+      if (!isdigit(c) && !(c >= 'a' && c <= 'z') && c != '-') return 1;
+    }
+    tok[1] = skipws(colon + 1);
+    tok_count = 2;
+    if (!strcasecmp(tok[0], "Expect") || !strcasecmp(tok[0], "Upgrade")) return 1;
+#else
     tok_count = tok_inplace(lines[i + 1], ":", tok, 2, WB_TOK_SKIPWS);
+#endif
 
     if (tok_count != 2)
     {
@@ -815,7 +871,11 @@ static int wb_setup_request(struct WebbyServer *srv, struct WebbyConnectionPrv *
 
     if (0 == strcasecmp("content-length", tok[0]))
     {
+#ifdef ENTIRE_WEBBY
+      if (length_seen++ || strcmp(tok[1], "0")) return 1;
+#else
       req->content_length = strtoul(tok[1], NULL, 10);
+#endif
       dbg(srv, "request has body; content length is %d", req->content_length);
     }
     else if (0 == strcasecmp("transfer-encoding", tok[0]))
@@ -859,9 +919,13 @@ static int wb_fill_buffer(struct WebbyServer *srv, struct WebbyBuffer *buf, webb
 
     if (err < 0)
     {
+#ifdef ENTIRE_WEBBY
+      int sock_err = err;
+      if (err == TCP_PENDING)
+#else
       int sock_err = wb_socket_error();
-
       if (wb_is_blocking_error(sock_err))
+#endif
       {
         return WB_FILL_OK;
       }
@@ -1289,7 +1353,13 @@ static void wb_update_client(struct WebbyServer *srv, struct WebbyConnectionPrv*
 void
 WebbyServerUpdate(struct WebbyServer *srv)
 {
-  int i, count, err;
+  int i, count;
+#ifdef ENTIRE_WEBBY
+  if (wb_valid_socket(srv->socket)) {
+    while (!wb_on_incoming(srv)) {}
+  }
+#else
+  int err;
   webby_socket_t max_socket;
   fd_set read_fds, write_fds, except_fds;
   struct timeval timeout;
@@ -1339,12 +1409,19 @@ WebbyServerUpdate(struct WebbyServer *srv)
     } while (0 == err);
   }
 
+#endif
+
   /* Handle incoming connection data */
   for (i = 0, count = srv->connection_count; i < count; ++i)
   {
     struct WebbyConnectionPrv *conn = &srv->connections[i];
 
+#ifdef ENTIRE_WEBBY
+    if (wb_now() >= conn->deadline) conn->flags &= ~WB_ALIVE;
+    if (conn->flags & WB_ALIVE)
+#else
     if (FD_ISSET(conn->socket, &read_fds) || FD_ISSET(conn->socket, &write_fds) || conn->flags & WB_FRESH_CONNECTION)
+#endif
     {
       dbg(srv, "reading from connection %d", i);
       wb_update_client(srv, conn);
@@ -1357,7 +1434,6 @@ WebbyServerUpdate(struct WebbyServer *srv)
     struct WebbyConnectionPrv *connection = &srv->connections[i];
     if (0 == (connection->flags & WB_ALIVE))
     {
-      int remain;
       dbg(srv, "closing connection %d (%08x)", i, connection->flags);
 
       if (connection->flags & WB_WEBSOCKET)
@@ -1365,10 +1441,14 @@ WebbyServerUpdate(struct WebbyServer *srv)
         (*srv->config.ws_closed)(&connection->public_data);
       }
 
-      remain = srv->connection_count - i - 1;
       wb_close_client(srv, connection);
-      memmove(&srv->connections[i], &srv->connections[i + 1], remain*sizeof(srv->connections[i]));
       --srv->connection_count;
+      // Preserve the removed slot's buffers for the next acceptance.
+      if (i != srv->connection_count) {
+        struct WebbyConnectionPrv inactive = *connection;
+        *connection = srv->connections[srv->connection_count];
+        srv->connections[srv->connection_count] = inactive;
+      }
     }
     else
     {
@@ -1439,6 +1519,7 @@ int WebbyPrintf(struct WebbyConnection* conn, const char* fmt, ...)
   len = vsnprintf(buffer, sizeof buffer, fmt, args);
   va_end(args);
 
+  if (len < 0 || (size_t)len >= sizeof(buffer)) return -1;
   return WebbyWrite(conn, buffer, len);
 }
 
@@ -1722,3 +1803,12 @@ void WebbyEndResponse(struct WebbyConnection *conn)
   /* Flush buffers */
   wb_push(conn_priv->server, conn_priv, "", 0);
 }
+
+#ifdef ENTIRE_WEBBY
+int WebbyServerDrain(struct WebbyServer* server)
+{
+  wb_close_socket(server->socket);
+  server->socket = WB_INVALID_SOCKET;
+  return server->connection_count;
+}
+#endif

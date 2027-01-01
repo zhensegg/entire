@@ -1,5 +1,6 @@
 #include "entire/springtrap.h"
 #include "lib/lib.h"
+#include "lib/format.h"
 #include "lib/syscall_raw.h"
 
 #define CHECK(expr) do { if (!(expr)) { \
@@ -84,6 +85,20 @@ int main(void) {
     CHECK(write(listener, "listen 8080 129", 15) < 0);
     CHECK(write(listener, "listen 8080 1x", 14) < 0);
     CHECK(write(listener, "listen 8080 64", 14) == 14);
+    CHECK(tcp_try_accept(-1) == -1 && tcp_try_accept(0) == -1);
+    CHECK(tcp_try_accept(listener) == TCP_PENDING);
+    char socket_byte;
+    CHECK(tcp_try_read(listener, &socket_byte, 1) == -1);
+    CHECK(tcp_try_write(listener, "close", 5) == -1);
+    CHECK(tcp_try_read(listener, (void*)1, 1) == -1);
+    CHECK(tcp_try_write(listener, (void*)1, 1) == -1);
+    char formatted[12];
+    CHECK(snprintf(formatted, sizeof(formatted), "%d", -__INT_MAX__-1) == 11);
+    CHECK(!strcmp(formatted, "-2147483648"));
+    CHECK(snprintf(formatted, 4, "%s-%x", "abc", 255u) == 6 && !strcmp(formatted, "abc"));
+    CHECK(snprintf(NULL, 0, "%%%c", 'x') == 2);
+    CHECK(snprintf(formatted, 1, "x") == 1 && !*formatted);
+    CHECK(strcasecmp("Content-Length", "content-length") == 0);
     int duplicate = open("/net/tcp/ctl");
     CHECK(duplicate >= 0 && write(duplicate, "listen 8080 1", 13) < 0 && !close(duplicate));
     CHECK(!st_init(ST_AUTO) && st_spawn(restart_test, NULL) && !st_run());

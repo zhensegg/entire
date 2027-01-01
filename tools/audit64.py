@@ -223,6 +223,17 @@ def main():
             passed += 1
             print("PASS log rotation and reboot", flush=True)
 
+        webby = subprocess.run(
+            [sys.executable, "tools/webby-test.py", build / "kernel.bin",
+             build / "ext4" / "entire.img", "--disk", args.disk,
+             "--cpus", str(args.cpus)], cwd=ROOT,
+        )
+        if webby.returncode:
+            failures.append("Webby HTTP port")
+        else:
+            passed += 1
+            print("PASS imported Webby HTTP server, load and graceful restart", flush=True)
+
         firewall = subprocess.run(
             [sys.executable, "tools/firewall-test.py", build / "kernel.bin",
              build / "ext4" / "entire-locked.img", "--disk", args.disk,

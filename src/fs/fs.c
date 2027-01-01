@@ -1,4 +1,5 @@
 #include "fs.h"
+#include "abi/network.h"
 #include "../lib/lib.h"
 #include "fat32/fat32.h"
 #include "ext2/ext2.h"
@@ -453,6 +454,29 @@ static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
     files->socket_fds = counts;
     files->socket_capacity = count;
     return 0;
+}
+
+int fs_tcp_try(int fd, unsigned operation, void* buffer, unsigned size) {
+    uintptr_t flags = irq_save();
+    struct fs_file* file = file_for_fd(fd);
+    int result = -1;
+    if (file && fs_tcp_socket(file)) {
+        if (operation == TCP_TRY_ACCEPT) {
+            struct fs_file* child;
+            result = fs_try_accept(file, &child);
+            if (!result) result = fs_install_accepted(child, 0);
+        } else {
+            const char* kind = strrchr(file->path, '/');
+            struct socket_binding* socket = file->internal_data;
+            if (kind && !strcmp(kind, "/data")) {
+                if (operation == TCP_TRY_WRITE) result = tcp_try_send(socket->id, buffer, size);
+                else if (operation == TCP_TRY_READ)
+                    result = tcp_rd_ready(socket->id) ? tcp_recv(socket->id, buffer, size) : TCP_PENDING;
+            }
+        }
+    }
+    irq_restore(flags);
+    return result;
 }
 
 int fs_tcp_socket(const struct fs_file* file) {

@@ -296,6 +296,11 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return futex_wake_native(a, b);
         case SYS_CPU_COUNT:
             return quota_cpus(current_task->quota);
+        case SYS_TCP_TRY:
+            if (a > __INT_MAX__ || b > TCP_TRY_WRITE) return -1;
+            if (b == TCP_TRY_ACCEPT ? c || d :
+                !d || d > 8192 || !user_buffer(c, d, b == TCP_TRY_READ)) return -1;
+            return fs_tcp_try(a, b, (void*)c, d);
         case SYS_NETWORK: {
             if (a > NET_RESOLVERS || (a != NET_STATUS && current_task->euid)) return -1;
             struct network_info info = {0};

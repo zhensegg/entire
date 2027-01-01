@@ -25,6 +25,18 @@ int pwrite(int fd, const void* buf, unsigned int size, uint64_t offset) {
     return raw_syscall4(SYS_PWRITE, fd, (uintptr_t)buf, size, offset);
 }
 
+int tcp_try_accept(int fd) {
+    return raw_syscall4(SYS_TCP_TRY, fd, TCP_TRY_ACCEPT, 0, 0);
+}
+
+int tcp_try_read(int fd, void* buf, unsigned len) {
+    return raw_syscall4(SYS_TCP_TRY, fd, TCP_TRY_READ, (uintptr_t)buf, len);
+}
+
+int tcp_try_write(int fd, const void* buf, unsigned len) {
+    return raw_syscall4(SYS_TCP_TRY, fd, TCP_TRY_WRITE, (uintptr_t)buf, len);
+}
+
 int network_control(unsigned op, struct network_info* info) {
     return raw_syscall2(SYS_NETWORK, op, (uintptr_t)info);
 }
