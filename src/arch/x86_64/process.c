@@ -220,7 +220,7 @@ static void interrupt_task(struct task* task, unsigned int signal) {
 }
 
 void stop_service_group(struct service_quota* q) {
-    q->stopping = 1;
+    q->stopping = GROUP_KILLING;
     for (struct process* p = processes; p; p = p->next)
         if (p->task && p->task->quota == q) interrupt_task(p->task, 9);
 }

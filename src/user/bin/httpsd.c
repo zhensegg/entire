@@ -34,9 +34,10 @@ static void respond(struct tls* t) {
 
 static void serve(void* arg) {
     struct tls* t = arg;
-    while (!st_cancelled()) {
+    while (!st_cancelled() && !service_stopping()) {
         int fd = st_accept(listener, 0);
         if (fd < 0) {
+            if (service_stopping()) break;
             if (fd == ST_CANCELLED || st_sleep(50)) break;
             continue;
         }
@@ -71,5 +72,5 @@ int main(int argc, char** argv) {
     if (listener < 0 || write(listener, command, sizeof(command)-1) != sizeof(command)-1 ||
         service_ready()) return 4;
     print("httpsd: ready port=8443\n");
-    return st_run() || st_shutdown();
+    return st_run() || st_shutdown() || close(listener);
 }

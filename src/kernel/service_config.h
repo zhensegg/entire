@@ -11,13 +11,13 @@ struct service {
     enum service_type type;
     enum restart_policy restart;
     unsigned requires, ancestors, dependents;
-    unsigned retries, timeout_ms;
+    unsigned retries, timeout_ms, stop_timeout_ms;
     struct service_quota quota;
 
     enum service_state state;
     int wanted, recycle, timed_out, pid, status;
     unsigned attempts, failures, streak;
-    uint64_t started, deadline;
+    uint64_t started, deadline, stop_deadline;
 };
 
 struct service_graph {

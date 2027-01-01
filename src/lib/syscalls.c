@@ -41,6 +41,10 @@ int log_sync(void) {
     return raw_syscall0(SYS_LOG_SYNC);
 }
 
+int service_stopping(void) {
+    return raw_syscall0(SYS_SERVICE_STOPPING);
+}
+
 int service_ready(void) {
     return raw_syscall0(SYS_SERVICE_READY);
 }

@@ -85,6 +85,19 @@ static int daemon(const char* role) {
         CHECK(raw_syscall1(20, raw_syscall1(20, 0) + 5 * 1024 * 1024) == (uintptr_t)-1);
         sleep(200);
     }
+    if (!strcmp(role, "leaf")) {
+        pid = fork();
+        CHECK(pid >= 0);
+        if (!pid) {
+            while (!service_stopping()) sleep(10);
+            sleep(160);
+            return 22;
+        }
+        CHECK(!service_ready());
+        while (!service_stopping()) sleep(10);
+        CHECK(service_ready() < 0 && wait(pid) == 22);
+        return 0;
+    }
     int pair[2];
     CHECK(!pipe(pair));
     pid = fork();
@@ -142,7 +155,7 @@ static void empty(const char* name, unsigned state) {
 
 int main(int argc, char** argv) {
     if (getuid()) return argc == 2 ? daemon(argv[1]) : 1;
-    CHECK(argc == 1 && service_ready() < 0);
+    CHECK(argc == 1 && service_ready() < 0 && service_stopping() < 0);
     CHECK(service_control("unknown", SERVICE_START) < 0);
     CHECK(service_control("base", 99) < 0 && service_info(0, NULL) < 0);
     struct service_info s = await("silent", SERVICE_FAILED, 1);
@@ -173,8 +186,14 @@ int main(int argc, char** argv) {
     }
     print("MANAGER_CRASH_CASCADE_OK\n");
 
-    cli("svc stop base");
+    CHECK(!service_control("base", SERVICE_STOP));
+    unsigned long stop = now();
+    s = await("leaf", SERVICE_STOPPING, 4);
+    CHECK(s.members == 2 && lookup("base").pid);
+    empty("leaf", SERVICE_BLOCKED);
+    CHECK(lookup("leaf").status == 0 && now() - stop >= 150);
     empty("base", SERVICE_STOPPED);
+    CHECK(lookup("base").status == 137);
     empty("left", SERVICE_BLOCKED);
     empty("right", SERVICE_BLOCKED);
     empty("leaf", SERVICE_BLOCKED);
@@ -186,8 +205,15 @@ int main(int argc, char** argv) {
     CHECK(lookup("left").pid == left && lookup("load").pid == independent);
     CHECK(!service_control("manual", SERVICE_START));
     await("manual", SERVICE_RUNNING, 1);
+    stop = now();
+    CHECK(!service_control("manual", SERVICE_STOP));
+    s = await("manual", SERVICE_STOPPING, 1);
+    CHECK(s.pid && s.members == 2);
+    sleep(120);
     CHECK(!service_control("manual", SERVICE_STOP));
     empty("manual", SERVICE_STOPPED);
+    CHECK(lookup("manual").status == 137 && now() - stop >= 390);
+    print("MANAGER_DRAIN_OK\n");
     CHECK(lookup("once").attempts == 1);
     print("MANAGER_CONTROL_OK\n");
 

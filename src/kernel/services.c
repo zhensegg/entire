@@ -10,6 +10,7 @@
 // One manager owns launches and reaping. All shared transitions run under
 // the scheduler lock, never held over loading an ELF from disk.
 static struct service_graph graph;
+static int manager_online;
 static struct fs_context files = { .cwd = "/", .umask = 0077 };
 
 static uint64_t ticks(unsigned ms) {
@@ -47,6 +48,7 @@ int services_publish(struct service_quota* q, int pid) {
     struct service* s = q->service;
     if (s) {
         s->pid = pid;
+        s->stop_deadline = 0;
         s->started = get_ticks64();
         s->deadline = s->started + ticks(s->timeout_ms);
         s->state = s->type == SIMPLE ? SERVICE_RUNNING : SERVICE_STARTING;
@@ -61,6 +63,14 @@ void services_exited(struct service_quota* q) {
         s->state = SERVICE_STOPPING;
         services_changed();
     }
+}
+
+int services_stopping(void) {
+    uintptr_t flags = irq_save();
+    const struct service_quota* q = current_task->quota;
+    int state = q ? q->stopping != GROUP_RUNNING : -1;
+    irq_restore(flags);
+    return state;
 }
 
 int services_notify(void) {
@@ -156,6 +166,21 @@ static void completed(struct service* s, int status, uint64_t now) {
     s->state = SERVICE_BACKOFF;
 }
 
+// Enforce deadlines even when the manager is waiting on an ELF or disk I/O.
+void services_watchdog(void) {
+    uintptr_t flags = irq_save();
+    if (!manager_online) { irq_restore(flags); return; }
+    uint64_t now = get_ticks64();
+    for (unsigned i = 0; i < graph.count; i++) {
+        struct service* s = &graph.units[i];
+        if (s->quota.stopping == GROUP_DRAINING && now >= s->stop_deadline) {
+            journal_service(&s->quota, s->pid, "stop timeout_ms", s->stop_timeout_ms);
+            stop_service_group(&s->quota);
+        }
+    }
+    irq_restore(flags);
+}
+
 static void collect(uint64_t now) {
     for (unsigned i = 0; i < graph.count; i++) {
         struct service* s = &graph.units[i];
@@ -177,7 +202,7 @@ static void collect(uint64_t now) {
 // Mark the whole affected subtree in reverse order. A requested stop waits
 // for dependents to drain before signalling their provider. A crashed
 // provider also waits for the old consumers before it can be relaunched.
-static unsigned drain(void) {
+static unsigned drain(uint64_t now) {
     unsigned active = 0;
     for (unsigned n = graph.count; n; n--) {
         unsigned i = graph.order[n - 1];
@@ -189,7 +214,8 @@ static unsigned drain(void) {
             s->state = SERVICE_STOPPING;
             if (!(s->dependents & active) && !s->quota.stopping) {
                 journal_service(&s->quota, s->pid, "stopping members", s->quota.members);
-                stop_service_group(&s->quota);
+                s->quota.stopping = GROUP_DRAINING;
+                s->stop_deadline = now + ticks(s->stop_timeout_ms);
             }
         } else if (s->recycle || s->state == SERVICE_DONE) {
             s->state = s->wanted ? SERVICE_BLOCKED : SERVICE_STOPPED;
@@ -205,7 +231,7 @@ static void manage(void* unused) {
         uintptr_t flags = irq_save();
         uint64_t now = get_ticks64(), next = 0;
         collect(now);
-        unsigned active = drain();
+        unsigned active = drain(now);
         struct service* launch = NULL;
         for (unsigned n = 0; n < graph.count; n++) {
             struct service* s = &graph.units[graph.order[n]];
@@ -267,6 +293,7 @@ int services_start(void) {
     journal_system("service manager started");
     manager->files = &files;
     uintptr_t flags = irq_save();
+    manager_online = 1;
     enqueue_task(manager);
     irq_restore(flags);
     serial_write("entire: service manager started\n");

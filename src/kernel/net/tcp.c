@@ -427,7 +427,8 @@ int tcp_listen_queue(int id, unsigned port, unsigned backlog) {
 
 static struct tcp_conn* new_child(struct tcp_conn* listener) {
     int id;
-    if (listener->queued >= listener->backlog || tcp_open_owned(&id, listener->binding.quota)) return NULL;
+    if ((listener->binding.quota && listener->binding.quota->stopping) ||
+        listener->queued >= listener->backlog || tcp_open_owned(&id, listener->binding.quota)) return NULL;
     struct tcp_conn* child = tcp_find(id);
     child->passive = 1;
     child->local_port = listener->local_port;
@@ -453,7 +454,8 @@ static void dequeue_child(struct tcp_conn* c) {
 
 int tcp_accept(int id) {
     struct tcp_conn* listener = tcp_find(id);
-    if (!listener || listener->state != TCP_LISTEN || !listener->backlog) return -1;
+    if (!listener || listener->state != TCP_LISTEN || !listener->backlog ||
+        (listener->binding.quota && listener->binding.quota->stopping)) return -1;
     for (struct tcp_conn* c = listener->pending; c; c = c->pending_next) {
         if (!tcp_can_send_data(c)) continue;
         dequeue_child(c);

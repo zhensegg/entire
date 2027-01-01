@@ -39,6 +39,7 @@ test programs. Only use those modes on disposable images.
 | [DHCPv4 and DNS](network.md) | Verify the lease lifecycle and DNS lookups on an isolated Ethernet link, check firewall lockdown and boot the guest on a different QEMU subnet. |
 | [Transport Layer Security](tls.md) | Verify both directions with independent OpenSSL peers, mTLS, certificate and key rejection, deadlines and shutdown. Run `make tls-check` for concurrent HTTPS at all 32 CPU counts. |
 | [IPv4 firewall](firewall.md) | Concurrent policy publication, access control, ingress and egress decisions, UDP rate limiting, log entries, reboot and startup in lockdown. Run `make firewall-check` for all 32 CPU counts. |
+| [Service shutdown](server.md) | Drain an active HTTP request during a dependency restart, reject fresh requests during the drain, and verify timeout escalation, dependency order and resource reclamation. |
 | [Persistent logs](logging.md) | Concurrent output, separate stdout and stderr, root-only access, checksummed rotation, and a second boot of the same image. Run `make logs-check` for the CPU matrix and fault injection. |
 | [Service manager](server.md#configure-a-service-graph) | Dependency ordering, automatic recovery, quotas, control from the login shell and HTTP after logout. |
 | [Service mode](server.md) | TCP readiness after process restart, forced cancellation, undrained completions, request deadlines and responses under concurrent load. |

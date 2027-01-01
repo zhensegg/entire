@@ -10,17 +10,17 @@ from tempfile import TemporaryDirectory
 from disk_test_image import disk_options
 
 CONFIG = """# Deliberately reverse the diamond and mix independent services.
-leaf servicetests id=65503 type=notify requires=left,right memory=8 fds=16 -- leaf
-left servicetests id=65504 type=notify requires=base memory=6 fds=14 -- left
-right servicetests id=65505 type=notify requires=base memory=6 fds=14 -- right
-base servicetests id=65506 type=notify requires=once cpu=75 memory=4 fds=12 -- base
+leaf servicetests id=65503 type=notify requires=left,right memory=8 fds=16 stop_timeout=1300 -- leaf
+left servicetests id=65504 type=notify requires=base memory=6 fds=14 stop_timeout=400 -- left
+right servicetests id=65505 type=notify requires=base memory=6 fds=14 stop_timeout=400 -- right
+base servicetests id=65506 type=notify requires=once cpu=75 memory=4 fds=12 stop_timeout=400 -- base
 once servicetests id=65507 type=oneshot -- once
-load servicetests id=65508 type=notify memory=16 fds=12 -- load
+load servicetests id=65508 type=notify memory=16 fds=12 stop_timeout=400 -- load
 silent servicetests id=65509 type=notify timeout=200 restart=never -- silent
 blocked servicetests id=65510 requires=silent -- blocked
 fail servicetests id=65511 restart=on-failure retries=2 -- fail
 bad missing id=65512 restart=never
-manual servicetests id=65513 start=manual type=notify memory=6 fds=14 -- manual
+manual servicetests id=65513 start=manual type=notify memory=6 fds=14 stop_timeout=400 -- manual
 """
 
 INVALID = (
@@ -31,6 +31,8 @@ INVALID = (
     "a hello id=0",
     "a hello id=65503 memory=4294967296",
     "a hello id=65503 fds=4 fds=5",
+    "a hello id=65503 stop_timeout=0",
+    "a hello id=65503 stop_timeout=3600001",
     "a ../hello id=65503",
     "a hello id=65503 type=oneshot restart=always",
     "a hello id=65503\0b hello id=65504",
@@ -64,7 +66,7 @@ def probe(args, image, cpus, valid):
     output = result.stdout
     if valid:
         markers = (b"MANAGER_POLICY_OK", b"MANAGER_CRASH_CASCADE_OK",
-                   b"MANAGER_CONTROL_OK", b"MANAGER_SMP_CLEANUP_OK", b"requires left")
+                   b"MANAGER_CONTROL_OK", b"MANAGER_DRAIN_OK", b"MANAGER_SMP_CLEANUP_OK", b"requires left")
         ok = (result.returncode == 33 and all(m in output for m in markers)
               and f"entire: cpus={cpus}".encode() in output.splitlines())
     else:

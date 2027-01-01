@@ -69,10 +69,10 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
                 time.sleep(0.05)
             raise RuntimeError("missing console marker " + line.decode())
 
-        def enter(command):
+        def enter(command, submit=True):
             keys = {" ": "spc", "\n": "ret", "/": "slash", ">": "shift-dot",
                     "|": "shift-backslash", "S": "shift-s"}
-            for c in command + "\n":
+            for c in command + ("\n" if submit else ""):
                 vm.stdin.write(f"sendkey {keys.get(c, c)} 20\n".encode("ascii"))
                 vm.stdin.flush()
                 time.sleep(0.055)
@@ -98,7 +98,27 @@ def console_test(build, command=None, *, reuse=False, version=None, disk="ata", 
                 wait_for(b"healthd: ready port=8080 uid=65534")
                 enter("svc status health > /dev/ttyS0")
                 wait_for(b"requires network (done)")
-                enter("svc restart network")
+                enter("svc restart network", submit=False)
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as active:
+                    active.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n")
+                    time.sleep(.15)
+                    enter("")
+                    # The partial request is already in a worker. Probe a
+                    # second connection before completing its headers.
+                    time.sleep(.20)
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as late:
+                        late.settimeout(.18)
+                        try:
+                            late.sendall(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                            if b"HTTP/1.1" in late.recv(4096):
+                                raise RuntimeError("service admitted a request while draining")
+                        except (TimeoutError, ConnectionResetError, BrokenPipeError):
+                            pass
+                    active.sendall(b"\r\n")
+                    reply = http.client.HTTPResponse(active)
+                    reply.begin()
+                    if reply.status != 200 or reply.read() != b"ok\n":
+                        raise RuntimeError("in-flight request did not drain before restart")
                 wait_for(b"healthd: ready port=8080 uid=65534", 2)
                 enter("logs sync")
                 enter("logs service health > /dev/ttyS0")

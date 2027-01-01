@@ -43,6 +43,8 @@ int fw_control(unsigned op, void* buffer, unsigned size);
 int log_info(unsigned index, struct log_info* info);
 int log_sync(void);
 int service_ready(void);
+// Returns 1 when draining, 0 while running, or -1 outside a supervised service.
+int service_stopping(void);
 int service_info(unsigned index, struct service_info* info);
 int service_control(const char* name, unsigned action);
 int get_service_usage(struct service_usage* usage);

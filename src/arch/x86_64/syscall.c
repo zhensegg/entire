@@ -324,6 +324,8 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             if (result > 0) memcpy((void*)b, &info, sizeof(info));
             return result;
         }
+        case SYS_SERVICE_STOPPING:
+            return services_stopping();
         case SYS_SERVICE_READY:
             return services_notify();
         case SYS_SERVICE_INFO: {

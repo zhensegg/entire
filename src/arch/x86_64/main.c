@@ -1,3 +1,4 @@
+#include "kernel/services.h"
 #include "kernel/kernel.h"
 #include "drivers/serial/serial.h"
 #include "task.h"
@@ -44,6 +45,7 @@ static void disk_worker(void* arg) {
 static void poll_worker(void* arg) {
     (void)arg;
     for (;;) {
+        services_watchdog();
         net_update();
         uring_poll();
         sleep(10);

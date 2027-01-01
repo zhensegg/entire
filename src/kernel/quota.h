@@ -6,6 +6,8 @@
 // Supervisor-owned for the entire boot, including restarts and deferred frees.
 // Limits are immutable after publication. All usage mutations and snapshots
 // hold the scheduler lock, including the PMM and descriptor install paths.
+enum { GROUP_RUNNING, GROUP_DRAINING, GROUP_KILLING };
+
 struct service_quota {
     struct service_usage usage;
     struct block_header* heap;

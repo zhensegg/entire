@@ -80,6 +80,7 @@ with `#` starts a comment. There is no shell expansion or quoting.
 | `start` | `auto` (default) or `manual`. A manual prerequisite blocks consumers until explicitly started or pulled in by `svc start`. |
 | `type` | `simple` (default) becomes ready at process publication. `notify` waits for the leader process to call `service_ready()` once. `oneshot` succeeds on exit code zero and stays `done` until stopped or restarted. |
 | `timeout` | Startup deadline for `notify` and `oneshot` in ms, 1–3600000, default 10000. It starts when the process is published. |
+| `stop_timeout` | Grace period in ms, 1–3600000, default 7000. It starts when the service is asked to drain, after its dependents have exited. |
 | `restart` | `always` (default), `on-failure`, or `never`. One-shot jobs default to `on-failure` and reject `always`. |
 | `retries` | Automatic retries after the first launch, 0–1000000. Omit for unlimited retries. |
 | `cpu`, `memory`, `fds` | Optional [group limits](#resource-quotas) in percent of one CPU, MiB and open descriptors. |
@@ -88,9 +89,22 @@ The manager activates providers before consumers. An explicit stop drains
 the affected graph in reverse order. A lost provider invalidates its
 transitive consumers. They restart only after the provider is ready again.
 Unrelated branches continue running. Each generation has one leader.
-Stopping sends signal 9 to the whole process tree and waits for every
-member to exit before reusing the group. Programs should stay in the
-foreground. Shutdown has no graceful notification phase.
+
+When draining starts, `service_stopping()` returns 1 for all processes and
+threads in the service. It returns 0 during normal execution and -1
+outside a supervised service. This is a cooperative notification. Call
+it at work boundaries, use bounded waits, finish active requests and
+join workers and children before returning from the leader. During
+drain the TCP stack rejects new connections and pending accepts for
+the service. Already accepted sockets stay open. The built-in
+`healthd` and `httpsd` finish active requests within their request
+deadlines. HTTPS also attempts to send its TLS close notification.
+
+If any members remain at the deadline, the watchdog records
+`stop timeout_ms` and sends signal 9 to the whole group. Repeated stop
+commands do not reset the deadline. The manager waits for every
+member before reusing the group. Startup timeouts and leader crashes
+still force cleanup immediately.
 
 Launch failure, startup timeout, nonzero exit and exit before notification
 count as failures. The previous status is shown as `-1` for a failed load

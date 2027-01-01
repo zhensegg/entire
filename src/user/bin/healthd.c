@@ -41,9 +41,10 @@ static void respond(void* context) {
 
 static void serve(void* arg) {
     (void)arg;
-    while (!st_cancelled()) {
+    while (!st_cancelled() && !service_stopping()) {
         int fd = st_accept(listener, 0);
         if (fd < 0) {
+            if (service_stopping()) break;
             if (fd == ST_CANCELLED) return;
             // Do not spin on resource exhaustion.
             if (st_sleep(100)) return;
