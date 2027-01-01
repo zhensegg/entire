@@ -59,9 +59,9 @@ static int unit(struct service_graph* g, char* line, char** refs) {
     q->service = s;
     q->cpu_base = g->count % cpu_count();
 
-    enum { ID, CPU, MEMORY, FDS, TYPE, RESTART, TIMEOUT, RETRIES, REQUIRES, START, STOP_TIMEOUT, OPTIONS };
+    enum { ID, CPU, MEMORY, FDS, TYPE, RESTART, TIMEOUT, RETRIES, REQUIRES, START, STOP_TIMEOUT, MANAGE, OPTIONS };
     static const char* keys[OPTIONS] = { "id", "cpu", "memory", "fds", "type", "restart",
-                                        "timeout", "retries", "requires", "start", "stop_timeout" };
+                                        "timeout", "retries", "requires", "start", "stop_timeout", "manage" };
     unsigned seen = 0;
     for (char* key; (key = word(&line)); ) {
         if (!strcmp(key, "--")) {
@@ -107,6 +107,10 @@ static int unit(struct service_graph* g, char* line, char** refs) {
                 break;
             case TIMEOUT:
                 if (!number(value, 1, 3600000, &s->timeout_ms)) return 0;
+                break;
+            case MANAGE:
+                if (strcmp(value, "services")) return 0;
+                s->may_manage = 1;
                 break;
             case STOP_TIMEOUT:
                 if (!number(value, 1, 3600000, &s->stop_timeout_ms)) return 0;

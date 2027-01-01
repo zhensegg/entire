@@ -89,6 +89,9 @@ Entire includes a port of the [Webby HTTP server](docs/webby.md) as a
 manually started service. Run `make webby-check` to test it under QEMU
 load and during a graceful restart.
 
+The [SSH service console](docs/ssh.md) lets a key-authenticated operator
+inspect and manage services from an OpenSSH client.
+
 The [durable task queue](docs/queue.md) exercises the server stack with
 persistent state and offline backup and restore. Run `make queue-check`
 to verify recovery in QEMU.

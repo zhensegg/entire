@@ -15,6 +15,7 @@ struct service {
     struct service_quota quota;
 
     enum service_state state;
+    int may_manage;
     int wanted, recycle, timed_out, pid, status;
     unsigned attempts, failures, streak;
     uint64_t started, deadline, stop_deadline;

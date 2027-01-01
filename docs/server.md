@@ -44,7 +44,9 @@ before changing service startup or restart settings.
 See [persistent logs](logging.md) for retention, failure handling and the
 difference between the guest logs and the serial console.
 
-Only root can inspect other services and change their desired state.
+Root and services with an explicit `manage=services` grant can inspect
+services and change their desired state. See the [SSH service console](ssh.md)
+for remote administration.
 Commands return once accepted. Check `svc status NAME` for the resulting
 state, PID, counts, dependencies and limits. Stopping `network` also stops
 `health`, which stays blocked. Starting `health` enables its prerequisite
@@ -83,6 +85,7 @@ with `#` starts a comment. There is no shell expansion or quoting.
 | `stop_timeout` | Grace period in ms, 1–3600000, default 7000. It starts when the service is asked to drain, after its dependents have exited. |
 | `restart` | `always` (default), `on-failure`, or `never`. One-shot jobs default to `on-failure` and reject `always`. |
 | `retries` | Automatic retries after the first launch, 0–1000000. Omit for unlimited retries. |
+| `manage` | Optional `services` grant to inspect and control every service. Grant only to trusted programs. |
 | `cpu`, `memory`, `fds` | Optional [group limits](#resource-quotas) in percent of one CPU, MiB and open descriptors. |
 
 The manager activates providers before consumers. An explicit stop drains

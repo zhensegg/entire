@@ -6,6 +6,7 @@
 int services_start(void);
 int services_notify(void);
 int services_stopping(void);
+int services_can_manage(void);
 void services_watchdog(void);
 int services_info(unsigned index, struct service_info* info);
 int services_control(const char* name, unsigned action);

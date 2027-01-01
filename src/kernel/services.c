@@ -65,6 +65,12 @@ void services_exited(struct service_quota* q) {
     }
 }
 
+int services_can_manage(void) {
+    if (!current_task->euid) return 1;
+    const struct service_quota* q = current_task->quota;
+    return q && q->service && q->service->may_manage && current_task->euid == q->uid;
+}
+
 int services_stopping(void) {
     uintptr_t flags = irq_save();
     const struct service_quota* q = current_task->quota;

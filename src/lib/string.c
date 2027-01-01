@@ -212,3 +212,13 @@ int strncasecmp(const char* a, const char* b, size_t count) {
 int strcasecmp(const char* a, const char* b) {
     return strncasecmp(a, b, (size_t)-1);
 }
+
+char* strtok_r(char* text, const char* delimiters, char** cursor) {
+    char* start = text ? text : *cursor;
+    while (*start && strchr(delimiters, *start)) start++;
+    char* end = start;
+    while (*end && !strchr(delimiters, *end)) end++;
+    if (*end) *end++ = 0;
+    *cursor = end;
+    return *start ? start : NULL;
+}

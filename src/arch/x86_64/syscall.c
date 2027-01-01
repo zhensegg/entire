@@ -335,13 +335,13 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
             return services_notify();
         case SYS_SERVICE_INFO: {
             struct service_info info;
-            if (current_task->euid || a > SERVICE_MAX || !user_buffer(b, sizeof(info), 1)) return -1;
+            if (!services_can_manage() || a > SERVICE_MAX || !user_buffer(b, sizeof(info), 1)) return -1;
             int result = services_info(a, &info);
             if (result > 0) memcpy((void*)b, &info, sizeof(info));
             return result;
         }
         case SYS_SERVICE_CONTROL:
-            if (current_task->euid || b > SERVICE_RESTART ||
+            if (!services_can_manage() || b > SERVICE_RESTART ||
                 !copy_string(path, SERVICE_NAME_SIZE, a)) return -1;
             return services_control(path, b);
         case SYS_SERVICE_USAGE: {

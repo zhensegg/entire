@@ -181,9 +181,11 @@ $(WEBBY_PROGRAMS): WEBBY_LINK = $(WEBBY_OBJ)
 TLS_PROGRAMS := $(addprefix $(BUILD_DIR)/bin/user/bin/,httpsd.elf tlsget.elf)
 $(TLS_PROGRAMS): $(BUILD_DIR)/user/libtls.a
 $(TLS_PROGRAMS): TLS_LINK = --gc-sections $(BUILD_DIR)/user/libtls.a $(shell $(CC) -print-libgcc-file-name)
+include src/lib/ssh/build.mk
+
 $(SHELL_ELF) $(USER_BIN_ELFS):
 	@mkdir -p $(dir $@)
-	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(WEBBY_LINK) $(DNS_LINK) $(TLS_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
+	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/user.ld -o $@ $< $(WEBBY_LINK) $(DNS_LINK) $(TLS_LINK) $(SSH_LINK) $(USER_LIB_OBJS) $(SPRING_LIB)
 
 $(KERNEL_ELF): $(ASM_OBJ) $(KERNEL_OBJS) src/arch/x86_64/link.ld
 	$(LD) -m $(ELF_EMULATION) -z noexecstack -T src/arch/x86_64/link.ld \
@@ -245,13 +247,22 @@ logtests logs-check: $(IMAGE) $(LOG_TEST)
 .PHONY: services servicetests services-check
 services: $(IMAGE)
 	"$(ENTIRE_QEMU)" $(QEMU_FLAGS) $(QEMU_CPU) -smp $(CPUS) -no-reboot -serial stdio -monitor none -kernel $(KERNEL) $(QEMU_DISK) \
-		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080$(if $(filter 1,$(WEBBY)),$(comma)hostfwd=tcp:127.0.0.1:8081-:8081)$(if $(filter 1,$(QUEUE)),$(comma)hostfwd=tcp:127.0.0.1:8082-:8082)
+		-append "disk=$(DISK) services$(if $(filter 1,$(DHCP)), ip=dhcp)" -device e1000,netdev=u0 -netdev user,id=u0,restrict=on,hostfwd=tcp:127.0.0.1:8080-:8080$(if $(filter 1,$(WEBBY)),$(comma)hostfwd=tcp:127.0.0.1:8081-:8081)$(if $(filter 1,$(QUEUE)),$(comma)hostfwd=tcp:127.0.0.1:8082-:8082)$(if $(filter 1,$(SSH)),$(comma)hostfwd=tcp:127.0.0.1:8022-:8022)
 
 servicetests: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
 services-check: $(IMAGE)
 	$(PYTHON) tools/service-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --invalid --cpus $(CPU_COUNTS)
+
+SSH_TEST_CPUS ?= $(CPU_COUNTS)
+
+.PHONY: ssh-check ssh-check-image
+ssh-check:
+	$(MAKE) FS=ext4 LOCK_ROOT=1 ssh-check-image
+
+ssh-check-image: $(IMAGE)
+	$(PYTHON) tools/ssh-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(SSH_TEST_CPUS)
 
 .PHONY: queue-check queue-check-image
 queue-check:

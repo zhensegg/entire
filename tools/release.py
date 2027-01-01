@@ -18,6 +18,8 @@ FILES = {
     "queue_backup.py": ROOT / "tools/queue_backup.py",
     "README.md": ROOT / "docs/qemu-release.md",
     "LICENSE": ROOT / "LICENSE",
+    "LICENSING-wolfSSH": ROOT / "vendor/wolfssh/LICENSING",
+    "LICENSE-wolfSSL": ROOT / "vendor/wolfssl/COPYING",
     "LICENSE-Webby": ROOT / "vendor/webby/LICENSE",
     "LICENSE-MbedTLS": ROOT / "vendor/mbedtls/LICENSE",
     "LICENSE-TF-PSA-Crypto": ROOT / "vendor/mbedtls/tf-psa-crypto/LICENSE",
