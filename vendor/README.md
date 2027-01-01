@@ -26,3 +26,17 @@ files and the [BSD license](webby/LICENSE) entered this tree in commit
 `a8b604e`. Subsequent changes adapt the socket backend, bound the HTTP
 profile, preserve per-connection buffers on slot reuse and make response
 formatting reject length overflow. See [the Entire integration](../docs/webby.md).
+
+## wolfSSH and wolfSSL
+
+The SSH service builds offline with unmodified headers, selected sources and
+licensing notices from the following release archives:
+
+| Source | Archive SHA-256 |
+| --- | --- |
+| [wolfSSH v1.7.0-stable](https://codeload.github.com/wolfSSL/wolfssh/tar.gz/refs/tags/v1.7.0-stable) | `486ebf06cd142792c9251b9f7acef61c7009edfb6551288c2e43cb3573c8b5a2` |
+| [wolfSSL v5.9.6-stable](https://codeload.github.com/wolfSSL/wolfssl/tar.gz/refs/tags/v5.9.6-stable) | `e22c032dd03c637f27907b56284d5f17cd3d811ec149fe25cefc6909179a56a2` |
+
+See the [wolfSSH licensing notice](wolfssh/LICENSING) and the
+[wolfSSL license](wolfssl/COPYING). Entire's platform port and build settings
+are in `src/lib/ssh`. Rerun `make ssh-check` when upgrading either dependency.
