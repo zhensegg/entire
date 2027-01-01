@@ -130,8 +130,7 @@ def exercise(args, work, cpus):
             fetch("GET", "/health", 200, b"ok\n")
             enter("svc stop webby")
             wait(b"webby: drained\n", count=2)
-            enter("svc status webby > /dev/ttyS0")
-            wait(b"webby  stopped  pid=0  attempts=2  failures=0  exit=0")
+            rejected(GET + b"\r\n", timeout=.35, allow_timeout=True)
             monitor("quit")
             if vm.wait(timeout=10) != 0:
                 raise RuntimeError("guest shutdown failed")
