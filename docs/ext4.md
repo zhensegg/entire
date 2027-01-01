@@ -46,12 +46,44 @@ mke2fs -t ext4 -b 4096 -I 256 \
 * The driver rejects unsupported feature flags at mount. Common default
   Linux formats enable features outside this profile, including `64bit`,
   `metadata_csum`, `flex_bg` and indexed directories. External journals,
-  unwritten extents, extended attributes, symbolic links,
-  hard-link creation and Linux orphan processing are outside the profile.
+  unwritten extents, extended attributes, symbolic links
+  and hard-link creation are outside the profile. The driver supports the
+  legacy orphan list for its own unlinked regular files.
   Unsupported inode layouts fail on access. Use trusted images.
-* As elsewhere in Entire, disk descriptors resolve paths on I/O. Unlink
-  does not preserve a private open inode. The VFS has no rename or fsync
-  API. Directory listings use the existing placeholder timestamp.
+* Each open Ext4 regular file is bound to an inode. Replacement by rename
+  and unlink leave open descriptions usable until their last reference is
+  closed. This includes inherited descriptors and in-flight uring I/O.
+  Directory listings use the existing placeholder timestamp.
+
+## Namespace and positional I/O
+
+`rename(old, new)` moves a file or directory within one Ext4 mount in one
+journal transaction. It can replace a regular file or an empty directory
+of the same kind. The transaction covers both directory entries, parent
+link counts, a moved directory's `..` entry, and any displaced inode.
+Directory moves into their own subtree are rejected. Entire keeps current
+working directories as paths and rejects moves or removals of directories
+in use as a current working directory or its ancestor. Use `mv SOURCE
+DESTINATION` in the shell to invoke rename directly.
+
+Unlink or replacement of a still-open regular file drops the last
+directory reference and links its inode into the on-disk orphan list in
+the same transaction. The final close queues reclamation in the disk
+worker. Mount replays a pending transaction, then reclaims leftover
+orphans. Both transactions can be interrupted and replayed.
+
+`pread` and `pwrite` use a byte offset without updating the position shared
+by `read`, `write`, `dup2` and `fork`. They work on regular disk files in
+Ext4, Ext2 and FAT32, with a file size limit of 2 GiB minus one byte. These calls
+are synchronous. Atomic rename and open-after-unlink semantics are
+available on Ext4. Ext2 and FAT32 retain path-based descriptors.
+
+`fsync(fd)` is a synchronous barrier on a regular disk file. Disk writes
+already include a hardware persistence barrier, and Ext4 also waits for
+the journal checkpoint. `fsync` reports an outstanding write failure on
+the open description and refuses an offline Ext4 mount. Collect pending
+uring write completions before syncing. Directory operations on Ext4
+are durable when the operation succeeds.
 
 ## Durability contract
 
@@ -98,7 +130,7 @@ behavior during a torn sector write or a lost cache flush.
 
 | Operation | Atomic unit |
 | --- | --- |
-| Create, mkdir, unlink, remove empty directory, chmod, chown | One transaction per operation |
+| Create, mkdir, unlink, rename, remove empty directory, chmod, chown | One transaction per operation |
 | Conditional root-only file replacement | One transaction for old and new sizes up to 64 KiB |
 | Ordinary write | Up to 224 data blocks per batch (896 KiB at 4 KiB). The remaining 32 slots cover metadata and alignment. Earlier batches can survive a later error. |
 | Large uring write | The worker issues 32 KiB chunks. A recovered file can contain a committed prefix. |

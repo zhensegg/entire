@@ -5,6 +5,7 @@
 #include "arch/x86_64/process.h"
 #include "../lib/lib.h"
 #include "../fs/fs.h"
+#include "../fs/ext4/ext4.h"
 #include "../drivers/pit/pit.h"
 
 // The poll task handles nonblocking devices. A dedicated worker runs disk
@@ -347,6 +348,7 @@ static struct uring_req* next_disk_request(void) {
 
 void uring_disk_worker(void) {
     for (;;) {
+        ext4_reap_closed();
         unsigned int flags = irq_save();
         struct uring_req* req = next_disk_request();
         if (!req) {

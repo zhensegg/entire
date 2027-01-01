@@ -1,4 +1,3 @@
-#include "lib/syscall_raw.h"
 #include "../../lib/lib.h"
 
 static char payload[3 * 1024 * 1024 + 19];
@@ -69,23 +68,20 @@ static int background_file(int ring, const char* path, unsigned int length) {
 
 // Exercise offsets on both sides of sector, page, worker buffer and Ext2
 // block-map boundaries. A duplicated file shares its offset across fork.
-static int seek_to(int fd, unsigned int offset) {
-    return raw_syscall2(9, fd, offset);
-}
-
 static int boundary_io(const char* path) {
     static const unsigned int boundaries[] = {512, 1024, 4096, 12 * 1024, 32768, 268 * 1024};
     const unsigned int end = 268 * 1024 + 8;
     if (create_file(path)) return 1;
     int fd = open(path);
-    if (fd < 0 || write(fd, payload, end) != (int)end) return 2;
+    if (fd < 0 || write(fd, payload, end) != (int)end || seek(fd, 0)) return 2;
     for (unsigned int i = 0; i < sizeof(boundaries) / sizeof(*boundaries); i++) {
         unsigned int offset = boundaries[i] - 1;
         payload[offset] ^= 0x55;
         payload[offset + 1] ^= 0x33;
-        if (seek_to(fd, offset) || write(fd, payload + offset, 2) != 2) return 3;
+        if (pwrite(fd, payload + offset, 2, offset) != 2 ||
+            pread(fd, received, 2, offset) != 2 || memcmp(received, payload + offset, 2)) return 3;
     }
-    if (seek_to(fd, 0) || dup2(fd, 97) != 97) return 4;
+    if (fsync(fd) || dup2(fd, 97) != 97) return 4;
     int pid = fork();
     if (!pid) exit(read(97, received, 513) == 513 && !memcmp(received, payload, 513) ? 0 : 1);
     if (pid < 0 || wait(pid) || close(97)) return 5;

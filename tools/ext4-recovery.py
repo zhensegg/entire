@@ -107,6 +107,63 @@ def geometry_tests(args, work):
     print("EXT4_TREE_SPLIT_OK", flush=True)
 
 
+def namespace_recovery(args, work, base):
+    fixture, disk = work / "namespace.img", work / "namespace-test.img"
+    shutil.copyfile(base, fixture)
+    seed = work / "victim"
+    seed.write_bytes(b"Victim\n")
+    command("debugfs", "-w", "-R", f"write {seed} /victim", fixture)
+
+    def contents(path, expected):
+        target = work / "namespace.dump"
+        target.unlink(missing_ok=True)
+        output = command("debugfs", "-R", f"dump {path} {target}", disk)
+        if expected is None:
+            require(not target.exists() and "File not found" in output, f"{path} still present")
+        else:
+            require(target.exists() and target.read_bytes() == expected, f"wrong data at {path}")
+
+    for mode in ("rename", "orphan"):
+        shutil.copyfile(fixture, disk)
+        trace = boot(args, disk, mode)
+        commit, writes = map(int, re.search(r"COMMIT=(\d+) WRITES=(\d+)", trace).groups())
+        require(0 < commit < writes, trace)
+        for point in range(1, writes + 1):
+            shutil.copyfile(fixture, disk)
+            boot(args, disk, f"{mode} cut={point}", 37, "EXT4_POWER_CUT")
+            boot(args, disk, "mount")
+            command("e2fsck", "-fn", disk)
+            contents("/neighbor.bin", NEIGHBOR)
+            contents("/journal.bin", OLD if point < commit else None)
+            contents("/victim", OLD if mode == "rename" and point >= commit else seed.read_bytes())
+        print(f"VFS_{mode.upper()}_RECOVERY_OK cuts={writes}", flush=True)
+
+    # A clean journal can still have unlinked inodes after VM loss.
+    shutil.copyfile(fixture, disk)
+    boot(args, disk, "orphan_pair")
+    pending = work / "orphans-pending.img"
+    shutil.copyfile(disk, pending)
+    trace = boot(args, disk, "mount")
+    commit, writes = map(int, re.search(r"COMMIT=(\d+) WRITES=(\d+)", trace).groups())
+    require(0 < commit < writes, trace)
+    for point in (1, commit - 1, commit, commit + 2, writes):
+        shutil.copyfile(pending, disk)
+        boot(args, disk, f"mount cut={point}", 37, "EXT4_POWER_CUT")
+        boot(args, disk, "mount")
+        command("e2fsck", "-fn", disk)
+        contents("/journal.bin", None)
+        contents("/victim", None)
+        contents("/neighbor.bin", NEIGHBOR)
+
+    shutil.copyfile(fixture, disk)
+    boot(args, disk, "orphan_order")
+    command("e2fsck", "-fn", disk)
+    contents("/journal.bin", None)
+    contents("/victim", None)
+    contents("/neighbor.bin", NEIGHBOR)
+    print("VFS_ORPHAN_CHAIN_OK", flush=True)
+
+
 def exercise(args, work):
     base = work / "base.img"
     disk = work / "disk.img"
@@ -266,6 +323,7 @@ def exercise(args, work):
     boot(args, disk, "full")
     check(disk, OLD + b"z")
     print("EXT4_ENOSPC_ROLLBACK_OK", flush=True)
+    namespace_recovery(args, work, base)
     geometry_tests(args, work)
 
 

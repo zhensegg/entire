@@ -224,6 +224,16 @@ static int publish(void) {
     return checkpoint();
 }
 
+int jbd_sync(void) {
+    if (offline) return -1;
+    if (pending_marker) {
+        if (mark_recovery(0) < 0) return -1;
+        pending_marker = 0;
+    }
+    // A successful checkpoint includes all persistence barriers.
+    return 0;
+}
+
 int jbd_finish(int result) {
     if (result >= 0 && count && publish() < 0) {
         // A timed-out command may still complete. Never overwrite evidence

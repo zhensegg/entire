@@ -20,6 +20,7 @@ struct fs_file {
     struct fs_driver* driver;
     void* internal_data;
     int log_stream; // 1 stdout, 2 stderr. Travels with dup, fork and retained SQEs.
+    int write_error; // Disk lock; consumed by fsync on this open description.
     int mode; // 0 = read/write, 1 = read-only, 2 = write-only
 };
 
@@ -147,6 +148,7 @@ static struct fs_file* take_fd(struct fs_context* files, int fd) {
 }
 
 static struct mount_point mount_points[MAX_MOUNT_POINTS];
+static struct fs_context* cwd_contexts;
 
 static struct fs_driver fat32_fs_driver;
 extern struct fs_driver netfs_fs_driver;
@@ -228,7 +230,7 @@ int fs_mount(const char* prefix, struct fs_driver* driver) {
     return -1;
 }
 
-struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path) {
+static const struct mount_point* find_mount(const char* path, const char** out_relative_path) {
     int best_match = -1;
     int best_match_len = -1;
     
@@ -251,12 +253,17 @@ struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path
             *out_relative_path = path + best_match_len;
             if (**out_relative_path == '/') (*out_relative_path)++;
         }
-        return mount_points[best_match].driver;
+        return &mount_points[best_match];
     }
     
     return NULL;
 }
 
+
+struct fs_driver* fs_get_driver(const char* path, const char** out_relative_path) {
+    const struct mount_point* mount = find_mount(path, out_relative_path);
+    return mount ? mount->driver : NULL;
+}
 
 static int fat_open(const char* path) {
     if (fat32_get_file_size(path) >= 0) return 0;
@@ -364,7 +371,7 @@ fail:
 // Resolves a path against the current working directory.
 // Returns 0 on success, -1 if the path is malformed or too long.
 // The output buffer must hold at least FS_PATH_MAX bytes.
-int fs_resolve_path(const char* input_path, char* absolute_path) {
+static int resolve_from(const char* input_path, char* absolute_path, const char* cwd) {
     char temp[FS_PATH_MAX];
     int t_idx;
 
@@ -373,7 +380,8 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     if (input_path[0] == '/') {
         strcpy(absolute_path, input_path);
     } else {
-        fs_copy_cwd(absolute_path);
+        if (cwd) strcpy(absolute_path, cwd);
+        else fs_copy_cwd(absolute_path);
         size_t cwd_len = strlen(absolute_path);
         if (cwd_len + 1 + strlen(input_path) >= FS_PATH_MAX) return -1;
         if (cwd_len > 0 && absolute_path[cwd_len - 1] != '/') {
@@ -426,6 +434,10 @@ int fs_resolve_path(const char* input_path, char* absolute_path) {
     
     strcpy(absolute_path, temp);
     return 0;
+}
+
+int fs_resolve_path(const char* input_path, char* absolute_path) {
+    return resolve_from(input_path, absolute_path, NULL);
 }
 
 static int reserve_socket_fds(struct fs_context* files, unsigned int needed) {
@@ -504,19 +516,19 @@ int fs_open_owned(const char* path, uint64_t owner) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
     
-    int open_err = driver->open ? FS_CALL(driver, driver->open(rel_path)) : 0;
-    if (open_err < 0) return open_err;
-    
     struct fs_file* file = kmalloc_owned(sizeof(*file), current_task->quota);
     if (!file) return -1;
     *file = (struct fs_file){ .refcount = 1, .driver = driver };
     strcpy(file->path, rel_path);
+    int open_err = FS_CALL(driver, driver->open_inode ? driver->open_inode(rel_path, &file->internal_data) :
+                                    driver->open ? driver->open(rel_path) : 0);
+    if (open_err < 0) { kfree(file); return open_err; }
 
     unsigned int irq_flags = irq_save();
     int fd = lowest_free_fd(current_task->files);
     if (install_fd(current_task->files, fd, file, owner) < 0) {
+        put_file(file);
         irq_restore(irq_flags);
-        kfree(file);
         return -1;
     }
     if (driver->bind_file) {
@@ -544,15 +556,27 @@ int fs_file_allows(const struct fs_file* file, int writing) {
     return file && file->mode != (writing ? 1 : 2);
 }
 
+static int read_at(struct fs_file* file, char* buf, size_t size, unsigned offset) {
+    if (!fs_file_allows(file, 0)) return -1;
+    if (file->driver->read_at) return file->driver->read_at(file->internal_data, buf, size, offset);
+    return file->driver->read ? file->driver->read(file->path, buf, size, offset) : -1;
+}
+
+static int write_at(struct fs_file* file, const char* buf, size_t size, unsigned offset) {
+    if (!fs_file_allows(file, 1)) return -1;
+    int n = file->driver->write_at ? file->driver->write_at(file->internal_data, buf, size, offset) :
+            file->driver->write ? file->driver->write(file->path, buf, size, offset) : -1;
+    if (is_disk_fs(file->driver) && size && (n < 0 || (size_t)n < size)) file->write_error = 1;
+    return n;
+}
+
 static int read_file(struct fs_file* file, char* buf, size_t size, int try_only) {
     if (!fs_file_allows(file, 0)) return -1;
     if (file->driver->read_state)
         return file->driver->read_state(file->internal_data, buf, size, !try_only);
-    if (try_only ? !file->driver->try_read : !file->driver->read) return -1;
-
     int bytes = try_only
-        ? file->driver->try_read(file->path, buf, size, file->offset)
-        : file->driver->read(file->path, buf, size, file->offset);
+        ? (file->driver->try_read ? file->driver->try_read(file->path, buf, size, file->offset) : -1)
+        : read_at(file, buf, size, file->offset);
     if (bytes > 0) file->offset += bytes;
     return bytes;
 }
@@ -561,11 +585,9 @@ static int write_file(struct fs_file* file, const char* data, size_t size, int t
     if (!fs_file_allows(file, 1)) return -1;
     if (file->driver->write_state)
         return file->driver->write_state(file->internal_data, data, size, !try_only, NULL);
-    if (try_only ? !file->driver->try_write : !file->driver->write) return -1;
-
     int bytes = try_only
-        ? file->driver->try_write(file->path, data, size, file->offset)
-        : file->driver->write(file->path, data, size, file->offset);
+        ? (file->driver->try_write ? file->driver->try_write(file->path, data, size, file->offset) : -1)
+        : write_at(file, data, size, file->offset);
     if (bytes > 0) file->offset += bytes;
     return bytes;
 }
@@ -616,6 +638,46 @@ int fs_disk_read_file(struct fs_file* file, char* buf, size_t size) {
 
 int fs_disk_write_file(struct fs_file* file, const char* buf, size_t size) {
     return FS_CALL(file->driver, write_file(file, buf, size, 0));
+}
+
+static int positional(int fd, char* buf, size_t size, unsigned offset, int writing) {
+    if (offset > __INT_MAX__ || size > __INT_MAX__ - offset) return -1;
+    struct fs_file* file = fs_retain_file(fd);
+    if (!file) return -1;
+    int result = -1;
+    if (is_disk_fs(file->driver)) {
+        fs_lock_disk();
+        result = writing ? write_at(file, buf, size, offset) : read_at(file, buf, size, offset);
+        fs_unlock_disk();
+    }
+    fs_release_file(file);
+    return result;
+}
+
+int fs_pread(int fd, char* buf, size_t size, unsigned offset) {
+    return positional(fd, buf, size, offset, 0);
+}
+
+int fs_pwrite(int fd, const char* buf, size_t size, unsigned offset) {
+    return positional(fd, (char*)buf, size, offset, 1);
+}
+
+int fs_sync(int fd) {
+    struct fs_file* file = fs_retain_file(fd);
+    if (!file) return -1;
+    int result = -1;
+    if (is_disk_fs(file->driver)) {
+        fs_lock_disk();
+        // Successful writes already include the device persistence barrier.
+        result = file->driver->sync ? file->driver->sync() : 0;
+        if (!result && file->write_error) {
+            file->write_error = 0;
+            result = -1;
+        }
+        fs_unlock_disk();
+    }
+    fs_release_file(file);
+    return result;
 }
 
 int fs_seek(int fd, unsigned int offset) {
@@ -686,13 +748,18 @@ int fs_init_context(struct fs_context* files, const struct fs_context* parent,
     files->fd_root = NULL;
     files->socket_fds = NULL;
     files->socket_capacity = 0;
+    uintptr_t saved = irq_save();
+    strcpy(files->cwd, parent ? parent->cwd : "/");
+    files->cwd_next = cwd_contexts;
+    cwd_contexts = files;
+    irq_restore(saved);
     if (!parent || !parent->fd_root) return 0;
     // Only single-threaded callers can clone the table. Reserve the entire
     // inherited set atomically, then allow preemption during the tree copy.
     uintptr_t flags = irq_save();
     int reserved = quota_take_fds(quota, parent->fd_count);
     irq_restore(flags);
-    if (!reserved) return -1;
+    if (!reserved) { fs_close_context(files); return -1; }
     files->fd_count = parent->fd_count;
     files->fd_root = copy_fd_tree(parent->fd_root, FD_ROOT_SHIFT, quota);
     if (!files->fd_root || reserve_socket_fds(files, parent->socket_capacity) < 0) {
@@ -706,6 +773,10 @@ int fs_init_context(struct fs_context* files, const struct fs_context* parent,
 
 void fs_close_context(struct fs_context* files) {
     unsigned int flags = irq_save();
+    struct fs_context** link = &cwd_contexts;
+    while (*link && *link != files) link = &(*link)->cwd_next;
+    if (*link) *link = files->cwd_next;
+    files->cwd_next = NULL;
     if (files->quota) files->quota->usage.fds -= files->fd_count;
     files->fd_count = 0;
     struct fd_node* root = files->fd_root;
@@ -842,13 +913,70 @@ int fs_create_dir(const char* path) {
     return FS_CALL(driver, driver->create_dir(rel_path));
 }
 
+// CWDs still store paths. Refuse to detach their directory or an ancestor.
+static int cwd_busy(const char* path) {
+    unsigned len = strlen(path);
+    uintptr_t saved = irq_save();
+    int busy = 0;
+    for (struct fs_context* c = cwd_contexts; c; c = c->cwd_next) {
+        if (!strncmp(c->cwd, path, len) && (!c->cwd[len] || c->cwd[len] == '/')) {
+            busy = 1;
+            break;
+        }
+    }
+    irq_restore(saved);
+    return busy;
+}
+
+static int final_name(const char* path) {
+    unsigned end = strlen(path);
+    while (end && path[end-1] == '/') end--;
+    unsigned start = end;
+    while (start && path[start-1] != '/') start--;
+    unsigned len = end - start;
+    return len && !(len == 1 && path[start] == '.') &&
+           !(len == 2 && path[start] == '.' && path[start+1] == '.');
+}
+
+int fs_rename(const char* old_path, const char* new_path) {
+    if (!final_name(old_path) || !final_name(new_path)) return -1;
+    char old_absolute[FS_PATH_MAX], new_absolute[FS_PATH_MAX], cwd[FS_PATH_MAX];
+    const char *old_relative, *new_relative;
+    fs_lock_disk();
+    int result = -1;
+    fs_copy_cwd(cwd);
+    if (resolve_from(old_path, old_absolute, cwd) < 0 || resolve_from(new_path, new_absolute, cwd) < 0)
+        goto done;
+    const struct mount_point* mount = find_mount(old_absolute, &old_relative);
+    if (!mount || !mount->driver->rename || !*old_relative ||
+        mount != find_mount(new_absolute, &new_relative) || !*new_relative) goto done;
+    struct fs_driver* driver = mount->driver;
+    size_t old_len = strlen(old_absolute), new_len = strlen(new_absolute);
+    for (unsigned i = 0; i < MAX_MOUNT_POINTS; i++) {
+        const struct mount_point* child = &mount_points[i];
+        if (child->used &&
+            ((!strncmp(child->prefix, old_absolute, old_len) && child->prefix[old_len] == '/') ||
+             (!strncmp(child->prefix, new_absolute, new_len) && child->prefix[new_len] == '/')))
+            goto done;
+    }
+    if (old_path[strlen(old_path)-1] == '/' || new_path[strlen(new_path)-1] == '/') {
+        if (!driver->is_dir || driver->is_dir(old_relative) != 1) goto done;
+    }
+    if (strcmp(old_absolute, new_absolute) && (cwd_busy(old_absolute) || cwd_busy(new_absolute)))
+        goto done;
+    result = driver->rename(old_relative, new_relative);
+done:
+    fs_unlock_disk();
+    return result;
+}
+
 int fs_delete(const char* path) {
     char abs_path[FS_PATH_MAX];
     if (fs_resolve_path(path, abs_path) < 0) return -1;
     const char* rel_path;
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
-    return FS_CALL(driver, driver->delete_file(rel_path));
+    return FS_CALL(driver, cwd_busy(abs_path) || !driver->delete_file ? -1 : driver->delete_file(rel_path));
 }
 
 int fs_list(const char* path, char* output, unsigned int output_size, int detailed) {
@@ -906,13 +1034,16 @@ int fs_change_dir(const char* path) {
     struct fs_driver* driver = fs_get_driver(abs_path, &rel_path);
     if (!driver) return -1;
     
-    if (current_task && FS_CALL(driver, driver->is_dir(rel_path)) == 1) {
+    int disk = is_disk_fs(driver);
+    if (disk) fs_lock_disk();
+    int result = current_task && driver->is_dir && FS_CALL(driver, driver->is_dir(rel_path)) == 1;
+    if (result) {
         uintptr_t flags = irq_save();
         strcpy(current_task->files->cwd, abs_path);
         irq_restore(flags);
-        return 0;
     }
-    return -1;
+    if (disk) fs_unlock_disk();
+    return result ? 0 : -1;
 }
 
 void fs_copy_cwd(char* dst) {

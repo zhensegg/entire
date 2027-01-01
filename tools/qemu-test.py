@@ -79,7 +79,7 @@ def monitor_test(command, mode, disk_options, timeout, steps, markers):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "diskfaults", "slowdisk", "diskoutage",
+    parser.add_argument("test", choices=("nvmeraw", "nvmeprobe", "smoketest", "alltests", "nettests", "netstress", "filetests", "vfstests", "diskfaults", "slowdisk", "diskoutage",
                                          "identitytests", "ttytests", "longmode", "xmtests", "springio", "preempttests", "scopetests", "mntests", "springtests", "threadtests", "stress64", "smptopology"))
     parser.add_argument("kernel")
     parser.add_argument("image", nargs="?")
@@ -108,6 +108,7 @@ def main():
         "diskoutage": ("diskoutage", "ALLTESTS_EXIT status=0"),
         "slowdisk": ("slowdisk", "ALLTESTS_EXIT status=0"),
         "diskfaults": ("diskfaults", "ALLTESTS_EXIT status=0"),
+        "vfstests": ("vfstests", "VFS_OK"),
         "filetests": ("filetests", "ALLTESTS_EXIT status=0"),
         "springio": ("springio", "ALLTESTS_EXIT status=0"),
         "preempttests": ("preempttests", "ALLTESTS_EXIT status=0"),

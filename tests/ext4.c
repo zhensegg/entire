@@ -101,6 +101,41 @@ static int run(const char* args) {
     if (has_boot_option(args, "split")) return split_tree();
     if (has_boot_option(args, "unlink")) return fs_delete("/tree");
     if (has_boot_option(args, "mount")) return 0;
+    if (has_boot_option(args, "rename")) {
+        int fd = fs_open("/victim");
+        if (fd < 0 || fs_rename("/journal.bin", "/victim") ||
+            fs_open("/journal.bin") >= 0 || fs_pread(fd, buffer, 1, 0) != 1 || buffer[0] != 'V')
+            return -1;
+        // Leave the displaced inode open when the VM goes away.
+        return 0;
+    }
+    if (has_boot_option(args, "orphan")) {
+        int fd = fs_open("/journal.bin");
+        if (fd < 0 || fs_delete("/journal.bin") ||
+            fs_pread(fd, buffer, 1, 0) != 1 || buffer[0] != 'x') return -1;
+        return 0;
+    }
+    if (has_boot_option(args, "orphan_order")) {
+        int a = fs_open("/journal.bin"), b = fs_open("/victim");
+        char byte;
+        if (a < 0 || b < 0 || fs_delete("/journal.bin") || fs_delete("/victim") || fs_close(a))
+            return -1;
+        // Close the older orphan while the newer one is still open.
+        // Reap at production boundaries, with exactly one worker.
+        for (unsigned i = 0; i < 10; i++) sleep(10);
+        if (fs_pread(b, &byte, 1, 0) != 1 || byte != 'V' || fs_close(b)) return -1;
+        for (unsigned i = 0; i < 10; i++) sleep(10);
+        uint32_t sector[128];
+        if (block_read_sector(2, (void*)sector) < 0 || sector[232 / 4]) return -1;
+        return 0;
+    }
+    if (has_boot_option(args, "orphan_pair")) {
+        int a = fs_open("/journal.bin"), b = fs_open("/victim");
+        if (a < 0 || b < 0 || fs_delete("/journal.bin") || fs_delete("/victim") ||
+            fs_pwrite(a, "A", 1, 0) != 1 || fs_pwrite(b, "B", 1, 0) != 1 || fs_sync(a) || fs_sync(b))
+            return -1;
+        return 0;
+    }
     if (has_boot_option(args, "sparse")) return sparse();
     if (has_boot_option(args, "remove"))
         return fs_delete("/sparse/data") || fs_delete("/sparse");
@@ -113,8 +148,9 @@ static int run(const char* args) {
     int rc = fs_write(fd, data, sizeof(data));
     if (fail) {
         if (rc >= 0 || (cut && writes != cut)) return -1;
-        if (cut == 1) return fs_read(fd, buffer, sizeof(buffer)) != 4096;
-        return fs_open("/journal.bin") >= 0;
+        if (fs_sync(fd) >= 0) return -1;
+        if (cut == 1) return fs_sync(fd) || fs_read(fd, buffer, sizeof(buffer)) != 4096;
+        return fs_sync(fd) >= 0 || fs_open("/journal.bin") >= 0;
     }
     if (has_boot_option(args, "full")) {
         // The first allocation succeeded in memory but the second failed.

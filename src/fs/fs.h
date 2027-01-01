@@ -14,6 +14,7 @@ struct task;
 // Owned by a process, shared by all its native threads.
 struct fs_context {
     struct service_quota* quota;
+    struct fs_context* cwd_next;
     unsigned fd_count;
     struct fd_node* fd_root;
     unsigned int* socket_fds;
@@ -34,6 +35,13 @@ struct fs_stat {
 
 struct fs_driver {
     int (*open)(const char* path);
+    // Disk drivers with stable identity bind under the disk lock, before
+    // publishing the descriptor. close must never sleep.
+    int (*open_inode)(const char* path, void** state);
+    int (*read_at)(void* state, char* buf, size_t size, unsigned offset);
+    int (*write_at)(void* state, const char* data, size_t size, unsigned offset);
+    int (*sync)(void);
+    int (*rename)(const char* old_path, const char* new_path);
     // Socket bindings return their one-based ownership key, other files return zero.
     // A control file can select its own operations for the opened instance.
     int (*bind_file)(char* path, void** state, struct fs_driver** operations);
@@ -93,6 +101,10 @@ unsigned fs_reap_spring(uint64_t owner);
 void fs_forget_springs(struct fs_context* files);
 int fs_read(int fd, char* buf, size_t size);
 int fs_write(int fd, const char* data, size_t size);
+int fs_pread(int fd, char* buf, size_t size, unsigned offset);
+int fs_pwrite(int fd, const char* buf, size_t size, unsigned offset);
+int fs_sync(int fd);
+int fs_rename(const char* old_path, const char* new_path);
 int fs_seek(int fd, unsigned int offset);
 int fs_close(int fd);
 int fs_pipe(int fd[2]);

@@ -2,10 +2,12 @@
 #include "drivers/block/block.h"
 #include "drivers/serial/serial.h"
 #include "kernel/task.h"
+#include "memory/memory.h"
+#include "drivers/pit/pit.h"
 #include "lib/lib.h"
 
 enum { HAS_JOURNAL = 4, FILETYPE = 2, EXTENT_FEATURE = 64, FIRST_INODE = 11,
-       SEARCH = 1, MODIFY = 2, VIEW = 4, REPLACE_LIMIT = 64 * 1024 };
+       SEARCH = 1, MODIFY = 2, VIEW = 4, REPLACE_LIMIT = 64 * 1024, ORPHAN_OFFSET = 232 };
 
 // Only immutable geometry is cached. All mutable counts live in staged
 // blocks, so discarding an operation also rolls back bitmap accounting.
@@ -23,7 +25,7 @@ static int inode_location(uint32_t number, uint32_t* block, unsigned* offset) {
     return 0;
 }
 
-static int read_inode(uint32_t number, inode_t* inode) {
+static int load_inode(uint32_t number, inode_t* inode, int orphan) {
     uint32_t block, offset;
     if ((number < FIRST_INODE && number != 2) ||
         inode_location(number, &block, &offset) < 0 || jbd_read(block, inode_buffer) < 0)
@@ -32,11 +34,17 @@ static int read_inode(uint32_t number, inode_t* inode) {
     unsigned type = inode->i_mode & EXT2_S_IFMT;
     if ((type != EXT2_S_IFREG && type != EXT2_S_IFDIR) ||
         inode->i_flags != EXTENTS || inode->i_file_acl || inode->i_dir_acl ||
-        inode->i_size > __INT_MAX__ || !inode->i_links_count ||
+        inode->i_size > __INT_MAX__ ||
+        (orphan ? type != EXT2_S_IFREG || inode->i_links_count :
+                  !inode->i_links_count || inode->i_dtime) ||
         (type == EXT2_S_IFDIR && (!inode->i_size || inode->i_size % EXT4_BLOCK))) return -1;
     // The Entire ABI uses 16-bit ownership and low block numbers.
     for (unsigned i = 0; i < 8; i++) if (inode->i_osd2[i]) return -1;
     return 0;
+}
+
+static int read_inode(uint32_t number, inode_t* inode) {
+    return load_inode(number, inode, 0);
 }
 
 static int store_inode(uint32_t number, const inode_t* inode, int reset) {
@@ -190,15 +198,79 @@ static int resolve(const char* path, inode_t* file, const char** basename) {
     return basename ? -1 : number;
 }
 
-static int open_file(const char* path) {
-    inode_t file;
-    if (resolve(path, &file, NULL) < 0 || is_dir(&file)) return -1;
-    return allowed(&file, VIEW) ? 0 : -2;
+// One pin for each open description, plus a temporary mutation pin when
+// unlink or rename may orphan an inode. Descriptor aliases keep the
+// description alive in VFS. Close runs under the scheduler lock and never
+// touches disk. An orphan is freed by the disk worker after the last pin.
+struct open_inode {
+    struct open_inode *next, **link, *reap_next;
+    unsigned number, refs;
+    int orphan;
+};
+#define OPEN_BUCKETS 64
+static struct open_inode* open_inodes[OPEN_BUCKETS];
+static struct open_inode *reap_head, *reap_tail;
+
+static struct open_inode* pin_inode(unsigned number) {
+    uintptr_t flags = irq_save();
+    struct open_inode* entry = open_inodes[number % OPEN_BUCKETS];
+    while (entry && entry->number != number) entry = entry->next;
+    if (entry) entry->refs++;
+    irq_restore(flags);
+    return entry;
 }
 
-static int read_file(const char* path, char* data, size_t size, unsigned offset) {
+static int open_file(const char* path, void** state) {
     inode_t file;
-    if (resolve(path, &file, NULL) < 0 || is_dir(&file) || !allowed(&file, VIEW) ||
+    int number = resolve(path, &file, NULL);
+    if (number < 0 || is_dir(&file)) return -1;
+    if (!allowed(&file, VIEW)) return -2;
+    struct open_inode* entry = pin_inode(number);
+    if (!entry) {
+        entry = kmalloc(sizeof(*entry));
+        if (!entry) return -1;
+        uintptr_t flags = irq_save();
+        struct open_inode** head = &open_inodes[number % OPEN_BUCKETS];
+        *entry = (struct open_inode){.number = number, .refs = 1, .next = *head, .link = head};
+        if (*head) (*head)->link = &entry->next;
+        *head = entry;
+        irq_restore(flags);
+    }
+    *state = entry;
+    return 0;
+}
+
+static void forget_inode(struct open_inode* entry) {
+    *entry->link = entry->next;
+    if (entry->next) entry->next->link = entry->link;
+    kfree(entry);
+}
+
+static void queue_orphan(struct open_inode* entry) {
+    entry->reap_next = NULL;
+    if (reap_tail) reap_tail->reap_next = entry;
+    else reap_head = entry;
+    reap_tail = entry;
+}
+
+static void unpin_inode(struct open_inode* entry) {
+    if (!--entry->refs) {
+        if (entry->orphan) queue_orphan(entry);
+        else forget_inode(entry);
+    }
+}
+
+static int close_file(unsigned offset, void* state, int mode) {
+    (void)offset;
+    (void)mode;
+    unpin_inode(state);
+    return 0;
+}
+
+static int read_file(void* state, char* data, size_t size, unsigned offset) {
+    const struct open_inode* entry = state;
+    inode_t file;
+    if (load_inode(entry->number, &file, entry->orphan) < 0 || !allowed(&file, VIEW) ||
         ext4_load_map(&file) < 0) return -1;
     if (offset >= file.i_size) return 0;
     if (size > file.i_size - offset) size = file.i_size - offset;
@@ -219,11 +291,9 @@ static int read_file(const char* path, char* data, size_t size, unsigned offset)
     return done;
 }
 
-static int write_batch(const char* path, const char* data, unsigned size, unsigned offset,
-                       const char* expected, unsigned old_size) {
-    inode_t file;
-    int number = resolve(path, &file, NULL);
-    if (number < 0 || is_dir(&file) || !allowed(&file, MODIFY) || ext4_load_map(&file) < 0) return -1;
+static int write_batch(unsigned number, inode_t file, const char* data, unsigned size,
+                       unsigned offset, const char* expected, unsigned old_size) {
+    if (is_dir(&file) || !allowed(&file, MODIFY) || ext4_load_map(&file) < 0) return -1;
     if (expected) {
         if (file.i_size != old_size) return -1;
         for (unsigned i = 0; i < old_size; i += EXT4_BLOCK) {
@@ -267,13 +337,16 @@ static int write_batch(const char* path, const char* data, unsigned size, unsign
     return size;
 }
 
-static int write_file(const char* path, const char* data, size_t size, unsigned offset) {
+static int write_file(void* state, const char* data, size_t size, unsigned offset) {
     if (offset > __INT_MAX__ || size > __INT_MAX__ - offset) return -1;
     unsigned done = 0;
     while (done < size) {
         unsigned n = size - done;
         if (n > jbd_write_limit()) n = jbd_write_limit();
-        int rc = jbd_finish(write_batch(path, data + done, n, offset + done, NULL, 0));
+        const struct open_inode* entry = state;
+        inode_t file;
+        if (load_inode(entry->number, &file, entry->orphan) < 0) return done ? (int)done : -1;
+        int rc = jbd_finish(write_batch(entry->number, file, data + done, n, offset + done, NULL, 0));
         if (rc < 0) return done ? (int)done : -1;
         done += n;
     }
@@ -283,7 +356,10 @@ static int write_file(const char* path, const char* data, size_t size, unsigned 
 static int ext4_replace(const char* path, const char* expected, unsigned old_size,
                         const char* data, unsigned size) {
     if (current_task->euid || size > REPLACE_LIMIT || old_size > REPLACE_LIMIT) return -1;
-    return jbd_finish(write_batch(path, data, size, 0, old_size ? expected : "", old_size)) < 0 ? -1 : 0;
+    inode_t file;
+    int number = resolve(path, &file, NULL);
+    if (number < 0) return -1;
+    return jbd_finish(write_batch(number, file, data, size, 0, old_size ? expected : "", old_size)) < 0 ? -1 : 0;
 }
 
 static unsigned record_size(unsigned length) {
@@ -389,7 +465,54 @@ static int empty_dir(const inode_t* child, unsigned number, unsigned parent) {
     return dots == 3;
 }
 
-static int unlink_child(const char* path) {
+static int sticky_ok(const inode_t* parent, const inode_t* child) {
+    return !(parent->i_mode & EXT2_S_ISVTX) || !current_task->euid ||
+           current_task->euid == parent->i_uid || current_task->euid == child->i_uid;
+}
+
+static int clear_entry(struct slot slot, unsigned number) {
+    uint8_t* buf = jbd_edit(slot.block);
+    if (!buf) return -1;
+    dirent_t* victim = (void*)(buf + slot.offset);
+    uint16_t space = victim->rec_len;
+    if (victim->inode != number || space < 8 || space > EXT4_BLOCK - slot.offset)
+        return -1;
+    memset(victim, 0, space);
+    victim->rec_len = space;
+    return 0;
+}
+
+static int free_inode(unsigned number, const inode_t* child) {
+    if (ext4_load_map(child) < 0 || ext4_release_map() < 0 ||
+        store_inode(number, NULL, 1) < 0) return -1;
+    return release(number, 1, is_dir(child));
+}
+
+static int drop_link(unsigned number, inode_t* child, struct open_inode** held) {
+    if (is_dir(child)) return free_inode(number, child);
+    if (--child->i_links_count) return store_inode(number, child, 0);
+    *held = pin_inode(number);
+    if (!*held) return free_inode(number, child);
+    uint8_t* sb = jbd_edit(EXT4_FIRST);
+    if (!sb) return -1;
+    uint32_t* head = (void*)(sb + EXT4_SB_OFFSET + ORPHAN_OFFSET);
+    child->i_dtime = *head;
+    *head = number;
+    return store_inode(number, child, 0);
+}
+
+static int finish_namespace(int result, struct open_inode* held) {
+    result = jbd_finish(result);
+    if (held) {
+        uintptr_t flags = irq_save();
+        if (!result) held->orphan = 1;
+        unpin_inode(held);
+        irq_restore(flags);
+    }
+    return result;
+}
+
+static int unlink_child(const char* path, struct open_inode** held) {
     inode_t parent, child;
     const char* name;
     int p = resolve(path, &parent, &name);
@@ -397,29 +520,165 @@ static int unlink_child(const char* path) {
     struct slot slot;
     int number = find(&parent, name, &slot);
     if (number < FIRST_INODE || number == p || read_inode(number, &child) < 0 ||
-        ext4_load_map(&child) < 0) return -1;
-    if ((parent.i_mode & EXT2_S_ISVTX) && current_task->euid &&
-        current_task->euid != parent.i_uid && current_task->euid != child.i_uid) return -1;
-    int dir = is_dir(&child);
-    if (child.i_links_count != (dir ? 2 : 1)) return -1;
-    if (dir) {
-        if (!empty_dir(&child, number, p) || parent.i_links_count <= 2) return -1;
+        !sticky_ok(&parent, &child)) return -1;
+    if (is_dir(&child)) {
+        if (child.i_links_count != 2 || ext4_load_map(&child) < 0 ||
+            !empty_dir(&child, number, p) || parent.i_links_count <= 2) return -1;
         parent.i_links_count--;
         if (store_inode(p, &parent, 0) < 0) return -1;
     }
-    uint8_t* buf = jbd_edit(slot.block);
-    if (!buf) return -1;
-    dirent_t* victim = (void*)(buf + slot.offset);
-    uint16_t space = victim->rec_len;
-    if (victim->inode != (uint32_t)number || space < 8 || space > EXT4_BLOCK - slot.offset)
-        return -1;
-    memset(victim, 0, space);
-    victim->rec_len = space;
-    if (ext4_release_map() < 0 || ext4_save_map(&child) < 0 || store_inode(number, NULL, 1) < 0) return -1;
-    return release(number, 1, dir);
+    if (clear_entry(slot, number) < 0) return -1;
+    return drop_link(number, &child, held);
 }
 
-static int delete_file(const char* path) { return jbd_finish(unlink_child(path)); }
+static int delete_file(const char* path) {
+    struct open_inode* held = NULL;
+    int rc = unlink_child(path, &held);
+    return finish_namespace(rc, held);
+}
+
+static int rename_child(const char* old_path, const char* new_path, struct open_inode** held) {
+    inode_t old_parent, new_parent, source, target;
+    const char *old_name, *new_name;
+    int from = resolve(old_path, &old_parent, &old_name);
+    int to = resolve(new_path, &new_parent, &new_name);
+    if (from < 0 || to < 0 || !allowed(&old_parent, MODIFY) || !allowed(&new_parent, MODIFY))
+        return -1;
+    struct slot old_slot, new_slot;
+    int number = find(&old_parent, old_name, &old_slot);
+    if (number < FIRST_INODE || number == from || read_inode(number, &source) < 0 ||
+        !sticky_ok(&old_parent, &source)) return -1;
+    int victim = find(&new_parent, new_name, &new_slot);
+    if (victim == number) return 0;
+    if (victim < 0 || (victim && victim < FIRST_INODE) || victim == to) return -1;
+    int dir = is_dir(&source);
+    if (dir) {
+        unsigned length = strlen(old_path);
+        if (number == to || (!strncmp(old_path, new_path, length) && new_path[length] == '/'))
+            return -1;
+        if (from != to && (!allowed(&source, MODIFY) || old_parent.i_links_count <= 2 ||
+                           new_parent.i_links_count >= 65000)) return -1;
+    }
+    if (victim) {
+        if (read_inode(victim, &target) < 0 || is_dir(&target) != dir ||
+            !sticky_ok(&new_parent, &target)) return -1;
+        if (dir) {
+            if (target.i_links_count != 2 || new_parent.i_links_count <= 2 ||
+                ext4_load_map(&target) < 0 || !empty_dir(&target, victim, to)) return -1;
+            new_parent.i_links_count--;
+        }
+        // Reuse the destination record without changing its name or size.
+        uint8_t* block = jbd_edit(new_slot.block);
+        if (!block) return -1;
+        ((dirent_t*)(block + new_slot.offset))->inode = number;
+        if (drop_link(victim, &target, held) < 0 || clear_entry(old_slot, number) < 0) return -1;
+    } else {
+        // Reuse the source slot when the new name fits, including on a full disk.
+        if (clear_entry(old_slot, number) < 0 || link_child(&new_parent, new_name, number, dir) < 0)
+            return -1;
+    }
+    if (dir && from != to) {
+        struct slot parent_slot;
+        // The source directory need not grant search permission to its
+        // mover. Access only its mandatory first-block dot entries.
+        if (ext4_load_map(&source) < 0) return -1;
+        parent_slot = (struct slot){ext4_lookup_block(0), 12};
+        if (!parent_slot.block || jbd_read(parent_slot.block, directory) < 0) return -1;
+        dirent_t* dot = entry_at(0);
+        dirent_t* parent = entry_at(parent_slot.offset);
+        if (!dot || dot->rec_len != 12 || dot->inode != (unsigned)number || dot->name_len != 1 ||
+            dot->name[0] != '.' || !parent || parent->inode != (unsigned)from ||
+            parent->name_len != 2 || memcmp(parent->name, "..", 2)) return -1;
+        uint8_t* block = jbd_edit(parent_slot.block);
+        if (!block) return -1;
+        ((dirent_t*)(block + parent_slot.offset))->inode = to;
+        old_parent.i_links_count--;
+        new_parent.i_links_count++;
+        if (store_inode(from, &old_parent, 0) < 0) return -1;
+    }
+    return store_inode(to, &new_parent, 0);
+}
+
+static int rename_file(const char* old_path, const char* new_path) {
+    struct open_inode* held = NULL;
+    int rc = rename_child(old_path, new_path, &held);
+    return finish_namespace(rc, held);
+}
+
+static int orphan_head(unsigned* head) {
+    if (jbd_read(EXT4_FIRST, scratch) < 0) return -1;
+    *head = scratch[(EXT4_SB_OFFSET + ORPHAN_OFFSET) / 4];
+    return 0;
+}
+
+static int read_orphan(unsigned number, inode_t* inode) {
+    if (number < FIRST_INODE || number > inodes) return -1;
+    unsigned index = number - 1, bit = index % ipg;
+    if (jbd_read(layout[index / ipg].bg_inode_bitmap, scratch) < 0 ||
+        !(((uint8_t*)scratch)[bit / 8] & (1u << (bit % 8)))) return -1;
+    return load_inode(number, inode, 1);
+}
+
+static int reclaim_orphan(unsigned number) {
+    unsigned next, previous = 0;
+    if (orphan_head(&next) < 0) return -1;
+    inode_t inode, before;
+    for (unsigned i = 0; next && i < inodes; i++) {
+        if (read_orphan(next, &inode) < 0) return -1;
+        if (next == number) {
+            if (previous) {
+                before.i_dtime = inode.i_dtime;
+                if (store_inode(previous, &before, 0) < 0) return -1;
+            } else {
+                uint8_t* sb = jbd_edit(EXT4_FIRST);
+                if (!sb) return -1;
+                *(uint32_t*)(sb + EXT4_SB_OFFSET + ORPHAN_OFFSET) = inode.i_dtime;
+            }
+            return free_inode(number, &inode);
+        }
+        previous = next;
+        before = inode;
+        next = inode.i_dtime;
+    }
+    return -1;
+}
+
+void ext4_reap_closed(void) {
+    static uint64_t retry;
+    uintptr_t flags = irq_save();
+    struct open_inode* entry = reap_head;
+    if (!entry || get_ticks64() < retry) { irq_restore(flags); return; }
+    reap_head = entry->reap_next;
+    if (!reap_head) reap_tail = NULL;
+    irq_restore(flags);
+    fs_lock_disk();
+    int rc = jbd_finish(reclaim_orphan(entry->number));
+    flags = irq_save();
+    if (rc < 0) {
+        queue_orphan(entry);
+        retry = get_ticks64() + PIT_TICKS_PER_SECOND;
+    } else forget_inode(entry);
+    irq_restore(flags);
+    fs_unlock_disk();
+}
+
+static int valid_orphans(void) {
+    unsigned slow, fast;
+    if (orphan_head(&slow) < 0) return 0;
+    fast = slow;
+    inode_t inode;
+    while (fast) {
+        if (read_orphan(fast, &inode) < 0) return 0;
+        fast = inode.i_dtime;
+        if (!fast) break;
+        if (read_orphan(fast, &inode) < 0) return 0;
+        fast = inode.i_dtime;
+        if (read_orphan(slow, &inode) < 0) return 0;
+        slow = inode.i_dtime;
+        if (slow == fast) return 0;
+    }
+    return 1;
+}
 
 static int list_dir(const char* path, char* output, unsigned size, int detailed) {
     inode_t dir;
@@ -492,7 +751,8 @@ static int change_mode(const char* path, int mode) {
 }
 
 struct fs_driver ext4_fs_driver = {
-    .open = open_file, .read = read_file, .write = write_file, .replace_file = ext4_replace,
+    .open_inode = open_file, .read_at = read_file, .write_at = write_file, .close = close_file,
+    .sync = jbd_sync, .rename = rename_file, .replace_file = ext4_replace,
     .create_file = ext4_create, .create_dir = create_dir, .delete_file = delete_file,
     .list_dir = list_dir, .get_size = file_size, .is_dir = can_enter,
     .chown = change_owner, .chmod = change_mode, .stat = file_stat
@@ -518,7 +778,7 @@ static int geometry(struct journal_location* log) {
         sb->s_feature_compat != HAS_JOURNAL || sb->s_first_ino != FIRST_INODE ||
         (sb->s_feature_incompat & ~EXT4_RECOVER) != (FILETYPE | EXTENT_FEATURE) ||
         (sb->s_feature_ro_compat & ~3u) ||
-        scratch[224 / 4] != 8 || scratch[228 / 4] || scratch[232 / 4]) return -1;
+        scratch[224 / 4] != 8 || scratch[228 / 4]) return -1;
     int dirty = !!(sb->s_feature_incompat & EXT4_RECOVER);
     memcpy(log->uuid, sb->s_uuid, 16);
     ext4_block_size = 1024u << sb->s_log_block_size;
@@ -576,9 +836,11 @@ static int consistent_volume(const struct journal_location* log) {
         memcmp(directory + offset, (uint8_t*)inode_buffer + offset, inode_size) ||
         jbd_read(EXT4_FIRST, directory) < 0) return 0;
     const super_t* sb = (const void*)(directory + EXT4_SB_OFFSET);
-    // Only the two 32-bit free counters (bytes 12..19) are mutable here.
-    if (memcmp(sb, scratch, 12) || memcmp((const uint8_t*)sb + 20,
-                                         (uint8_t*)scratch + 20, 1024 - 20)) return 0;
+    // The free counters and the legacy orphan-list head are mutable.
+    const uint8_t* raw = (const void*)scratch;
+    const uint8_t* staged = (const void*)sb;
+    if (memcmp(staged, raw, 12) || memcmp(staged+20, raw+20, ORPHAN_OFFSET-20) ||
+        memcmp(staged+ORPHAN_OFFSET+4, raw+ORPHAN_OFFSET+4, 1024-ORPHAN_OFFSET-4)) return 0;
     unsigned free_blocks = sb->s_free_blocks_count, free_inodes = sb->s_free_inodes_count;
     if (jbd_read(EXT4_FIRST + 1, directory) < 0) return 0;
     const group_t* table = (const void*)directory;
@@ -620,7 +882,12 @@ int ext4_init(void) {
     struct journal_location log;
     int dirty = geometry(&log);
     if (dirty < 0 || jbd_mount(blocks, log.first, log.length, log.uuid, dirty) < 0) return -1;
-    if (jbd_complete_mount(dirty, consistent_volume(&log)) < 0) return -1;
+    if (jbd_complete_mount(dirty, consistent_volume(&log) && valid_orphans()) < 0) return -1;
+    unsigned head;
+    if (orphan_head(&head) < 0) return -1;
+    while (head) {
+        if (jbd_finish(reclaim_orphan(head)) < 0 || orphan_head(&head) < 0) return -1;
+    }
     serial_write("entire: root=ext4 data=journal\n");
     return 0;
 }

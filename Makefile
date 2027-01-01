@@ -78,7 +78,7 @@ blocktests:
 	$(HOST_CC) -std=c11 -Wall -Wextra -Werror -Isrc tests/block.c src/drivers/block/block.c -o "$(BUILD_DIR)/tests/block"
 	"$(BUILD_DIR)/tests/block"
 
-QEMU_TESTS = preempttests scopetests springio mntests springtests threadtests nvmeprobe smoketest xmtests alltests nettests netstress filetests diskfaults slowdisk diskoutage identitytests ttytests
+QEMU_TESTS = preempttests scopetests springio mntests springtests threadtests nvmeprobe smoketest xmtests alltests nettests netstress filetests vfstests diskfaults slowdisk diskoutage identitytests ttytests
 .PHONY: all clean run check debug toolchain-check $(QEMU_TESTS)
 
 # Link without a host runtime to check the selected compiler, assembler and linker together.

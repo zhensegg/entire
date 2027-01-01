@@ -1,0 +1,6 @@
+#ifndef ENTIRE_ABI_VFS_H
+#define ENTIRE_ABI_VFS_H
+
+enum { SYS_RENAME = 64, SYS_FSYNC, SYS_PREAD, SYS_PWRITE };
+
+#endif

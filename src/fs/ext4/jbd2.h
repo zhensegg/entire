@@ -19,6 +19,7 @@ void* jbd_edit(uint32_t block);
 void* jbd_overwrite(uint32_t block);
 unsigned jbd_write_limit(void);
 int jbd_finish(int result);
+int jbd_sync(void);
 int jbd_reserved(uint32_t block, uint32_t length);
 
 #endif

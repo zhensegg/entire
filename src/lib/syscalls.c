@@ -1,8 +1,29 @@
 #include "syscalls.h"
 #include "syscall_raw.h"
 #include "abi/stack.h"
+#include "abi/vfs.h"
 
 extern uint64_t st_current(void) __attribute__((weak));
+
+int rename(const char* old_path, const char* new_path) {
+    return raw_syscall2(SYS_RENAME, (uintptr_t)old_path, (uintptr_t)new_path);
+}
+
+int seek(int fd, unsigned int offset) {
+    return raw_syscall2(9, fd, offset);
+}
+
+int fsync(int fd) {
+    return raw_syscall1(SYS_FSYNC, fd);
+}
+
+int pread(int fd, void* buf, unsigned int size, uint64_t offset) {
+    return raw_syscall4(SYS_PREAD, fd, (uintptr_t)buf, size, offset);
+}
+
+int pwrite(int fd, const void* buf, unsigned int size, uint64_t offset) {
+    return raw_syscall4(SYS_PWRITE, fd, (uintptr_t)buf, size, offset);
+}
 
 int network_control(unsigned op, struct network_info* info) {
     return raw_syscall2(SYS_NETWORK, op, (uintptr_t)info);

@@ -1,5 +1,6 @@
 #include "user_stack.h"
 #include "abi/system.h"
+#include "abi/vfs.h"
 #include "abi/thread.h"
 #include "drivers/pit/pit.h"
 #include "drivers/vga/vga.h"
@@ -144,6 +145,17 @@ static uintptr_t dispatch(struct interrupt_frame* frame) {
         case 9:
             if (b > __UINT32_MAX__) return -1;
             return fs_seek(a, b);
+        case SYS_RENAME:
+            if (!copy_string(path, sizeof(path), a) || !copy_string(args, FS_PATH_MAX, b)) return -1;
+            return fs_rename(path, args);
+        case SYS_FSYNC:
+            return a <= __INT_MAX__ ? fs_sync(a) : -1;
+        case SYS_PREAD: case SYS_PWRITE: {
+            int reading = frame->rax == SYS_PREAD;
+            if (a > __INT_MAX__ || d > __INT_MAX__ || c > __INT_MAX__ - d ||
+                (c && !user_buffer(b, c, reading))) return -1;
+            return reading ? fs_pread(a, (char*)b, c, d) : fs_pwrite(a, (const char*)b, c, d);
+        }
         case 10:
             return copy_string(path, sizeof(path), a) ? fs_create_dir(path) : -1;
         case 11:

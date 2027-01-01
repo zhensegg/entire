@@ -33,6 +33,7 @@ test programs. Only use those modes on disposable images.
 | Processes | Preemption, x87/SSE state, fork and exec, exit status, orphan and zombie cleanup, signal permissions, denied waits and interruption during pipe reads or a timed queue wait. |
 | Accounts | Input boundaries, clearing incomplete input, account creation, password changes, real and effective IDs, protected files and disk worker credentials. |
 | Root filesystem access | Directory search and enumeration have separate checks. Changing entries requires write and search. Ownership must fit the on-disk fields. Unprivileged writes clear set-ID bits. |
+| VFS | `make vfstests` checks atomic replacement, shared offsets, permissions and open Ext4 inode lifetime across unlink, fork, dup2 and uring. `make ext4-check` interrupts namespace updates and orphan reclamation, then verifies a clean image with e2fsck. |
 | Storage | Byte equality after multi-megabyte queued transfers on Ext4 and FAT32, overwrites around sector/page/indirect boundaries, shared offsets across fork, injected disk errors, remount and read-only filesystem checks. |
 | Descriptors and queues | 4096 open files, sparse descriptors, short reads, atomic pipe writes, pending reads after close, timeout followed by completion, partial CQE collection and cleanup across exec. |
 | [DHCPv4 and DNS](network.md) | Verify the lease lifecycle and DNS lookups on an isolated Ethernet link, check firewall lockdown and boot the guest on a different QEMU subnet. |

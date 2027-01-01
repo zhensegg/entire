@@ -144,6 +144,7 @@ void start_userspace(const char* cmdline) {
     int disk_faults = has_boot_option(cmdline, "diskfaults");
     int identity_suite = has_boot_option(cmdline, "identitytests");
     int tty_suite = has_boot_option(cmdline, "ttytests");
+    int vfs_suite = has_boot_option(cmdline, "vfstests");
     int file_suite = has_boot_option(cmdline, "filetests");
     int xm_suite = has_boot_option(cmdline, "xmtests");
     int network_stress = has_boot_option(cmdline, "netstress");
@@ -225,7 +226,7 @@ void start_userspace(const char* cmdline) {
     // Keep deterministic block-fault fixtures free of unrelated disk writes.
     int headless = longmode || springio || preempt || scopes || mn || springs || threads ||
         disk_remount || disk_faults || slow_disk || outage || identity_suite || tty_suite ||
-        file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests");
+        vfs_suite || file_suite || xm_suite || network_suite || has_boot_option(cmdline, "alltests");
     if (managed || service || !headless) {
         if (journal_start() < 0) serial_write("entire: persistent log unavailable\n");
         journal_system(firewall ? "firewall lockdown" : "firewall policy active");
@@ -298,6 +299,7 @@ void start_userspace(const char* cmdline) {
                            disk_remount ? "/bin/diskremount.elf" :
                            disk_faults ? "/bin/diskfaults.elf" :
                            identity_suite ? "/bin/identitytests.elf" :
+                           vfs_suite ? "/bin/vfstests.elf" :
                            file_suite ? "/bin/filetests.elf" :
                            xm_suite ? "/bin/xmtests.elf" :
                            mixed ? "/bin/stress64.elf" :

@@ -136,6 +136,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh ttytests` | Keyboard input isolation and Ctrl+C during a foreground pipeline. |
 | `./build_macos.sh alltests` | Process lifecycle, file I/O, permissions, pipes, and queue ownership and cleanup. |
 | `./build_macos.sh storage-check` | [ATA and NVMe comparison](docs/nvme.md). Checks large file transfers, write errors and remounts on both drivers. Also verifies NVMe I/O across 2 TiB and flush errors using disposable disks. Requires `qemu-img` and `qemu-io`. |
+| `./build_macos.sh vfstests` | Exercises Ext4 rename and unlink, open descriptors across fork and uring, positional I/O and permission checks. |
 | `./build_macos.sh filetests` | A **3 MiB + 19 byte** round trip on both Ext4 and FAT32, with one queued write and one queued read per filesystem. The test compares every byte, checks EOF and a one-byte overwrite, and exercises a pipe timeout while disk I/O is queued. |
 | `./build_macos.sh slowdisk` | Ext4 and FAT32 writes at eight disk writes per second. Checks pipe progress, wait timeouts and data after shutdown. A second boot forces write and read timeouts, then verifies queued and fresh I/O on the same ring without a reboot. |
 | `./build_macos.sh diskoutage` | Repeated disk timeouts and persistent read/write errors. Checks two full rings, fork, timer and pipe progress, recovery on the original descriptors, and file integrity. |

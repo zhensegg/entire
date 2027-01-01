@@ -42,7 +42,6 @@ static struct process* new_process(pte_t* root) {
     task->egid = current_task->egid;
     p->files.umask = current_task->files->umask;
     task->console_session = current_task->console_session;
-    fs_copy_cwd(p->files.cwd);
     if (current_task->process) {
         p->headless = current_task->process->headless;
         p->uid = current_task->process->uid;

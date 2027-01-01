@@ -25,6 +25,7 @@ SUITES = (
     ("alltests", (16, 128, 384)),
     ("ttytests", (128,)),
     ("filetests", (128, 5120)),
+    ("vfstests", (128,)),
     ("slowdisk", (128,)),
     ("diskoutage", (128,)),
     ("diskfaults", (16, 128)),
