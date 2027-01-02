@@ -278,6 +278,15 @@ webby-check:
 webby-check-image: $(IMAGE)
 	$(PYTHON) tools/webby-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS)
 
+SERVER_RECOVERY_CPUS ?= 1 4 32
+
+.PHONY: server-recovery-check server-recovery-image
+server-recovery-check:
+	$(MAKE) FS=ext4 LOCK_ROOT=1 server-recovery-image
+
+server-recovery-image: $(IMAGE)
+	$(PYTHON) tools/server-recovery-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(SERVER_RECOVERY_CPUS)
+
 .PHONY: server servertests server-check
 server servertests: $(IMAGE)
 	$(PYTHON) tools/server-test.py "$(KERNEL)" "$(IMAGE)" --disk $(DISK) --cpus $(CPUS) $(if $(filter server,$@),--run)

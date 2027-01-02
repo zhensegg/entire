@@ -288,3 +288,24 @@ configuration defaults to QEMU's fixed IPv4 settings. Use
 system-wide uring pool has 64 rings with 32 requests each. Keep this
 profile on a trusted development host. Tests do not establish production
 availability or suitability for public Internet traffic.
+
+## Combined server crash check
+
+Run `make server-recovery-check DISK=nvme` or
+`DISK=nvme ./build_macos.sh server-recovery-check` on macOS. It uses OpenSSH,
+OpenSSL 3, e2fsprogs and QEMU. The default CPU counts are 1, 4 and 32. Set
+`SERVER_RECOVERY_CPUS=4` for a single run, or `DISK=ata` to test the ATA path.
+
+Each run provisions disposable SSH keys and starts a private locked Ext4
+guest. It sends 192 concurrent-client Webby requests alongside queue
+traffic, and restarts the health service over SSH. It sends one further
+enqueue without reading its reply and kills QEMU with SIGKILL. The next boot
+uses the same disk. The test verifies the exact FIFO order of acknowledged
+jobs, accepts either outcome for the unacknowledged enqueue, and checks
+fresh queue writes and Webby after recovery. SSH stops and starts the health
+service and restarts Queue while preserving its recovered jobs. It also
+checks persistent log segment checksums and service history. The final
+`e2fsck -fn` reports filesystem consistency after guest recovery.
+
+This test models a QEMU process crash with a live host. The host can retain
+writes in its cache across the crash.

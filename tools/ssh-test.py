@@ -1,7 +1,6 @@
 """Verify the SSH operator service against OpenSSH in a disposable QEMU guest."""
 
 import argparse
-import base64
 import os
 from pathlib import Path
 import shutil
@@ -12,30 +11,7 @@ import time
 
 from disk_test_image import disk_options
 
-CURVE = "ecdsa-sha2-nistp256"
-
-
-def install(disk, work, source, name, mode, uid=0):
-    for cmd in (f"rm /etc/{name}", f"write {source} /etc/{name}",
-                f"sif /etc/{name} uid {uid}", f"sif /etc/{name} gid 0",
-                f"sif /etc/{name} mode {mode}"):
-        subprocess.run(["debugfs", "-w", "-R", cmd, disk], check=True,
-                       cwd=work, capture_output=True)
-
-
-def credentials(work):
-    for name in ("host", "operator", "stranger"):
-        subprocess.run(["ssh-keygen", "-q", "-t", "ecdsa", "-b", "256", "-m", "PEM",
-                        "-N", "", "-f", work / name], check=True)
-    subprocess.run([os.getenv("OPENSSL", "openssl"), "ec", "-in", work / "host", "-param_enc", "named_curve", "-outform", "DER",
-                    "-out", work / "host.der"], check=True, capture_output=True)
-    if not (work / "host.der").stat().st_size:
-        raise RuntimeError("set OPENSSL to OpenSSL 3 to encode the named-curve host key")
-    shutil.copyfile(work / "operator.pub", work / "public-only.pub")
-    kind, blob, *_ = (work / "operator.pub").read_text().split()
-    if kind != CURVE:
-        raise RuntimeError("unexpected operator key format")
-    (work / "authorized").write_bytes(base64.b64decode(blob, validate=True))
+from ssh_test_support import credentials, install, pin_host, ssh as ssh_client
 
 
 def exercise(args, work, cpus):
@@ -55,9 +31,7 @@ def exercise(args, work, cpus):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    pin = work / "known"
-    pin.write_text(f"[127.0.0.1]:{port} " +
-                   " ".join((work / "host.pub").read_text().split()[:2]) + "\n")
+    pin_host(work, port)
 
     command = [os.getenv("ENTIRE_QEMU", "qemu-system-x86_64"), "-display", "none", "-m", "128",
                "-cpu", "max", "-smp", str(cpus), "-no-reboot", "-serial", f"file:{serial}",
@@ -66,17 +40,8 @@ def exercise(args, work, cpus):
                "-netdev", f"user,id=n,restrict=on,hostfwd=tcp:127.0.0.1:{port}-:8022",
                *disk_options(str(disk).replace(",", ",,"), args.disk)]
     with subprocess.Popen(command) as vm:
-        def ssh(cmd=None, *, identity="operator", user="operator", pinfile=pin, input=None,
-                password_only=False, options=()):
-            auth = "password,keyboard-interactive" if password_only else "publickey"
-            command = ["ssh", "-F", "/dev/null", "-T", "-p", str(port),
-                       "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oIdentitiesOnly=yes",
-                       f"-oUserKnownHostsFile={pinfile}", "-oGlobalKnownHostsFile=/dev/null",
-                       f"-oPreferredAuthentications={auth}", "-oConnectTimeout=12",
-                       "-i", work / identity, *options, f"{user}@127.0.0.1"]
-            if cmd is not None:
-                command.append(cmd)
-            return subprocess.run(command, input=input or "", text=True, capture_output=True, timeout=25)
+        def ssh(cmd=None, **options):
+            return ssh_client(work, port, cmd, **options)
 
         def good(cmd, expected):
             result = ssh(cmd)

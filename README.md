@@ -161,6 +161,7 @@ for the tested arithmetic operations. For an independent check, see the
 | `./build_macos.sh firewall-check` | Exercises policy changes, TCP and UDP filtering, rate limits and persistence on 1–32 CPUs, then tests startup with unusable configuration files. |
 | `./build_macos.sh logs-check` | Tests concurrent logging, rotation and reboot on every CPU count from 1 to 32, then checks failed writes, corruption and Ext4 recovery. |
 | `./build_macos.sh services-check` | Tests the dependency manager, group teardown and restart policies on every CPU count from 1 to 32. |
+| `./build_macos.sh server-recovery-check` | Runs HTTP and queue traffic with SSH service control, kills QEMU, and checks queue data, logs and Ext4 after reboot. |
 | `./build_macos.sh server-check` | Tests service quotas, restart, TCP accept, idle deadlines and concurrent HTTP requests on 1, 2, 7, 16 and 32 CPUs. |
 | `./build_macos.sh preempt-check` | Saturates every worker on 1–32 CPUs with infinite loops, then checks [resource cleanup](docs/springtrap/preemption.md#resource-ownership) on forced cancellation, context restoration, timer and I/O progress. |
 | `./build_macos.sh scope-check` | Runs channel selection, nested cancellation, group cleanup and shared-ring tests on 1–32 CPUs. |
